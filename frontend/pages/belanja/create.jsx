@@ -10,12 +10,13 @@ function formatDate(d) {
 }
 
 // Satu baris item belanja dengan auto-match PO
-function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, supplierList, defaultSupplierId }) {
+function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, supplierList, defaultSupplierId, availablePos }) {
   const [matchResult, setMatchResult] = useState(null); // array PO yang match
   const [searching, setSearching] = useState(false);
   const [searchText, setSearchText] = useState(item.nama_item || "");
   const [suggestions, setSuggestions] = useState([]);
   const [showSug, setShowSug] = useState(false);
+  const [extraPoId, setExtraPoId] = useState("");
 
   // Fetch matching POs when item_id is set
   useEffect(() => {
@@ -122,25 +123,36 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
     onUpdate(idx, { alokasi });
   };
 
-  const updateAlokasi = (alokasiIdx, field, value) => {
-    const newAlokasi = [...(item.alokasi || [])];
-    newAlokasi[alokasiIdx] = { ...newAlokasi[alokasiIdx], [field]: value };
-    onUpdate(idx, { alokasi: newAlokasi });
+  const addExtraAllocation = () => {
+    const po = availablePos.find(option => String(option.id) === String(extraPoId));
+    const qty = Math.max(sisaAlokasi, 0);
+    if (!po || qty <= 0) return;
+    onUpdate(idx, {
+      alokasi: [...(item.alokasi || []), {
+        po_id: po.id,
+        po_detail_id: null,
+        qty_alokasi: qty,
+        nomor_po: po.nomor_po,
+        dapur: po.dapur,
+        tambahan: true,
+      }],
+    });
+    setExtraPoId("");
   };
 
-  const removeAlokasi = (alokasiIdx) => {
-    const newAlokasi = item.alokasi.filter((_, i) => i !== alokasiIdx);
-    onUpdate(idx, { alokasi: newAlokasi });
+  const updateExtraAllocation = (allocationIdx, patch) => {
+    const newAllocations = [...(item.alokasi || [])];
+    newAllocations[allocationIdx] = { ...newAllocations[allocationIdx], ...patch };
+    onUpdate(idx, { alokasi: newAllocations });
   };
 
-  const addAlokasi = () => {
-    const newAlokasi = [...(item.alokasi || []), { po_detail_id: "", po_id: "", qty_alokasi: "", nomor_po: "Manual" }];
-    onUpdate(idx, { alokasi: newAlokasi });
+  const removeExtraAllocation = (allocationIdx) => {
+    onUpdate(idx, { alokasi: (item.alokasi || []).filter((_, index) => index !== allocationIdx) });
   };
 
   const subtotal = (parseFloat(item.qty_beli) || 0) * (parseFloat(item.harga_satuan) || 0);
   const totalAlokasi = (item.alokasi || []).reduce((s, a) => s + (parseFloat(a.qty_alokasi) || 0), 0);
-  const sisaAlokasi = (parseFloat(item.qty_beli) || 0) - totalAlokasi;
+  const sisaAlokasi = Math.round(((parseFloat(item.qty_beli) || 0) - totalAlokasi) * 1000) / 1000;
 
   return (
     <div style={{
@@ -241,12 +253,38 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
                 {sisaAlokasi > 0 ? `⚠️ Sisa ${sisaAlokasi} belum dialokasi` : `❌ Kelebihan alokasi ${Math.abs(sisaAlokasi)}`}
               </span>
             )}
-            <button className="btn btn-ghost btn-sm" style={{ fontSize: 11 }} onClick={addAlokasi}>+ Tambah Manual</button>
           </div>
         </div>
 
         {(item.alokasi || []).length === 0 && (
-          <div style={{ fontSize: 12, color: "#94a3b8", fontStyle: "italic", marginBottom: 6 }}>Belum ada alokasi PO (silakan centang PO di bawah atau buat alokasi manual)</div>
+          <div style={{ fontSize: 12, color: "#94a3b8", fontStyle: "italic", marginBottom: 6 }}>Belum ada alokasi PO.</div>
+        )}
+
+        {(item.alokasi || []).filter(allocation => allocation.tambahan || !allocation.po_detail_id).map(allocation => {
+          const allocationIdx = item.alokasi.indexOf(allocation);
+          return (
+          <div key={`extra-${allocationIdx}`} style={{ display: "flex", justifyContent: "space-between", padding: "6px 10px", marginBottom: 4, background: "#fff7ed", border: "1px solid #fed7aa", borderRadius: 6, fontSize: 12 }}>
+            <span>Tambahan ke PO <strong>{allocation.nomor_po || allocation.po_id}</strong> · {allocation.dapur || "Dapur tidak tersedia"}</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input aria-label="Qty alokasi tambahan" type="number" min="0.001" step="0.001" style={{ width: 90 }} value={allocation.qty_alokasi}
+                onChange={e => updateExtraAllocation(allocationIdx, { qty_alokasi: e.target.value })} />
+              <span>{item.satuan}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => removeExtraAllocation(allocationIdx)}>Hapus</button>
+            </div>
+          </div>
+        )})}
+
+        {sisaAlokasi > 0 && availablePos.length > 0 && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "8px 0", padding: 8, background: "#fff7ed", borderRadius: 6, fontSize: 12 }}>
+            <span style={{ flex: 1 }}>Item di luar daftar rencana tetap harus ditautkan ke PO sumber.</span>
+            <select className="form-control" style={{ maxWidth: 250 }} value={extraPoId} onChange={e => setExtraPoId(e.target.value)}>
+              <option value="">Pilih PO sumber</option>
+              {availablePos.map(po => <option key={po.id} value={po.id}>{po.nomor_po} · {po.dapur}</option>)}
+            </select>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={!extraPoId} onClick={addExtraAllocation}>
+              Alokasikan sisa
+            </button>
+          </div>
         )}
 
         {/* Available POs with Checkboxes */}
@@ -335,6 +373,7 @@ export default function BelanjaCreate() {
   const router = useRouter();
   const [supplierList, setSupplierList] = useState([]);
   const [dapurList, setDapurList] = useState([]);
+  const [availablePos, setAvailablePos] = useState([]);
   const [form, setForm] = useState({
     tanggal_belanja: new Date().toISOString().slice(0, 10),
     supplier_id: "",
@@ -387,20 +426,25 @@ export default function BelanjaCreate() {
     const toImport = selectedInvoice.items.filter(it => selectedItems[it.invoice_detail_id]);
     if (!toImport.length) { alert("Pilih minimal 1 item untuk diimport"); return; }
 
-    const newItems = toImport.map(it => ({
-      nama_item: it.nama_item,
-      item_id: null, // Akan di-resolve saat submit
-      satuan: it.satuan || "",
-      qty_beli: it.qty_sisa > 0 ? String(it.qty_sisa) : String(it.qty),
-      harga_satuan: it.harga_beli > 0 ? String(it.harga_beli) : "",
-      alokasi: it.po_detail_id ? [{
-        po_detail_id: it.po_detail_id,
-        po_id: it.po_id,
-        nomor_po: selectedInvoice.nomor_po || it.nomor_po,
-        dapur: it.dapur,
-        qty_alokasi: it.qty_sisa > 0 ? it.qty_sisa : it.qty,
-      }] : [],
-    }));
+    const newItems = toImport.map(it => {
+      const qty = it.po_detail_id
+        ? Math.min(Number(it.qty) || 0, Number(it.qty_sisa) || 0)
+        : Number(it.qty) || 0;
+      return {
+        nama_item: it.nama_item,
+        item_id: null,
+        satuan: it.satuan || "",
+        qty_beli: String(qty),
+        harga_satuan: it.harga_beli > 0 ? String(it.harga_beli) : "",
+        alokasi: it.po_id ? [{
+          ...(it.po_detail_id ? { po_detail_id: it.po_detail_id } : { tambahan: true }),
+          po_id: it.po_id,
+          nomor_po: selectedInvoice.nomor_po || it.nomor_po,
+          dapur: it.dapur,
+          qty_alokasi: qty,
+        }] : [],
+      };
+    });
 
     // Tambahkan ke items yang sudah ada (yang kosong) atau ganti
     const existingEmpty = items.filter(it => !it.nama_item);
@@ -428,6 +472,13 @@ export default function BelanjaCreate() {
     }
   }, []);
 
+  useEffect(() => {
+    belanjaApi.availablePOs({
+      ...(form.dapur_id_alokasi ? { dapur_id: form.dapur_id_alokasi } : {}),
+      ...(form.jenis_po_alokasi ? { jenis_po: form.jenis_po_alokasi } : {}),
+    }).then(r => setAvailablePos(r.data)).catch(() => setAvailablePos([]));
+  }, [form.dapur_id_alokasi, form.jenis_po_alokasi]);
+
   const updateItem = (idx, patch) => {
     setItems(prev => prev.map((it, i) => i === idx ? { ...it, ...patch } : it));
   };
@@ -435,12 +486,19 @@ export default function BelanjaCreate() {
   const addItem = () => setItems(prev => [...prev, { nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
 
   const total = items.reduce((s, it) => s + (parseFloat(it.qty_beli) || 0) * (parseFloat(it.harga_satuan) || 0), 0);
+  const hasAllocationMismatch = items.some(it => {
+    const qty = parseFloat(it.qty_beli) || 0;
+    if (!it.nama_item || qty <= 0) return false;
+    const allocated = (it.alokasi || []).reduce((sum, allocation) => sum + (parseFloat(allocation.qty_alokasi) || 0), 0);
+    return Math.round(qty * 1000) !== Math.round(allocated * 1000);
+  });
 
   const handleSave = async () => {
     setError("");
     if (!form.tanggal_belanja) { setError("Tanggal belanja wajib diisi"); return; }
     const details = items.filter(it => it.nama_item && parseFloat(it.qty_beli) > 0);
     if (!details.length) { setError("Tambahkan minimal 1 item"); return; }
+    if (hasAllocationMismatch) { setError("Alokasikan seluruh qty setiap item ke PO sebelum menyimpan."); return; }
 
     setSaving(true);
     try {
@@ -464,9 +522,9 @@ export default function BelanjaCreate() {
           qty_beli: parseFloat(it.qty_beli),
           harga_satuan: parseFloat(it.harga_satuan) || 0,
           alokasi: (it.alokasi || [])
-            .filter(a => a.po_detail_id && parseFloat(a.qty_alokasi) > 0)
+            .filter(a => a.po_id && parseFloat(a.qty_alokasi) > 0)
             .map(a => ({
-              po_detail_id: a.po_detail_id,
+              ...(a.po_detail_id && !a.tambahan ? { po_detail_id: a.po_detail_id } : { tambahan: true }),
               po_id: a.po_id,
               qty_alokasi: parseFloat(a.qty_alokasi),
             })),
@@ -601,6 +659,7 @@ export default function BelanjaCreate() {
                             <input
                               type="checkbox"
                               checked={!!selectedItems[it.invoice_detail_id]}
+                              disabled={it.po_detail_id && !(it.qty_sisa > 0)}
                               onChange={e => toggleItemSelect(it.invoice_detail_id, e.target.checked)}
                               style={{ width: 16, height: 16, accentColor: "#6366f1", flexShrink: 0 }}
                             />
@@ -761,6 +820,7 @@ export default function BelanjaCreate() {
               jenisPo={form.jenis_po_alokasi}
               supplierList={supplierList}
               defaultSupplierId={form.supplier_id}
+              availablePos={availablePos}
             />
           ))}
 
@@ -833,7 +893,7 @@ export default function BelanjaCreate() {
           </div>
 
           <button className="btn btn-primary" style={{ width: "100%", fontSize: 15, padding: "12px" }}
-            disabled={saving} onClick={handleSave}>
+            disabled={saving || hasAllocationMismatch} onClick={handleSave}>
             {saving ? "⏳ Menyimpan..." : "✓ Selesai & Simpan Transaksi"}
           </button>
         </div>

@@ -58,23 +58,11 @@ def _text_similarity(left: str, right: str) -> int:
     return round(fuzz.token_set_ratio(left_text, right_text))
 
 
-def _sunday_saturday_range(value: date) -> tuple[date, date]:
-    start = value - timedelta(days=(value.weekday() + 1) % 7)
-    return start, start + timedelta(days=6)
-
-
-def _transaction_in_mutasi_period(mutasi: models.MutasiKas, transaksi: models.TransaksiBelanja) -> bool:
-    period_start, period_end = _sunday_saturday_range(mutasi.tanggal)
-    po_dates = []
-    for detail in getattr(transaksi, "details", []) or []:
-        for allocation in getattr(detail, "alokasi", []) or []:
-            po = getattr(allocation, "po", None)
-            if getattr(po, "tanggal_po", None) is not None:
-                po_dates.append(po.tanggal_po)
-
-    if po_dates:
-        return all(period_start <= po_date <= period_end for po_date in po_dates)
-    return True
+def _transaction_in_payment_window(
+    mutasi: models.MutasiKas,
+    transaksi: models.TransaksiBelanja,
+) -> bool:
+    return mutasi.tanggal - timedelta(days=9) <= transaksi.tanggal_belanja < mutasi.tanggal
 
 
 def _reference_found(reference: list[str], description_tokens: list[str]) -> bool:
@@ -231,7 +219,7 @@ def _rank_candidates(
     ranked = [
         (_candidate_signals(mutasi, item), item)
         for item in transactions
-        if _transaction_in_mutasi_period(mutasi, item)
+        if _transaction_in_payment_window(mutasi, item)
     ]
     ranked.sort(key=lambda pair: (
         not (pair[0]["nomor_referensi_cocok"] or pair[0]["nomor_po_cocok"]),
@@ -322,7 +310,7 @@ def _auto_match_pairs(unmatched: list, transactions: list) -> list[tuple]:
         valid_pairs = [
             (mutasi, transaksi)
             for mutasi, transaksi in zip(matching_mutasis, matching_transactions)
-            if _transaction_in_mutasi_period(mutasi, transaksi)
+            if _transaction_in_payment_window(mutasi, transaksi)
         ]
         if len(valid_pairs) == len(matching_mutasis):
             pairs.extend(valid_pairs)
@@ -678,18 +666,11 @@ def cocokkan_mutasi(
     )
     if len(transactions) != len(transaksi_ids):
         raise HTTPException(status_code=404, detail="Satu atau beberapa transaksi belanja tidak ditemukan.")
-    if len(transactions) > 1:
-        supplier_keys = {_supplier_key(transaksi) for transaksi in transactions}
-        if "" in supplier_keys or len(supplier_keys) != 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Beberapa transaksi hanya dapat dicocokkan jika berasal dari supplier yang sama.",
-            )
     for transaksi in transactions:
-        if not _transaction_in_mutasi_period(mutasi, transaksi):
+        if not _transaction_in_payment_window(mutasi, transaksi):
             raise HTTPException(
                 status_code=400,
-                detail="Tanggal transaksi/PO tidak berada dalam periode Minggu-Sabtu mutasi kas.",
+                detail="Tanggal belanja harus berada dalam 9 hari sebelum tanggal pembayaran.",
             )
 
     db.add_all([

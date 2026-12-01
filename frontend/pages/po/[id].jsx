@@ -14,6 +14,7 @@ export default function PODetail() {
   const [paguInfo, setPaguInfo] = useState(null);
   const [margin, setMargin] = useState(15); // default 15%
   const [belanjaStatus, setBelanjaStatus] = useState({}); // { po_detail_id: { qty_terbeli, qty_sisa, persen_terbeli } }
+  const [purchaseHealth, setPurchaseHealth] = useState(null);
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
   const [showSJModal, setShowSJModal] = useState(false);
   const [showAddItemModal, setShowAddItemModal] = useState(false);
@@ -50,6 +51,7 @@ export default function PODetail() {
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
   const isAkuntan = user?.role === "akuntan";
   const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
+  const canViewPurchaseHealth = ["super_admin", "admin", "finance"].includes(user?.role);
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
 
   const load = useCallback(() => {
@@ -80,11 +82,19 @@ export default function PODetail() {
             })
             .catch(() => {}));
         }
+        if (canViewPurchaseHealth) {
+          promises.push(poApi.belanjaHealth(id)
+            .then(r => setPurchaseHealth(r.data))
+            .catch(err => {
+              setPurchaseHealth(null);
+              setError(err.response?.data?.detail || "Gagal memuat pemeriksaan kesehatan PO");
+            }));
+        }
           
         Promise.all(promises).finally(() => setLoading(false));
       })
       .catch(() => { setError("PO tidak ditemukan"); setLoading(false); });
-  }, [id]);
+  }, [id, canViewPurchaseHealth, isAdmin]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -389,6 +399,78 @@ export default function PODetail() {
             </div>
           </div>
         </div>
+      )}
+
+      {canViewPurchaseHealth && purchaseHealth && (
+        <section className="card" style={{ marginBottom: 16, borderLeft: `4px solid ${purchaseHealth.checks.some(check => check.jenis === "error") ? "#ef4444" : purchaseHealth.checks.length ? "#f59e0b" : "#22c55e"}` }}>
+          <div className="card-title" style={{ marginBottom: 12 }}>🔎 Pemeriksaan PO, Invoice & Belanja</div>
+          {purchaseHealth.checks.length > 0 && (
+            <div style={{ display: "grid", gap: 6, marginBottom: 14 }}>
+              {purchaseHealth.checks.map((check, index) => (
+                <div key={`${check.kode}-${index}`} className={`alert ${check.jenis === "error" ? "alert-error" : "alert-warning"}`} style={{ margin: 0 }}>
+                  {check.pesan}
+                </div>
+              ))}
+            </div>
+          )}
+          {purchaseHealth.checks.length === 0 && (
+            <div style={{ color: "#166534", fontSize: 13, marginBottom: 12 }}>✓ Tidak ditemukan anomali pada alokasi pembelian dan total invoice.</div>
+          )}
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginBottom: 14 }}>
+            {purchaseHealth.items.map(item => (
+              <div key={item.po_detail_id} style={{ padding: 10, background: item.status === "lengkap" ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
+                <div style={{ fontWeight: 700 }}>{item.nama_item}</div>
+                <div style={{ color: "var(--color-muted)", marginTop: 4 }}>
+                  Terbeli {item.qty_terbeli}/{item.qty_rencana} {item.satuan || ""}
+                </div>
+                {item.qty_sisa > 0 && <div style={{ color: "#b45309" }}>Sisa belum dibeli: {item.qty_sisa}</div>}
+                {item.status === "alokasi_berlebih" && <div style={{ color: "#b91c1c" }}>Pembelian melebihi rencana</div>}
+              </div>
+            ))}
+          </div>
+
+          {purchaseHealth.nilai_belanja_tambahan > 0 && (
+            <div style={{ marginBottom: 12, fontSize: 13 }}>
+              Pembelian tambahan di luar baris rencana: <strong>{formatRupiah(purchaseHealth.nilai_belanja_tambahan)}</strong>
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: purchaseHealth.transactions.length || purchaseHealth.invoices.length ? 14 : 0 }}>
+            {purchaseHealth.invoices.map(invoice => (
+              <Link key={invoice.id} href={`/invoice/${invoice.id}`} className="btn btn-ghost btn-sm">
+                Invoice {invoice.nomor_invoice} · {invoice.status} · {formatRupiah(invoice.total)}
+                {invoice.sisa_piutang !== null && ` · Sisa ${formatRupiah(invoice.sisa_piutang)}`}
+              </Link>
+            ))}
+          </div>
+
+          {purchaseHealth.transactions.length > 0 ? (
+            <div className="table-wrapper">
+              <table>
+                <thead>
+                  <tr><th>Tanggal / Transaksi</th><th>Supplier</th><th>Item aktual yang masuk ke PO</th><th style={{ textAlign: "right" }}>Nilai</th></tr>
+                </thead>
+                <tbody>
+                  {purchaseHealth.transactions.map(transaction => (
+                    <tr key={transaction.id}>
+                      <td>{isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}<div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div></td>
+                      <td>{transaction.supplier_nama || "—"}</td>
+                      <td>{transaction.details.map((detail, index) => (
+                        <div key={`${detail.nama_item}-${index}`} style={{ fontSize: 12, marginBottom: 3 }}>
+                          {detail.nama_item} · {detail.qty_ke_po} {detail.tambahan_di_luar_rencana ? "(tambahan)" : ""}
+                        </div>
+                      ))}</td>
+                      <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(transaction.total_dialokasikan_ke_po)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div style={{ color: "var(--color-muted)", fontSize: 12 }}>Belum ada transaksi belanja aktual yang tercatat untuk PO ini.</div>
+          )}
+        </section>
       )}
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 20 }}>

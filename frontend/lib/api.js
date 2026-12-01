@@ -96,6 +96,8 @@ export const poApi = {
     .then(r => (r.data.data || []).find(p => p.tanggal_po === tanggal && p.jenis_po === jenisPo) || null),
   // Ambil status pembelian (qty terbeli) per item di PO
   belanjaStatus: (poId) => api.get(`/po/${poId}/belanja-status`),
+  belanjaHealth: (poId) => api.get(`/po/${poId}/health`),
+  healthOverview: () => api.get("/po/health"),
   // Sync harga jual dari Master Harga
   syncHarga: (id) => api.post(`/po/${id}/sync-harga`),
   syncAllHarga: () => api.post("/po/sync-all-harga"),
@@ -129,6 +131,7 @@ export const belanjaApi = {
   matchPO: (itemId, tanggal, dapurId, jenisPo) => api.get(`/belanja/match-po/${itemId}`, { params: { ...(tanggal ? { tanggal } : {}), ...(dapurId ? { dapur_id: dapurId } : {}), ...(jenisPo ? { jenis_po: jenisPo } : {}) } }),
   matchPOByName: (nama, tanggal, dapurId, jenisPo) => api.get(`/belanja/match-po-by-name`, { params: { nama, ...(tanggal ? { tanggal } : {}), ...(dapurId ? { dapur_id: dapurId } : {}), ...(jenisPo ? { jenis_po: jenisPo } : {}) } }),
   getInvoiceItems: (params) => api.get(`/belanja/invoice-items`, { params }),
+  availablePOs: (params) => api.get("/belanja/available-pos", { params }),
 };
 
 // ─── Rekonsiliasi Mutasi Kas ──────────────────────────────────────────────────

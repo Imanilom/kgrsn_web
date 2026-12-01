@@ -8,7 +8,7 @@ from routers.rekonsiliasi_kas import (
     _candidate_signals,
     _rank_candidates,
     _serialize_mutasi,
-    _transaction_in_mutasi_period,
+    _transaction_in_payment_window,
 )
 
 
@@ -59,14 +59,14 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         transactions = [
             SimpleNamespace(
                 id=11,
-                tanggal_belanja=date(2026, 11, 9),
+                tanggal_belanja=date(2026, 11, 8),
                 supplier_nama="Apipah",
                 supplier=None,
                 total=Decimal("10000"),
             ),
             SimpleNamespace(
                 id=12,
-                tanggal_belanja=date(2026, 11, 10),
+                tanggal_belanja=date(2026, 11, 8),
                 supplier_nama="APIPAH",
                 supplier=None,
                 total=Decimal("10000"),
@@ -83,14 +83,14 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         transactions = [
             SimpleNamespace(
                 id=11,
-                tanggal_belanja=date(2026, 11, 9),
+                tanggal_belanja=date(2026, 11, 8),
                 supplier_nama="CV Makmur",
                 supplier=None,
                 total=Decimal("10000"),
             ),
             SimpleNamespace(
                 id=12,
-                tanggal_belanja=date(2026, 11, 10),
+                tanggal_belanja=date(2026, 11, 8),
                 supplier_nama="Makmur",
                 supplier=None,
                 total=Decimal("10000"),
@@ -112,7 +112,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         same_name = SimpleNamespace(
             id=1,
             nomor_transaksi="TRX-999",
-            tanggal_belanja=date(2026, 11, 9),
+            tanggal_belanja=date(2026, 11, 8),
             supplier_nama="Koperasi Makmur",
             supplier=None,
             total=Decimal("10000"),
@@ -120,7 +120,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         matching_reference = SimpleNamespace(
             id=2,
             nomor_transaksi="REF-2026-001",
-            tanggal_belanja=date(2026, 11, 20),
+            tanggal_belanja=date(2026, 11, 8),
             supplier_nama="Supplier Lain",
             supplier=None,
             total=Decimal("10000"),
@@ -138,7 +138,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         ayam = SimpleNamespace(
             id=4,
             nomor_transaksi="TRX-004",
-            tanggal_belanja=date(2026, 11, 9),
+            tanggal_belanja=date(2026, 11, 8),
             supplier_nama="",
             supplier=None,
             total=Decimal("10000"),
@@ -164,7 +164,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         beras = SimpleNamespace(
             id=5,
             nomor_transaksi="TRX-005",
-            tanggal_belanja=date(2026, 11, 9),
+            tanggal_belanja=date(2026, 11, 8),
             supplier_nama="",
             supplier=None,
             total=Decimal("10000"),
@@ -183,7 +183,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         mutasi.deskripsi += " PO-AYAM-01"
         self.assertTrue(_candidate_signals(mutasi, ayam)["nomor_po_cocok"])
 
-    def test_candidate_must_follow_mutasi_sunday_saturday_period(self):
+    def test_candidate_must_be_bought_within_nine_days_before_payment(self):
         mutasi = _mutasi()
         mutasi.tanggal = date(2026, 11, 11)
         inside = SimpleNamespace(
@@ -220,7 +220,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         outside = SimpleNamespace(
             id=22,
             nomor_transaksi="TRX-OUT",
-            tanggal_belanja=date(2026, 11, 10),
+            tanggal_belanja=date(2026, 11, 1),
             supplier_nama="",
             supplier=None,
             total=Decimal("10000"),
@@ -249,11 +249,24 @@ class RekonsiliasiStatusTests(unittest.TestCase):
             ],
         )
 
-        self.assertTrue(_transaction_in_mutasi_period(mutasi, inside))
-        self.assertFalse(_transaction_in_mutasi_period(mutasi, outside))
+        self.assertTrue(_transaction_in_payment_window(mutasi, inside))
+        self.assertFalse(_transaction_in_payment_window(mutasi, outside))
         result = _rank_candidates(mutasi, [outside, inside])
         self.assertEqual([item["id"] for item in result], [inside.id])
         self.assertEqual(result[0]["nominal_per_po"][0]["subtotal"], 10000)
+
+    def test_payment_window_excludes_same_day_and_future_purchases(self):
+        mutasi = _mutasi()
+        mutasi.tanggal = date(2026, 11, 7)
+        boundary = SimpleNamespace(tanggal_belanja=date(2026, 10, 29))
+        older = SimpleNamespace(tanggal_belanja=date(2026, 10, 28))
+        same_day = SimpleNamespace(tanggal_belanja=date(2026, 11, 7))
+        future = SimpleNamespace(tanggal_belanja=date(2026, 11, 8))
+
+        self.assertTrue(_transaction_in_payment_window(mutasi, boundary))
+        self.assertFalse(_transaction_in_payment_window(mutasi, older))
+        self.assertFalse(_transaction_in_payment_window(mutasi, same_day))
+        self.assertFalse(_transaction_in_payment_window(mutasi, future))
 
 
 if __name__ == "__main__":

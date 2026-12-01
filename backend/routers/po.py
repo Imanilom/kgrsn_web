@@ -3,8 +3,8 @@
 """
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import func, or_
 from typing import Optional
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -816,6 +816,403 @@ def recommend_po_quantities(
         "history_points": sum(line["observations"] for line in recommendations),
     }
 
+
+
+def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
+    po_details = db.query(models.PODetail).filter(
+        models.PODetail.po_id == po.id
+    ).order_by(models.PODetail.urutan, models.PODetail.id).all()
+
+    planned_allocations = db.query(models.BelanjaPOAlokasi).options(
+        joinedload(models.BelanjaPOAlokasi.detail)
+        .joinedload(models.TransaksiBelanjDetail.transaksi)
+        .joinedload(models.TransaksiBelanja.supplier),
+        joinedload(models.BelanjaPOAlokasi.po_detail),
+    ).filter(models.BelanjaPOAlokasi.po_id == po.id).all()
+    extra_allocations = db.query(models.BelanjaPOTambahan).options(
+        joinedload(models.BelanjaPOTambahan.detail)
+        .joinedload(models.TransaksiBelanjDetail.transaksi)
+        .joinedload(models.TransaksiBelanja.supplier),
+    ).filter(models.BelanjaPOTambahan.po_id == po.id).all()
+
+    actual_by_line = {}
+    transaction_map = {}
+
+    def add_purchase_allocation(allocation, purchase_detail, transaction, po_detail, is_extra):
+        allocated_qty = Decimal(str(allocation.qty_alokasi or 0))
+        allocated_total = Decimal(str(allocation.subtotal or 0))
+        row = transaction_map.setdefault(transaction.id, {
+            "id": transaction.id,
+            "nomor_transaksi": transaction.nomor_transaksi,
+            "tanggal_belanja": transaction.tanggal_belanja.isoformat(),
+            "supplier_nama": (
+                transaction.supplier.nama
+                if transaction.supplier else transaction.supplier_nama
+            ),
+            "status": transaction.status.value if transaction.status else "draft",
+            "total_transaksi": float(transaction.total or 0),
+            "total_dialokasikan_ke_po": Decimal(0),
+            "details": [],
+        })
+        row["total_dialokasikan_ke_po"] += allocated_total
+        row["details"].append({
+            "nama_item": purchase_detail.nama_item,
+            "qty_beli": float(purchase_detail.qty_beli or 0),
+            "qty_ke_po": float(allocated_qty),
+            "harga_satuan": float(allocation.harga_satuan or 0),
+            "subtotal_ke_po": float(allocated_total),
+            "po_detail_id": po_detail.id if po_detail else None,
+            "nama_item_po": (
+                po_detail.nama_item_raw or (po_detail.item.nama_item if po_detail.item else "")
+                if po_detail else None
+            ),
+            "tambahan_di_luar_rencana": is_extra,
+        })
+        if po_detail:
+            line = actual_by_line.setdefault(po_detail.id, {
+                "qty_terbeli": Decimal(0),
+                "nilai_beli_aktual": Decimal(0),
+            })
+            line["qty_terbeli"] += allocated_qty
+            line["nilai_beli_aktual"] += allocated_total
+
+    for allocation in planned_allocations:
+        add_purchase_allocation(
+            allocation,
+            allocation.detail,
+            allocation.detail.transaksi,
+            allocation.po_detail,
+            False,
+        )
+    for allocation in extra_allocations:
+        add_purchase_allocation(
+            allocation,
+            allocation.detail,
+            allocation.detail.transaksi,
+            None,
+            True,
+        )
+
+    item_status = []
+    for po_detail in po_details:
+        actual = actual_by_line.get(po_detail.id, {})
+        qty_planned = Decimal(str(po_detail.qty or 0))
+        qty_purchased = actual.get("qty_terbeli", Decimal(0))
+        qty_remaining = qty_planned - qty_purchased
+        item_status.append({
+            "po_detail_id": po_detail.id,
+            "nama_item": po_detail.nama_item_raw or (po_detail.item.nama_item if po_detail.item else ""),
+            "qty_rencana": float(qty_planned),
+            "qty_terbeli": float(qty_purchased),
+            "qty_sisa": float(qty_remaining),
+            "satuan": po_detail.satuan,
+            "nilai_beli_aktual": float(actual.get("nilai_beli_aktual", Decimal(0))),
+            "status": (
+                "alokasi_berlebih" if qty_remaining < 0
+                else "belum_dibelanjakan" if qty_remaining > 0
+                else "lengkap"
+            ),
+        })
+
+    realisasi_ids = [
+        realisasi_id
+        for (realisasi_id,) in db.query(models.PORealisasi.id)
+        .filter(models.PORealisasi.po_id == po.id)
+        .all()
+    ]
+    invoice_conditions = [models.Invoice.po_id == po.id]
+    if realisasi_ids:
+        invoice_conditions.append(models.Invoice.realisasi_id.in_(realisasi_ids))
+    invoices = db.query(models.Invoice).options(
+        selectinload(models.Invoice.details)
+    ).filter(
+        or_(*invoice_conditions),
+        models.Invoice.status != models.InvoiceStatus.cancelled,
+    ).order_by(models.Invoice.tanggal_invoice, models.Invoice.id).all()
+    invoice_ids = [invoice.id for invoice in invoices]
+    receivables = {
+        receivable.invoice_id: receivable
+        for receivable in db.query(models.PiutangDapur).filter(
+            models.PiutangDapur.invoice_id.in_(invoice_ids)
+        ).all()
+    } if invoice_ids else {}
+
+    checks = []
+    if po.status == models.POStatus.invoiced and not invoices:
+        checks.append({
+            "kode": "invoice_tidak_ditemukan",
+            "pesan": "Status PO invoiced tetapi tidak ada invoice aktif yang terhubung.",
+            "jenis": "error",
+        })
+
+    invoice_status = []
+    for invoice in invoices:
+        detail_total = sum(
+            (Decimal(str(detail.subtotal or 0)) for detail in invoice.details),
+            Decimal(0),
+        )
+        total = Decimal(str(invoice.total or 0))
+        receivable = receivables.get(invoice.id)
+        status = invoice.status.value if invoice.status else "unpaid"
+        mismatch = detail_total != total
+        if mismatch:
+            checks.append({
+                "kode": "total_invoice_tidak_cocok",
+                "pesan": f"Total detail invoice {invoice.nomor_invoice} berbeda dari total invoice.",
+                "jenis": "error",
+            })
+        received = Decimal(str(receivable.jumlah_terbayar or 0)) if receivable else Decimal(0)
+        if not invoice.is_draft and receivable is None:
+            checks.append({
+                "kode": "piutang_invoice_tidak_ditemukan",
+                "pesan": f"Invoice {invoice.nomor_invoice} belum memiliki catatan piutang.",
+                "jenis": "warning",
+            })
+        if status == models.InvoiceStatus.paid.value and (
+            receivable is None or received < total
+        ):
+            checks.append({
+                "kode": "status_pembayaran_invoice_tidak_cocok",
+                "pesan": f"Invoice {invoice.nomor_invoice} ditandai lunas tetapi penerimaan Piutang belum tercatat penuh.",
+                "jenis": "warning",
+            })
+        invoice_status.append({
+            "id": invoice.id,
+            "nomor_invoice": invoice.nomor_invoice,
+            "tanggal_invoice": invoice.tanggal_invoice.isoformat(),
+            "status": status,
+            "total": float(total),
+            "total_detail": float(detail_total),
+            "total_detail_cocok": not mismatch,
+            "jumlah_diterima": float(received),
+            "sisa_piutang": float(receivable.sisa) if receivable else None,
+            "status_piutang": (
+                receivable.status.value if receivable and receivable.status else None
+            ),
+        })
+
+    for item in item_status:
+        if item["status"] == "alokasi_berlebih":
+            checks.append({
+                "kode": "pembelian_melebihi_rencana",
+                "pesan": f"Pembelian {item['nama_item']} melebihi qty PO.",
+                "jenis": "error",
+            })
+    for transaction in transaction_map.values():
+        transaction["total_dialokasikan_ke_po"] = float(
+            transaction["total_dialokasikan_ke_po"]
+        )
+
+    extra_purchase_total = sum(
+        Decimal(str(allocation.subtotal or 0))
+        for allocation in extra_allocations
+    )
+    return {
+        "po": {
+            "id": po.id,
+            "nomor_po": po.nomor_po,
+            "status": po.status.value if po.status else "draft",
+            "tanggal_po": po.tanggal_po.isoformat(),
+            "dapur": po.dapur.nama if po.dapur else None,
+            "total_nilai": float(po.total_nilai or 0),
+        },
+        "items": item_status,
+        "invoices": invoice_status,
+        "transactions": sorted(
+            transaction_map.values(),
+            key=lambda row: (row["tanggal_belanja"], row["nomor_transaksi"]),
+        ),
+        "nilai_belanja_tambahan": float(extra_purchase_total),
+        "checks": checks,
+    }
+
+
+@router.get("/health")
+def get_po_health_overview(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    )),
+):
+    active_pos = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.dapur)
+    ).filter(
+        models.PurchaseOrder.status != models.POStatus.cancelled
+    ).all()
+    invoice_rows = db.query(
+        models.Invoice.po_id,
+        models.Invoice.realisasi_id,
+    ).filter(
+        models.Invoice.status != models.InvoiceStatus.cancelled
+    ).all()
+    realisasi_po_ids = {
+        realisasi_id: po_id
+        for realisasi_id, po_id in db.query(
+            models.PORealisasi.id,
+            models.PORealisasi.po_id,
+        ).all()
+    }
+    invoices_by_po = {}
+    for invoice in invoice_rows:
+        po_id, realisasi_id = invoice
+        related_po_id = po_id or realisasi_po_ids.get(realisasi_id)
+        if related_po_id:
+            invoices_by_po.setdefault(related_po_id, True)
+
+    invoice_detail_totals = db.query(
+        models.InvoiceDetail.invoice_id.label("invoice_id"),
+        func.coalesce(func.sum(models.InvoiceDetail.subtotal), 0).label("total_detail"),
+    ).group_by(models.InvoiceDetail.invoice_id).subquery()
+    total_detail_expr = func.coalesce(invoice_detail_totals.c.total_detail, 0)
+    invoice_mismatches = [
+        {
+            "invoice_id": invoice_id,
+            "nomor_invoice": nomor_invoice,
+            "total": float(total or 0),
+            "total_detail": float(detail_total or 0),
+        }
+        for invoice_id, nomor_invoice, total, detail_total in db.query(
+            models.Invoice.id,
+            models.Invoice.nomor_invoice,
+            models.Invoice.total,
+            total_detail_expr,
+        ).outerjoin(
+            invoice_detail_totals,
+            invoice_detail_totals.c.invoice_id == models.Invoice.id,
+        ).filter(
+            models.Invoice.status != models.InvoiceStatus.cancelled,
+            total_detail_expr != func.coalesce(models.Invoice.total, 0),
+        ).all()
+    ]
+
+    po_without_invoice = [
+        {
+            "id": po.id,
+            "nomor_po": po.nomor_po,
+            "status": po.status.value if po.status else "draft",
+            "dapur": po.dapur.nama if po.dapur else None,
+        }
+        for po in active_pos
+        if po.status in (models.POStatus.approved, models.POStatus.delivered, models.POStatus.invoiced)
+        and not invoices_by_po.get(po.id)
+    ]
+
+    planned_allocations = db.query(
+        models.BelanjaPOAlokasi.detail_id.label("detail_id"),
+        func.sum(models.BelanjaPOAlokasi.qty_alokasi).label("qty"),
+    ).group_by(models.BelanjaPOAlokasi.detail_id).subquery()
+    extra_allocations = db.query(
+        models.BelanjaPOTambahan.detail_id.label("detail_id"),
+        func.sum(models.BelanjaPOTambahan.qty_alokasi).label("qty"),
+    ).group_by(models.BelanjaPOTambahan.detail_id).subquery()
+    allocated_qty_expr = (
+        func.coalesce(planned_allocations.c.qty, 0)
+        + func.coalesce(extra_allocations.c.qty, 0)
+    )
+    purchase_details = db.query(models.TransaksiBelanjDetail).outerjoin(
+        planned_allocations,
+        planned_allocations.c.detail_id == models.TransaksiBelanjDetail.id,
+    ).outerjoin(
+        extra_allocations,
+        extra_allocations.c.detail_id == models.TransaksiBelanjDetail.id,
+    ).filter(
+        func.coalesce(models.TransaksiBelanjDetail.qty_beli, 0) != allocated_qty_expr
+    ).options(
+        joinedload(models.TransaksiBelanjDetail.transaksi)
+        .joinedload(models.TransaksiBelanja.supplier),
+        selectinload(models.TransaksiBelanjDetail.alokasi)
+        .joinedload(models.BelanjaPOAlokasi.po),
+        selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
+        .joinedload(models.BelanjaPOTambahan.po),
+    ).all()
+    purchase_gaps = []
+    for detail in purchase_details:
+        qty = Decimal(str(detail.qty_beli or 0))
+        allocated = sum(
+            (Decimal(str(allocation.qty_alokasi or 0)) for allocation in detail.alokasi),
+            Decimal(0),
+        ) + sum(
+            (Decimal(str(allocation.qty_alokasi or 0)) for allocation in detail.alokasi_tambahan),
+            Decimal(0),
+        )
+        difference = qty - allocated
+        if difference == 0:
+            continue
+        transaction = detail.transaksi
+        purchase_gaps.append({
+            "transaksi_id": transaction.id,
+            "nomor_transaksi": transaction.nomor_transaksi,
+            "tanggal_belanja": transaction.tanggal_belanja.isoformat(),
+            "supplier_nama": transaction.supplier.nama if transaction.supplier else transaction.supplier_nama,
+            "detail_id": detail.id,
+            "nama_item": detail.nama_item,
+            "qty_beli": float(qty),
+            "qty_teralokasi": float(allocated),
+            "qty_belum_terpetakan": float(difference),
+            "selisih_nilai": float(difference * Decimal(str(detail.harga_satuan or 0))),
+            "status": "belum_terpetakan" if difference > 0 else "alokasi_berlebih",
+            "po_terkait": [
+                {"id": allocation.po_id, "nomor_po": allocation.po.nomor_po if allocation.po else None}
+                for allocation in detail.alokasi
+            ] + [
+                {"id": allocation.po_id, "nomor_po": allocation.po.nomor_po if allocation.po else None}
+                for allocation in detail.alokasi_tambahan
+            ],
+        })
+
+    po_details = db.query(models.PODetail).join(models.PurchaseOrder).filter(
+        models.PurchaseOrder.status != models.POStatus.cancelled
+    ).all()
+    planned_quantities = {}
+    po_detail_ids = [detail.id for detail in po_details]
+    if po_detail_ids:
+        for detail_id, qty in db.query(
+            models.BelanjaPOAlokasi.po_detail_id,
+            func.sum(models.BelanjaPOAlokasi.qty_alokasi),
+        ).filter(
+            models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids)
+        ).group_by(models.BelanjaPOAlokasi.po_detail_id).all():
+            planned_quantities[detail_id] = Decimal(str(qty or 0))
+    outstanding_po_lines = sum(
+        1
+        for detail in po_details
+        if Decimal(str(detail.qty or 0)) > planned_quantities.get(detail.id, Decimal(0))
+    )
+
+    return {
+        "summary": {
+            "jumlah_po_aktif": len(active_pos),
+            "po_perlu_invoice": len(po_without_invoice),
+            "baris_po_belum_dibelanjakan": outstanding_po_lines,
+            "baris_transaksi_perlu_pemetaan": sum(
+                gap["status"] == "belum_terpetakan" for gap in purchase_gaps
+            ),
+            "baris_transaksi_alokasi_berlebih": sum(
+                gap["status"] == "alokasi_berlebih" for gap in purchase_gaps
+            ),
+            "invoice_total_tidak_cocok": len(invoice_mismatches),
+        },
+        "po_perlu_invoice": po_without_invoice,
+        "transaksi_perlu_pemetaan": purchase_gaps[:100],
+        "invoice_total_tidak_cocok": invoice_mismatches,
+        "jumlah_transaksi_perlu_pemetaan": len(purchase_gaps),
+    }
+
+
+@router.get("/{po_id}/health")
+def get_po_purchase_health(
+    po_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.dapur)
+    ).filter(models.PurchaseOrder.id == po_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan.")
+    return _po_purchase_health(db, po)
 
 
 @router.get("/{po_id}", response_model=schemas.POOut)

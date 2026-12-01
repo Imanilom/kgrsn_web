@@ -884,6 +884,7 @@ class TransaksiBelanjDetail(Base):
     transaksi       = relationship("TransaksiBelanja", back_populates="details")
     item            = relationship("MasterItem")
     alokasi         = relationship("BelanjaPOAlokasi", back_populates="detail", cascade="all, delete-orphan")
+    alokasi_tambahan = relationship("BelanjaPOTambahan", back_populates="detail", cascade="all, delete-orphan")
 
 
 class BelanjaPOAlokasi(Base):
@@ -905,6 +906,21 @@ class BelanjaPOAlokasi(Base):
     detail          = relationship("TransaksiBelanjDetail", back_populates="alokasi")
     po              = relationship("PurchaseOrder")
     po_detail       = relationship("PODetail", back_populates="alokasi_belanja")
+
+
+class BelanjaPOTambahan(Base):
+    """Pembelian aktual di luar baris rencana, tetap ditautkan ke PO sumber."""
+    __tablename__ = "belanja_po_tambahan"
+
+    id              = Column(Integer, primary_key=True, index=True)
+    detail_id       = Column(Integer, ForeignKey("transaksi_belanj_detail.id"), nullable=False)
+    po_id           = Column(Integer, ForeignKey("purchase_order.id"), nullable=False)
+    qty_alokasi     = Column(Numeric(10, 3), nullable=False)
+    harga_satuan    = Column(Numeric(15, 2), nullable=False)
+    subtotal        = Column(Numeric(15, 2), nullable=False)
+
+    detail          = relationship("TransaksiBelanjDetail", back_populates="alokasi_tambahan")
+    po              = relationship("PurchaseOrder")
 
 
 class InvoiceKendaraan(Base):

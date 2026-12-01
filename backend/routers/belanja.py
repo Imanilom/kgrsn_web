@@ -55,6 +55,7 @@ def _validate_belanja_allocations(
     allocation_po_ids: dict[int, int] = {}
     allocation_item_ids: dict[int, int] = {}
     po_detail_ids = set()
+    extra_po_ids = set()
 
     for detail in details:
         try:
@@ -71,13 +72,22 @@ def _validate_belanja_allocations(
         for allocation in detail.get("alokasi", []):
             try:
                 qty = Decimal(str(allocation["qty_alokasi"]))
-                po_detail_id = int(allocation["po_detail_id"])
                 po_id = int(allocation["po_id"])
                 item_id = int(detail["item_id"]) if detail.get("item_id") else None
             except (KeyError, TypeError, ValueError, InvalidOperation):
-                raise HTTPException(status_code=422, detail="Alokasi harus berisi ID PO, ID detail PO, dan qty yang valid.") from None
+                raise HTTPException(status_code=422, detail="Alokasi harus berisi ID PO dan qty yang valid.") from None
             if qty <= 0:
                 raise HTTPException(status_code=400, detail="Qty alokasi PO harus lebih besar dari 0.")
+
+            raw_po_detail_id = allocation.get("po_detail_id")
+            if raw_po_detail_id in (None, "") or allocation.get("tambahan"):
+                extra_po_ids.add(po_id)
+                row_allocated += qty
+                continue
+            try:
+                po_detail_id = int(raw_po_detail_id)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="ID detail PO tidak valid.") from None
 
             if po_detail_id in allocation_po_ids and allocation_po_ids[po_detail_id] != po_id:
                 raise HTTPException(status_code=400, detail="Detail PO yang sama tidak boleh merujuk ke PO berbeda.")
@@ -96,6 +106,24 @@ def _validate_belanja_allocations(
                 status_code=400,
                 detail=f"Total alokasi ({row_allocated}) melebihi qty beli ({qty_beli}) untuk {detail.get('nama_item', 'item')}.",
             )
+        if row_allocated != qty_beli:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Seluruh qty belanja ({qty_beli}) untuk {detail.get('nama_item', 'item')} "
+                    "harus dialokasikan ke baris PO."
+                ),
+            )
+
+    referenced_po_ids = set(allocation_po_ids.values()) | extra_po_ids
+    if referenced_po_ids:
+        referenced_pos = db.query(models.PurchaseOrder).filter(
+            models.PurchaseOrder.id.in_(referenced_po_ids)
+        ).all()
+        if len(referenced_pos) != len(referenced_po_ids):
+            raise HTTPException(status_code=404, detail="Satu atau lebih PO tidak ditemukan.")
+        if any(po.status == models.POStatus.cancelled for po in referenced_pos):
+            raise HTTPException(status_code=400, detail="Belanja tidak dapat dialokasikan ke PO yang dibatalkan.")
 
     if not po_detail_ids:
         return {}
@@ -152,6 +180,28 @@ def _validate_belanja_allocations(
             )
 
     return po_details_by_id
+
+
+def _create_po_allocation(db: Session, detail, allocation: dict, harga: Decimal) -> None:
+    qty = Decimal(str(allocation["qty_alokasi"]))
+    if allocation.get("tambahan") or allocation.get("po_detail_id") in (None, ""):
+        db.add(models.BelanjaPOTambahan(
+            detail_id=detail.id,
+            po_id=int(allocation["po_id"]),
+            qty_alokasi=qty,
+            harga_satuan=harga,
+            subtotal=qty * harga,
+        ))
+        return
+
+    db.add(models.BelanjaPOAlokasi(
+        detail_id=detail.id,
+        po_id=int(allocation["po_id"]),
+        po_detail_id=int(allocation["po_detail_id"]),
+        qty_alokasi=qty,
+        harga_satuan=harga,
+        subtotal=qty * harga,
+    ))
 
 
 def sync_po_and_invoice_from_belanja(
@@ -528,6 +578,35 @@ def match_po_untuk_item(
     return _cari_po_untuk_item(db, item_id, tanggal, dapur_id, jenis_po=jenis_po)
 
 
+@router.get("/available-pos")
+def available_pos_for_purchase(
+    dapur_id: Optional[int] = None,
+    jenis_po: Optional[models.JenisPO] = None,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_admin),
+):
+    query = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.dapur)
+    ).filter(
+        models.PurchaseOrder.status != models.POStatus.cancelled
+    )
+    if dapur_id:
+        query = query.filter(models.PurchaseOrder.dapur_id == dapur_id)
+    if jenis_po:
+        query = query.filter(models.PurchaseOrder.jenis_po == jenis_po)
+    return [
+        {
+            "id": po.id,
+            "nomor_po": po.nomor_po,
+            "tanggal_po": str(po.tanggal_po),
+            "status": po.status.value if po.status else None,
+            "dapur": po.dapur.nama if po.dapur else "-",
+            "dapur_id": po.dapur_id,
+        }
+        for po in query.order_by(models.PurchaseOrder.tanggal_po.desc(), models.PurchaseOrder.id.desc()).all()
+    ]
+
+
 @router.get("/invoice-items")
 def get_invoice_items_for_belanja(
     supplier_id: Optional[int] = None,
@@ -682,6 +761,10 @@ def list_belanja(
             .joinedload(models.BelanjaPOAlokasi.po)
             .joinedload(models.PurchaseOrder.dapur),
             selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
+            .joinedload(models.BelanjaPOTambahan.po)
+            .joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.TransaksiBelanja.details)
             .joinedload(models.TransaksiBelanjDetail.item),
         )
     )
@@ -715,6 +798,10 @@ def get_belanja(
             .selectinload(models.TransaksiBelanjDetail.alokasi)
             .joinedload(models.BelanjaPOAlokasi.po_detail),
             selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
+            .joinedload(models.BelanjaPOTambahan.po)
+            .joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.TransaksiBelanja.details)
             .joinedload(models.TransaksiBelanjDetail.item),
         )
         .filter(models.TransaksiBelanja.id == transaksi_id)
@@ -746,7 +833,7 @@ def create_belanja(
           qty_beli: float,
           harga_satuan: float,
           alokasi: [
-            { po_detail_id: int, po_id: int, qty_alokasi: float }
+            { po_id: int, qty_alokasi: float, po_detail_id?: int, tambahan?: bool }
           ]
         }
       ]
@@ -831,17 +918,8 @@ def create_belanja(
             db.flush()
 
             for allocation in detail_payload.get("alokasi", []):
-                qty_alokasi = Decimal(str(allocation["qty_alokasi"]))
-                alokasi = models.BelanjaPOAlokasi(
-                    detail_id=detail.id,
-                    po_id=allocation["po_id"],
-                    po_detail_id=allocation["po_detail_id"],
-                    qty_alokasi=qty_alokasi,
-                    harga_satuan=harga,
-                    subtotal=qty_alokasi * harga,
-                )
-                db.add(alokasi)
-                affected_po_ids.add(allocation["po_id"])
+                _create_po_allocation(db, detail, allocation, harga)
+                affected_po_ids.add(int(allocation["po_id"]))
 
         transaksi.total = total
         transactions.append(transaksi)
@@ -923,10 +1001,17 @@ def update_belanja(
     
     # Kumpulkan po_id lama sebelum alokasi dihapus
     affected_po_ids = set()
+    existing_detail_ids = [detail.id for detail in t.details]
     for detail in t.details:
         for alok in detail.alokasi:
             affected_po_ids.add(alok.po_id)
+        for alok in detail.alokasi_tambahan:
+            affected_po_ids.add(alok.po_id)
         db.query(models.BelanjaPOAlokasi).filter(models.BelanjaPOAlokasi.detail_id == detail.id).delete()
+    if existing_detail_ids:
+        db.query(models.BelanjaPOTambahan).filter(
+            models.BelanjaPOTambahan.detail_id.in_(existing_detail_ids)
+        ).delete(synchronize_session=False)
     db.query(models.TransaksiBelanjDetail).filter(models.TransaksiBelanjDetail.transaksi_id == t.id).delete()
     
     db.flush()
@@ -952,19 +1037,8 @@ def update_belanja(
 
         # Simpan alokasi ke PO
         for alok in d.get("alokasi", []):
-            qty_alok = Decimal(str(alok["qty_alokasi"]))
-            if qty_alok <= 0:
-                continue
-            alokasi = models.BelanjaPOAlokasi(
-                detail_id=detail.id,
-                po_id=alok["po_id"],
-                po_detail_id=alok["po_detail_id"],
-                qty_alokasi=qty_alok,
-                harga_satuan=harga,
-                subtotal=qty_alok * harga,
-            )
-            db.add(alokasi)
-            affected_po_ids.add(alok["po_id"])
+            _create_po_allocation(db, detail, alok, harga)
+            affected_po_ids.add(int(alok["po_id"]))
 
     t.total = total
 
@@ -1060,6 +1134,8 @@ def delete_belanja(
     affected_po_ids = set()
     for detail in t.details:
         for alok in detail.alokasi:
+            affected_po_ids.add(alok.po_id)
+        for alok in detail.alokasi_tambahan:
             affected_po_ids.add(alok.po_id)
 
     db.delete(t)
@@ -1255,6 +1331,19 @@ def _serialize_transaksi(t: models.TransaksiBelanja, detail: bool = False) -> di
                 "qty_alokasi": float(a.qty_alokasi or 0),
                 "harga_satuan": float(a.harga_satuan or 0),
                 "subtotal": float(a.subtotal or 0),
+            })
+        for a in (d.alokasi_tambahan or []):
+            detail_data["alokasi"].append({
+                "id": a.id,
+                "po_id": a.po_id,
+                "nomor_po": a.po.nomor_po if a.po else None,
+                "tanggal_po": str(a.po.tanggal_po) if a.po else None,
+                "dapur": a.po.dapur.nama if (a.po and a.po.dapur) else None,
+                "po_detail_id": None,
+                "qty_alokasi": float(a.qty_alokasi or 0),
+                "harga_satuan": float(a.harga_satuan or 0),
+                "subtotal": float(a.subtotal or 0),
+                "tambahan": True,
             })
         result["details"].append(detail_data)
     return result

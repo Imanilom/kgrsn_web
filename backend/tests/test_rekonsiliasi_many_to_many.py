@@ -21,10 +21,10 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def _transaction(self, number, supplier, total):
+    def _transaction(self, number, supplier, total, purchase_date=date(2026, 11, 8)):
         transaction = models.TransaksiBelanja(
             nomor_transaksi=number,
-            tanggal_belanja=date(2026, 11, 9),
+            tanggal_belanja=purchase_date,
             supplier_nama=supplier,
             total=Decimal(str(total)),
         )
@@ -79,19 +79,18 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             2,
         )
 
-    def test_rejects_multiple_suppliers(self):
+    def test_one_transfer_can_match_transactions_from_multiple_suppliers(self):
         first = self._transaction("TRX-1", "Supplier A", 600)
         second = self._transaction("TRX-2", "Supplier B", 500)
         mutasi = self._mutasi(1000)
 
-        with self.assertRaises(HTTPException) as error:
-            self._match(mutasi, [first.id, second.id])
+        result = self._match(mutasi, [first.id, second.id])
 
-        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(len(result["transaksi_belanja"]), 2)
         self.assertEqual(
             self.db.query(models.MutasiKasTransaksi)
             .filter_by(mutasi_kas_id=mutasi.id).count(),
-            0,
+            2,
         )
 
     def test_migration_copies_existing_legacy_match(self):
@@ -127,6 +126,44 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
 
         self.assertEqual([candidate["id"] for candidate in candidates], [matching.id])
         self.assertEqual(candidates[0]["selisih_nominal"], 250)
+
+    def test_candidate_search_only_includes_purchases_in_nine_days_before_payment(self):
+        in_window = self._transaction(
+            "TRX-IN", "Supplier Dicari", 1250, date(2026, 10, 29)
+        )
+        self._transaction("TRX-OLD", "Supplier Dicari", 1000, date(2026, 10, 1))
+        self._transaction("TRX-SAME-DAY", "Supplier Dicari", 1000, date(2026, 11, 7))
+        self._transaction("TRX-FUTURE", "Supplier Dicari", 1000, date(2026, 11, 8))
+        mutasi = self._mutasi(1000)
+        mutasi.tanggal = date(2026, 11, 7)
+        self.db.commit()
+
+        candidates = cari_kandidat_transaksi(
+            mutasi.id,
+            "Dicari",
+            self.db,
+            object(),
+        )
+
+        self.assertEqual([candidate["id"] for candidate in candidates], [in_window.id])
+
+    def test_manual_match_rejects_purchase_outside_nine_day_window(self):
+        too_old = self._transaction(
+            "TRX-OLD", "Supplier A", 1000, date(2026, 10, 1)
+        )
+        mutasi = self._mutasi(1000)
+        mutasi.tanggal = date(2026, 11, 7)
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as error:
+            self._match(mutasi, [too_old.id])
+
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(
+            self.db.query(models.MutasiKasTransaksi)
+            .filter_by(mutasi_kas_id=mutasi.id).count(),
+            0,
+        )
 
 
 if __name__ == "__main__":

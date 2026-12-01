@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 from database import Base
 from routers.belanja import _validate_belanja_allocations, create_belanja
+from routers.po import _po_purchase_health, get_po_health_overview
 
 
 class BelanjaAllocationValidationTests(unittest.TestCase):
@@ -87,6 +88,120 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
 
         self.assertIn("melebihi qty beli", error.exception.detail)
 
+    def test_rejects_unallocated_purchase(self):
+        detail = self._detail("2", "0")
+        detail["alokasi"] = []
+
+        with self.assertRaises(HTTPException) as error:
+            _validate_belanja_allocations(self.db, [detail])
+
+        self.assertIn("seluruh qty belanja", error.exception.detail.lower())
+
+    def test_accepts_purchase_allocated_as_po_extra(self):
+        detail = {
+            "nama_item": "Item tambahan",
+            "qty_beli": "2",
+            "harga_satuan": "1500",
+            "alokasi": [{
+                "po_id": self.po_id,
+                "tambahan": True,
+                "qty_alokasi": "2",
+            }],
+        }
+
+        _validate_belanja_allocations(self.db, [detail])
+
+        result = create_belanja({
+            "tanggal_belanja": "2026-11-09",
+            "is_lunas": True,
+            "details": [detail],
+        }, self.db, SimpleNamespace(id=None))
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            id=result["id"]
+        ).one()
+
+        self.assertEqual(len(transaction.details[0].alokasi_tambahan), 1)
+        self.assertEqual(transaction.details[0].alokasi_tambahan[0].po_id, self.po_id)
+        self.assertEqual(transaction.details[0].alokasi_tambahan[0].qty_alokasi, Decimal("2.000"))
+        health = _po_purchase_health(
+            self.db,
+            self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one(),
+        )
+        self.assertEqual(len(health["transactions"]), 1)
+        self.assertTrue(health["transactions"][0]["details"][0]["tambahan_di_luar_rencana"])
+        self.assertEqual(health["nilai_belanja_tambahan"], 3000)
+
+    def test_rejects_allocation_to_cancelled_po(self):
+        cancelled_po = models.PurchaseOrder(
+            nomor_po="PO-CANCELLED",
+            dapur_id=self.db.query(models.Dapur.id).scalar(),
+            tanggal_po=date(2026, 11, 9),
+            status=models.POStatus.cancelled,
+        )
+        self.db.add(cancelled_po)
+        self.db.commit()
+        detail = {
+            "nama_item": "Item tambahan",
+            "qty_beli": "1",
+            "harga_satuan": "1000",
+            "alokasi": [{
+                "po_id": cancelled_po.id,
+                "tambahan": True,
+                "qty_alokasi": "1",
+            }],
+        }
+
+        with self.assertRaises(HTTPException) as error:
+            _validate_belanja_allocations(self.db, [detail])
+
+        self.assertIn("dibatalkan", error.exception.detail)
+
+    def test_health_overview_finds_legacy_unallocated_purchase(self):
+        transaction_id = self._existing_transaction(Decimal("2"))
+        self.db.query(models.BelanjaPOAlokasi).delete(synchronize_session=False)
+        self.db.commit()
+
+        overview = get_po_health_overview(self.db, SimpleNamespace(id=None))
+
+        self.assertEqual(overview["jumlah_transaksi_perlu_pemetaan"], 1)
+        self.assertEqual(overview["transaksi_perlu_pemetaan"][0]["transaksi_id"], transaction_id)
+        self.assertEqual(overview["summary"]["baris_transaksi_perlu_pemetaan"], 1)
+
+    def test_health_reports_invoice_header_detail_mismatch(self):
+        invoice = models.Invoice(
+            nomor_invoice="INV-TEST",
+            po_id=self.po_id,
+            tanggal_invoice=date(2026, 11, 10),
+            total=Decimal("1000"),
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            nama_item="Beras",
+            qty=Decimal("1"),
+            subtotal=Decimal("900"),
+        ))
+        self.db.commit()
+
+        po_health = _po_purchase_health(
+            self.db,
+            self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one(),
+        )
+        overview = get_po_health_overview(self.db, SimpleNamespace(id=None))
+
+        self.assertIn("total_invoice_tidak_cocok", {check["kode"] for check in po_health["checks"]})
+        self.assertEqual(overview["summary"]["invoice_total_tidak_cocok"], 1)
+        self.assertEqual(overview["invoice_total_tidak_cocok"][0]["nomor_invoice"], "INV-TEST")
+
+    def test_rejects_partially_allocated_purchase(self):
+        detail = self._detail("2", "1")
+
+        with self.assertRaises(HTTPException) as error:
+            _validate_belanja_allocations(self.db, [detail])
+
+        self.assertIn("seluruh qty belanja", error.exception.detail.lower())
+
     def test_rejects_allocation_above_remaining_po_quantity(self):
         self._existing_transaction(Decimal("3"))
 
@@ -108,14 +223,35 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         first_supplier = models.Supplier(kode="SUP-1", nama="Supplier Satu")
         second_supplier = models.Supplier(kode="SUP-2", nama="Supplier Dua")
         self.db.add_all([first_supplier, second_supplier])
+        first_detail = self.po_detail
+        first_detail.qty = Decimal("1.000")
+        second_detail = models.PODetail(
+            po_id=self.po_id,
+            nama_item_raw="Telur",
+            qty=Decimal("2.000"),
+            harga_satuan=Decimal("500"),
+        )
+        self.db.add(second_detail)
         self.db.commit()
 
         result = create_belanja({
             "tanggal_belanja": "2026-11-09",
             "is_lunas": True,
             "details": [
-                {"nama_item": "Beras", "qty_beli": 1, "harga_satuan": 1000, "supplier_id": first_supplier.id},
-                {"nama_item": "Telur", "qty_beli": 2, "harga_satuan": 500, "supplier_id": second_supplier.id},
+                {
+                    "nama_item": "Beras",
+                    "qty_beli": 1,
+                    "harga_satuan": 1000,
+                    "supplier_id": first_supplier.id,
+                    "alokasi": [{"po_id": self.po_id, "po_detail_id": first_detail.id, "qty_alokasi": 1}],
+                },
+                {
+                    "nama_item": "Telur",
+                    "qty_beli": 2,
+                    "harga_satuan": 500,
+                    "supplier_id": second_supplier.id,
+                    "alokasi": [{"po_id": self.po_id, "po_detail_id": second_detail.id, "qty_alokasi": 2}],
+                },
             ],
         }, self.db, SimpleNamespace(id=None))
 
