@@ -10,6 +10,13 @@ class RoleAccessTests(unittest.TestCase):
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/po/"))
         self.assertFalse(has_role_access(models.UserRole.auditor, "GET", "/api/auth/users"))
 
+    def test_auditor_can_reconcile_but_cannot_write_other_data(self):
+        self.assertTrue(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/import"))
+        self.assertTrue(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/match"))
+        self.assertTrue(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/unmatch"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/belanja/"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/delete"))
+
     def test_auditor_can_download_audit_documents(self):
         self.assertTrue(
             has_role_access(

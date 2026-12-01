@@ -30,6 +30,7 @@ _ROLE_READ_PATHS = (
     "/api/notifikasi",
     "/api/po",
     "/api/rekap-pembelanjaan",
+    "/api/rekonsiliasi-kas",
     "/api/realisasi",
     "/api/surat-jalan",
     "/api/supplier",
@@ -61,6 +62,12 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("PUT", r"/api/invoice/details/\d+"),
     ("PUT", r"/api/invoice/\d+/details/reorder"),
 )
+_AUDITOR_RECONCILIATION_WRITE_PATHS = (
+    r"/api/rekonsiliasi-kas/import",
+    r"/api/rekonsiliasi-kas/auto-match",
+    r"/api/rekonsiliasi-kas/\d+/match",
+    r"/api/rekonsiliasi-kas/\d+/unmatch",
+)
 
 
 def has_role_access(role: models.UserRole, method: str, path: str) -> bool:
@@ -70,7 +77,12 @@ def has_role_access(role: models.UserRole, method: str, path: str) -> bool:
     in_role_scope = any(path == prefix or path.startswith(prefix + "/") for prefix in _ROLE_READ_PATHS)
 
     if role == models.UserRole.auditor:
-        return method in _READ_METHODS and in_role_scope
+        if method in _READ_METHODS and in_role_scope:
+            return True
+        return method == "POST" and any(
+            re.fullmatch(pattern, path)
+            for pattern in _AUDITOR_RECONCILIATION_WRITE_PATHS
+        )
 
     if role == models.UserRole.admin_koperasi:
         if method in _READ_METHODS:

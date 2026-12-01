@@ -88,10 +88,10 @@ const menuGroups = [
   },
   {
     label: "Kas & Rekonsiliasi",
-    roles: ["admin", "super_admin", "finance"],
+    roles: ["admin", "super_admin", "finance", "auditor"],
     items: [
-      { href: "/arus-kas", icon: "💸", label: "Arus Kas" },
-      { href: "/rekonsiliasi-kas", icon: "🏦", label: "Cocokkan Mutasi Kas" },
+      { href: "/arus-kas", icon: "💸", label: "Arus Kas", roles: ["admin", "super_admin", "finance"] },
+      { href: "/rekonsiliasi-kas", icon: "🏦", label: "Cocokkan Mutasi Kas", roles: ["admin", "super_admin", "finance", "auditor"] },
     ],
   },
 ];
