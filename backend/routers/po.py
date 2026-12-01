@@ -716,16 +716,31 @@ def recommend_po_quantities(
 
     history_by_item = {}
     if selected_ids:
-        rows = db.query(
+        actual_transaction = or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+        )
+        allocated_rows = db.query(
             models.PurchaseOrder.tanggal_po,
             models.PurchaseOrder.jumlah_pm_kecil,
             models.PurchaseOrder.jumlah_pm_besar,
             models.PODetail.item_id,
-            models.PODetail.qty,
+            models.TransaksiBelanjDetail.satuan,
             models.PODetail.satuan,
+            models.BelanjaPOAlokasi.qty_alokasi,
         ).join(
             models.PODetail, models.PODetail.po_id == models.PurchaseOrder.id
+        ).join(
+            models.BelanjaPOAlokasi,
+            models.BelanjaPOAlokasi.po_detail_id == models.PODetail.id,
+        ).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
         ).filter(
+            models.BelanjaPOAlokasi.po_id == models.PurchaseOrder.id,
             models.PurchaseOrder.dapur_id == payload.dapur_id,
             models.PurchaseOrder.tanggal_po >= history_start,
             models.PurchaseOrder.tanggal_po < payload.tanggal_po,
@@ -736,12 +751,49 @@ def recommend_po_quantities(
             )),
             models.PurchaseOrder.jenis_po == models.JenisPO.bahan_baku,
             models.PODetail.item_id.in_(selected_ids),
+            actual_transaction,
+        ).all()
+        extra_rows = db.query(
+            models.PurchaseOrder.tanggal_po,
+            models.PurchaseOrder.jumlah_pm_kecil,
+            models.PurchaseOrder.jumlah_pm_besar,
+            models.TransaksiBelanjDetail.item_id,
+            models.TransaksiBelanjDetail.satuan,
+            models.TransaksiBelanjDetail.satuan,
+            models.BelanjaPOTambahan.qty_alokasi,
+        ).join(
+            models.BelanjaPOTambahan,
+            models.BelanjaPOTambahan.po_id == models.PurchaseOrder.id,
+        ).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOTambahan.detail_id,
+        ).join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+        ).filter(
+            models.PurchaseOrder.dapur_id == payload.dapur_id,
+            models.PurchaseOrder.tanggal_po >= history_start,
+            models.PurchaseOrder.tanggal_po < payload.tanggal_po,
+            models.PurchaseOrder.status.in_((
+                models.POStatus.approved,
+                models.POStatus.delivered,
+                models.POStatus.invoiced,
+            )),
+            models.PurchaseOrder.jenis_po == models.JenisPO.bahan_baku,
+            models.TransaksiBelanjDetail.item_id.in_(selected_ids),
+            actual_transaction,
         ).all()
 
-        for po_date, po_pm_kecil, po_pm_besar, item_id, raw_qty, source_unit in rows:
+        for po_date, po_pm_kecil, po_pm_besar, item_id, actual_unit, planned_unit, raw_qty in (
+            allocated_rows + extra_rows
+        ):
             master_item = master_items.get(item_id)
-            target_unit = master_item.satuan if master_item else source_unit
-            qty = convert_quantity(raw_qty, source_unit or target_unit, target_unit or source_unit)
+            target_unit = master_item.satuan if master_item else actual_unit or planned_unit
+            qty = convert_quantity(
+                raw_qty,
+                actual_unit or planned_unit or target_unit,
+                target_unit or actual_unit or planned_unit,
+            )
             if qty is None or qty <= 0:
                 continue
 
@@ -820,6 +872,7 @@ def recommend_po_quantities(
         "budget_limited": optimized["budget_limited"],
         "model_items": sum(line["source"] == "random_forest" for line in recommendations),
         "history_points": sum(line["observations"] for line in recommendations),
+        "history_source": "transaksi_belanja_aktual",
     }
 
 
