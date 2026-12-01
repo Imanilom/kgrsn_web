@@ -72,13 +72,15 @@ export default function POPage() {
     }
   };
 
-  const handleDeletePO = async (id, isCancelled) => {
-    const msg = isCancelled
-      ? "Hapus permanen PO yang dibatalkan ini? Data PO akan dihapus selamanya dari database."
+  const handleDeletePO = async (id, permanent, status) => {
+    const msg = permanent
+      ? status === "approved"
+        ? "Hapus permanen PO approved ini? Estimasi hutang dan transaksi otomatis yang belum dikonfirmasi akan ikut dihapus. PO dengan transaksi aktual, pembayaran, invoice, surat jalan, atau realisasi tidak dapat dihapus."
+        : "Hapus permanen PO yang dibatalkan ini?"
       : "Batalkan PO ini?";
     if (!confirm(msg)) return;
     try {
-      await poApi.delete(id, isCancelled);
+      await poApi.delete(id, permanent);
       load();
     } catch (err) {
       alert(err.response?.data?.detail || "Gagal menghapus/membatalkan PO");
@@ -414,12 +416,17 @@ export default function POPage() {
                           </button>
                         )}
                         {po.status === "draft" && (!canInputPO || user?.role === "admin_koperasi") && user?.role !== "auditor" && (
-                          <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, false)} title="Batalkan PO">
+                          <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, false, po.status)} title="Batalkan PO">
                             ✕ Batal
                           </button>
                         )}
                         {po.status === "cancelled" && ["super_admin", "admin", "admin_koperasi"].includes(user?.role) && (
-                          <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, true)} title="Hapus Permanen dari Database">
+                          <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, true, po.status)} title="Hapus Permanen dari Database">
+                            🗑 Hapus
+                          </button>
+                        )}
+                        {po.status === "approved" && ["super_admin", "admin", "admin_koperasi"].includes(user?.role) && (
+                          <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, true, po.status)} title="Hapus PO Approved">
                             🗑 Hapus
                           </button>
                         )}

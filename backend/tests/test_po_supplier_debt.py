@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy import create_engine
@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 import schemas
-from database import Base
+from database import Base, migrate_po_supplier_debt_dates
 from routers.po import _po_purchase_health
 from services.po_supplier_debt import (
     confirm_po_supplier_receipt,
@@ -112,8 +112,9 @@ class POSupplierDebtTests(unittest.TestCase):
 
     def test_po_approval_creates_estimate_and_receipt_reconciles_it(self):
         self.po_detail.item_id = None
+        self.po.tanggal_po = date(2026, 11, 25)
         unresolved = create_provisional_supplier_purchases(
-            self.db, self.po, user_id=1, approved_date=date(2026, 12, 1)
+            self.db, self.po, user_id=1
         )
         self.assertEqual(unresolved, [])
         self.db.commit()
@@ -121,9 +122,12 @@ class POSupplierDebtTests(unittest.TestCase):
         transaction = self.db.query(models.TransaksiBelanja).one()
         debt = self.db.query(models.HutangSupplier).one()
         self.assertEqual(transaction.auto_po_id, self.po.id)
+        self.assertEqual(transaction.tanggal_belanja, self.po.tanggal_po)
         self.assertEqual(transaction.total, Decimal("5000"))
         self.assertEqual(transaction.details[0].item_id, self.item.id)
         self.assertEqual(debt.po_id, self.po.id)
+        self.assertEqual(debt.tanggal, self.po.tanggal_po)
+        self.assertEqual(debt.jatuh_tempo, self.po.tanggal_po + timedelta(days=7))
         self.assertEqual(debt.sisa, Decimal("5000"))
         estimate_health = _po_purchase_health(self.db, self.po)
         self.assertEqual(estimate_health["items"][0]["qty_terbeli"], 0)
@@ -156,7 +160,10 @@ class POSupplierDebtTests(unittest.TestCase):
 
         self.assertEqual(result.total, Decimal("5500"))
         self.assertEqual(result.nomor_nota_supplier, "NOTA-12")
+        self.assertEqual(result.tanggal_belanja, date(2026, 12, 2))
         self.assertIsNotNone(result.receipt_confirmed_at)
+        self.assertEqual(debt.tanggal, self.po.tanggal_po)
+        self.assertEqual(debt.jatuh_tempo, self.po.tanggal_po + timedelta(days=7))
         self.assertEqual(debt.jumlah, Decimal("5500"))
         self.assertEqual(debt.sisa, Decimal("5500"))
         self.assertEqual(
@@ -176,7 +183,7 @@ class POSupplierDebtTests(unittest.TestCase):
         self.db.commit()
 
         unresolved = create_provisional_supplier_purchases(
-            self.db, self.po, user_id=1, approved_date=date(2026, 12, 1)
+            self.db, self.po, user_id=1
         )
 
         self.assertEqual(unresolved[0]["nama_item"], "Beras")
@@ -241,12 +248,12 @@ class POSupplierDebtTests(unittest.TestCase):
 
     def test_repeated_approval_does_not_duplicate_estimated_debt(self):
         create_provisional_supplier_purchases(
-            self.db, self.po, user_id=1, approved_date=date(2026, 12, 1)
+            self.db, self.po, user_id=1
         )
         self.db.commit()
 
         create_provisional_supplier_purchases(
-            self.db, self.po, user_id=1, approved_date=date(2026, 12, 1)
+            self.db, self.po, user_id=1
         )
         self.db.commit()
 
@@ -255,7 +262,7 @@ class POSupplierDebtTests(unittest.TestCase):
 
     def test_receipt_cannot_reduce_debt_below_payments_already_recorded(self):
         create_provisional_supplier_purchases(
-            self.db, self.po, user_id=1, approved_date=date(2026, 12, 1)
+            self.db, self.po, user_id=1
         )
         self.db.commit()
         debt = self.db.query(models.HutangSupplier).one()
@@ -283,6 +290,23 @@ class POSupplierDebtTests(unittest.TestCase):
             )
         self.db.rollback()
         self.assertEqual(self.db.query(models.HutangSupplier).one().jumlah, Decimal("5000"))
+
+    def test_migration_aligns_existing_po_debt_and_estimate_dates(self):
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        transaction = self.db.query(models.TransaksiBelanja).one()
+        debt = self.db.query(models.HutangSupplier).one()
+        transaction.tanggal_belanja = date(2026, 12, 3)
+        debt.tanggal = date(2026, 12, 3)
+        debt.jatuh_tempo = date(2026, 12, 10)
+        self.db.commit()
+
+        with self.engine.begin() as connection:
+            migrate_po_supplier_debt_dates(connection)
+
+        self.db.expire_all()
+        self.assertEqual(transaction.tanggal_belanja, self.po.tanggal_po)
+        self.assertEqual(debt.tanggal, self.po.tanggal_po)
+        self.assertEqual(debt.jatuh_tempo, self.po.tanggal_po + timedelta(days=7))
 
 
 if __name__ == "__main__":

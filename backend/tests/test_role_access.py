@@ -17,6 +17,7 @@ class RoleAccessTests(unittest.TestCase):
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/belanja/"))
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/po/12/supplier-mappings"))
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/delete"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "DELETE", "/api/po/12"))
 
     def test_auditor_can_download_audit_documents(self):
         self.assertTrue(

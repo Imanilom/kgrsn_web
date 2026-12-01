@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine, inspect, text, event
+from datetime import timedelta
+
+from sqlalchemy import create_engine, inspect, select, text, update, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError, DisconnectionError
@@ -161,6 +163,79 @@ def migrate_po_supplier_purchase_columns(connection):
         ))
 
 
+def migrate_po_supplier_debt_dates(connection):
+    """Align PO-linked debt dates and unconfirmed estimate dates with their PO."""
+    tables = set(inspect(connection).get_table_names())
+    if not {"hutang_supplier", "purchase_order", "supplier"} <= tables:
+        return
+
+    debt_columns = {
+        column["name"] for column in inspect(connection).get_columns("hutang_supplier")
+    }
+    if not {"po_id", "supplier_id", "tanggal", "jatuh_tempo"} <= debt_columns:
+        return
+
+    import models
+
+    debt_rows = connection.execute(
+        select(
+            models.HutangSupplier.id,
+            models.HutangSupplier.tanggal,
+            models.PurchaseOrder.tanggal_po,
+            models.Supplier.terms_pembayaran,
+        )
+        .join(
+            models.PurchaseOrder,
+            models.HutangSupplier.po_id == models.PurchaseOrder.id,
+        )
+        .join(
+            models.Supplier,
+            models.HutangSupplier.supplier_id == models.Supplier.id,
+        )
+        .where(models.HutangSupplier.po_id.isnot(None))
+    ).all()
+    for debt_id, debt_date, po_date, terms in debt_rows:
+        if debt_date == po_date:
+            continue
+        connection.execute(
+            update(models.HutangSupplier)
+            .where(models.HutangSupplier.id == debt_id)
+            .values(
+                tanggal=po_date,
+                jatuh_tempo=po_date + timedelta(days=max(int(terms or 0), 0)),
+            )
+        )
+
+    transaction_columns = {
+        column["name"] for column in inspect(connection).get_columns("transaksi_belanja")
+    } if "transaksi_belanja" in tables else set()
+    if not {"auto_po_id", "receipt_confirmed_at"} <= transaction_columns:
+        return
+
+    estimate_rows = connection.execute(
+        select(
+            models.TransaksiBelanja.id,
+            models.TransaksiBelanja.tanggal_belanja,
+            models.PurchaseOrder.tanggal_po,
+        )
+        .join(
+            models.PurchaseOrder,
+            models.TransaksiBelanja.auto_po_id == models.PurchaseOrder.id,
+        )
+        .where(
+            models.TransaksiBelanja.auto_po_id.isnot(None),
+            models.TransaksiBelanja.receipt_confirmed_at.is_(None),
+        )
+    ).all()
+    for transaction_id, transaction_date, po_date in estimate_rows:
+        if transaction_date != po_date:
+            connection.execute(
+                update(models.TransaksiBelanja)
+                .where(models.TransaksiBelanja.id == transaction_id)
+                .values(tanggal_belanja=po_date)
+            )
+
+
 def get_db():
     """Dependency untuk FastAPI - inject database session dengan retry singkat."""
     db = SessionLocal()
@@ -189,6 +264,7 @@ def init_db():
                 migrate_invoice_po_item_order(conn)
                 migrate_user_roles(conn)
                 migrate_po_supplier_purchase_columns(conn)
+                migrate_po_supplier_debt_dates(conn)
             try:
                 with engine.connect() as conn:
                     conn.execute(text("ALTER TABLE master_harga MODIFY COLUMN margin_persen DECIMAL(10, 2) DEFAULT 0.00;"))

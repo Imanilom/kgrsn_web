@@ -56,6 +56,7 @@ export default function PODetail() {
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
   const isAuditor = user?.role === "auditor";
   const isAkuntan = user?.role === "akuntan";
+  const canDeletePO = ["super_admin", "admin", "admin_koperasi"].includes(user?.role);
   const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance"].includes(user?.role);
   const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
@@ -221,7 +222,9 @@ export default function PODetail() {
 
   const handleDeletePO = async (permanent = false) => {
     const msg = permanent
-      ? "Apakah Anda yakin ingin menghapus permanen PO ini? Semua data terkait PO ini akan dihapus dari database."
+      ? po?.status === "approved"
+        ? "Hapus permanen PO approved ini? Estimasi hutang dan transaksi otomatis yang belum dikonfirmasi akan ikut dihapus. PO dengan transaksi aktual, pembayaran, invoice, surat jalan, atau realisasi tidak dapat dihapus."
+        : "Apakah Anda yakin ingin menghapus permanen PO ini?"
       : "Apakah Anda yakin ingin membatalkan PO ini?";
     if (!confirm(msg)) return;
     try {
@@ -471,6 +474,9 @@ export default function PODetail() {
           )}
           {po.status === "cancelled" && ["super_admin", "admin", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-ghost" onClick={() => handleDeletePO(true)} style={{ color: "#dc2626" }}>🗑 Hapus Permanen</button>
+          )}
+          {po.status === "approved" && canDeletePO && (
+            <button className="btn btn-ghost" onClick={() => handleDeletePO(true)} style={{ color: "#dc2626" }}>🗑 Hapus PO Approved</button>
           )}
           {["approved", "delivered"].includes(po.status) && !isAuditor && (
             <button className="btn btn-primary" onClick={() => setShowSJModal(true)}>🚚 Buat Surat Jalan</button>

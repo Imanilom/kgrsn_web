@@ -1620,7 +1620,7 @@ def approve_po(
     # Sync harga jual dari master (tanpa commit di dalam fungsi)
     _sync_po_details_from_master_harga(db, po)
     unresolved = create_provisional_supplier_purchases(
-        db, po, current_user.id, date.today()
+        db, po, current_user.id
     )
     if unresolved:
         item_list = ", ".join(
@@ -1987,32 +1987,128 @@ def delete_po(
     po_id: int,
     permanent: bool = False,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.admin_koperasi,
+        models.UserRole.super_admin,
+    )),
 ):
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.id == po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
-    if current_user.role in (models.UserRole.operator, models.UserRole.akuntan) and po.dapur_id != current_user.dapur_id:
-        raise HTTPException(status_code=403, detail="Akses ditolak")
-    if po.status not in (models.POStatus.draft, models.POStatus.cancelled):
-        raise HTTPException(status_code=400, detail="Hanya PO berstatus draft atau cancelled yang bisa dihapus/dibatalkan")
+    if po.status == models.POStatus.approved:
+        if not permanent:
+            raise HTTPException(status_code=400, detail="PO approved hanya bisa dihapus permanen")
 
-    # Jika PO sudah berstatus cancelled atau permanent=True, lakukan Hard Delete (hapus permanen dari database)
-    if po.status == models.POStatus.cancelled or permanent:
-        has_linked_records = any((
-            db.query(models.HutangSupplier.id).filter(models.HutangSupplier.po_id == po.id).first(),
-            db.query(models.TransaksiBelanja.id).filter(models.TransaksiBelanja.auto_po_id == po.id).first(),
-            db.query(models.Invoice.id).filter(models.Invoice.po_id == po.id).first(),
-            db.query(models.SuratJalan.id).filter(models.SuratJalan.po_id == po.id).first(),
-            db.query(models.PORealisasi.id).filter(models.PORealisasi.po_id == po.id).first(),
-            db.query(models.BelanjaPOAlokasi.id).filter(models.BelanjaPOAlokasi.po_id == po.id).first(),
-            db.query(models.BelanjaPOTambahan.id).filter(models.BelanjaPOTambahan.po_id == po.id).first(),
-        ))
-        if has_linked_records:
+        invoices_exist = db.query(models.Invoice.id).filter(models.Invoice.po_id == po.id).first()
+        deliveries_exist = db.query(models.SuratJalan.id).filter(models.SuratJalan.po_id == po.id).first()
+        realizations_exist = db.query(models.PORealisasi.id).filter(models.PORealisasi.po_id == po.id).first()
+        if invoices_exist or deliveries_exist or realizations_exist:
             raise HTTPException(
                 status_code=400,
-                detail="PO masih memiliki hutang, transaksi, invoice, atau dokumen terkait dan tidak bisa dihapus permanen",
+                detail="PO sudah memiliki invoice, surat jalan, atau realisasi sehingga tidak bisa dihapus",
             )
+
+        transactions = db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.auto_po_id == po.id
+        ).all()
+        transaction_ids = {transaction.id for transaction in transactions}
+        if any(
+            transaction.receipt_confirmed_at is not None
+            or bool((transaction.nomor_nota_supplier or "").strip())
+            or transaction.status != models.BelanjaStatus.draft
+            for transaction in transactions
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="PO sudah memiliki transaksi atau nota aktual sehingga tidak bisa dihapus",
+            )
+
+        actual_allocations_exist = db.query(models.BelanjaPOAlokasi.id).join(
+            models.TransaksiBelanjDetail,
+            models.BelanjaPOAlokasi.detail_id == models.TransaksiBelanjDetail.id,
+        ).filter(
+            models.BelanjaPOAlokasi.po_id == po.id,
+            ~models.TransaksiBelanjDetail.transaksi_id.in_(transaction_ids),
+        ).first() if transaction_ids else db.query(
+            models.BelanjaPOAlokasi.id
+        ).filter(models.BelanjaPOAlokasi.po_id == po.id).first()
+        additional_purchases_exist = db.query(models.BelanjaPOTambahan.id).filter(
+            models.BelanjaPOTambahan.po_id == po.id
+        ).first()
+        if actual_allocations_exist or additional_purchases_exist:
+            raise HTTPException(
+                status_code=400,
+                detail="PO sudah memiliki alokasi transaksi aktual sehingga tidak bisa dihapus",
+            )
+
+        debt_records = db.query(models.HutangSupplier).filter(
+            models.HutangSupplier.po_id == po.id
+        ).all()
+        transaction_debt_ids = {
+            transaction.hutang_id
+            for transaction in transactions
+            if transaction.hutang_id is not None
+        }
+        debt_ids = {debt.id for debt in debt_records}
+        if transaction_debt_ids != debt_ids or any(
+            debt.jumlah_terbayar
+            or debt.status == models.HutangStatus.lunas
+            or db.query(models.PembayaranHutang.id)
+            .filter(models.PembayaranHutang.hutang_id == debt.id).first()
+            for debt in debt_records
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="PO sudah memiliki hutang yang tidak bisa dihapus atau pembayaran tercatat",
+            )
+
+        if transaction_ids:
+            bank_link_exists = any((
+                db.query(models.MutasiKas.id).filter(
+                    models.MutasiKas.transaksi_belanja_id.in_(transaction_ids)
+                ).first(),
+                db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
+                    models.MutasiKasTransaksi.transaksi_belanja_id.in_(transaction_ids)
+                ).first(),
+            ))
+            if bank_link_exists:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Transaksi PO sudah direkonsiliasi dengan mutasi kas sehingga tidak bisa dihapus",
+                )
+
+        for transaction in transactions:
+            transaction.hutang_id = None
+        db.flush()
+        for transaction in transactions:
+            db.delete(transaction)
+        for debt in debt_records:
+            db.delete(debt)
+        db.flush()
+    elif po.status not in (models.POStatus.draft, models.POStatus.cancelled):
+        raise HTTPException(
+            status_code=400,
+            detail="Hanya PO draft, approved, atau cancelled yang bisa dihapus/dibatalkan",
+        )
+
+    # PO cancelled or permanent deletion request means hard delete.
+    if po.status == models.POStatus.cancelled or permanent:
+        if po.status != models.POStatus.approved:
+            has_linked_records = any((
+                db.query(models.HutangSupplier.id).filter(models.HutangSupplier.po_id == po.id).first(),
+                db.query(models.TransaksiBelanja.id).filter(models.TransaksiBelanja.auto_po_id == po.id).first(),
+                db.query(models.Invoice.id).filter(models.Invoice.po_id == po.id).first(),
+                db.query(models.SuratJalan.id).filter(models.SuratJalan.po_id == po.id).first(),
+                db.query(models.PORealisasi.id).filter(models.PORealisasi.po_id == po.id).first(),
+                db.query(models.BelanjaPOAlokasi.id).filter(models.BelanjaPOAlokasi.po_id == po.id).first(),
+                db.query(models.BelanjaPOTambahan.id).filter(models.BelanjaPOTambahan.po_id == po.id).first(),
+            ))
+            if has_linked_records:
+                raise HTTPException(
+                    status_code=400,
+                    detail="PO masih memiliki hutang, transaksi, invoice, atau dokumen terkait dan tidak bisa dihapus permanen",
+                )
 
         detail_ids = [d.id for d in po.details]
         if detail_ids:

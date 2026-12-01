@@ -162,7 +162,6 @@ def create_provisional_supplier_purchases(
     db: Session,
     po: models.PurchaseOrder,
     user_id: int,
-    approved_date: date,
 ):
     remaining_by_detail = {}
     for detail in po.details:
@@ -221,7 +220,7 @@ def create_provisional_supplier_purchases(
         total = sum((qty * price for _, qty, price in rows), Decimal(0))
         transaction = models.TransaksiBelanja(
             nomor_transaksi=_nomor_transaksi(db),
-            tanggal_belanja=approved_date,
+            tanggal_belanja=po.tanggal_po,
             supplier_id=supplier_id,
             supplier_nama=supplier.nama,
             total=total,
@@ -260,8 +259,8 @@ def create_provisional_supplier_purchases(
             nomor_hutang=_nomor_hutang(db),
             supplier_id=supplier_id,
             po_id=po.id,
-            tanggal=approved_date,
-            jatuh_tempo=approved_date + timedelta(days=terms),
+            tanggal=po.tanggal_po,
+            jatuh_tempo=po.tanggal_po + timedelta(days=terms),
             jumlah=total,
             jumlah_terbayar=Decimal(0),
             sisa=total,
@@ -444,8 +443,8 @@ def confirm_po_supplier_receipt(
     transaction.status = (
         models.BelanjaStatus.lunas if new_total == paid else models.BelanjaStatus.draft
     )
-    debt.tanggal = payload.tanggal_terima
-    debt.jatuh_tempo = payload.tanggal_terima + timedelta(days=max(int(supplier.terms_pembayaran or 0), 0))
+    debt.tanggal = po.tanggal_po
+    debt.jatuh_tempo = po.tanggal_po + timedelta(days=max(int(supplier.terms_pembayaran or 0), 0))
     debt.jumlah = new_total
     debt.sisa = new_total - paid
     debt.status = (
