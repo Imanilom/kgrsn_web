@@ -40,6 +40,8 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/po/recommendations"),
     ("PUT", r"/api/po/\d+"),
     ("POST", r"/api/po/\d+/details"),
+    ("POST", r"/api/po/\d+/supplier-receipts"),
+    ("POST", r"/api/po/\d+/supplier-mappings"),
     ("PUT", r"/api/po/details/\d+"),
     ("PUT", r"/api/po/\d+/details/reorder"),
     ("POST", r"/api/belanja/?"),

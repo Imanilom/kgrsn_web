@@ -15,6 +15,7 @@ class RoleAccessTests(unittest.TestCase):
         self.assertTrue(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/match"))
         self.assertTrue(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/unmatch"))
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/belanja/"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/po/12/supplier-mappings"))
         self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/rekonsiliasi-kas/12/delete"))
 
     def test_auditor_can_download_audit_documents(self):
@@ -28,6 +29,9 @@ class RoleAccessTests(unittest.TestCase):
 
     def test_admin_koperasi_can_input_only_allowed_business_data(self):
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/12/supplier-receipts"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/12/supplier-mappings"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/po/12/supplier-receipts"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/belanja/"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/jadwal-pm/bulk"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/realisasi/"))

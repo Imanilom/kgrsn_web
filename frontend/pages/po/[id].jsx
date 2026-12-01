@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, memo } from "react";
 import { useRouter } from "next/router";
-import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi } from "@/lib/api";
+import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 
@@ -15,6 +15,11 @@ export default function PODetail() {
   const [margin, setMargin] = useState(15); // default 15%
   const [belanjaStatus, setBelanjaStatus] = useState({}); // { po_detail_id: { qty_terbeli, qty_sisa, persen_terbeli } }
   const [purchaseHealth, setPurchaseHealth] = useState(null);
+  const [supplierReceiptStatus, setSupplierReceiptStatus] = useState(null);
+  const [supplierList, setSupplierList] = useState([]);
+  const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
+  const [receiptSupplierId, setReceiptSupplierId] = useState(null);
+  const [receiptForm, setReceiptForm] = useState({ tanggal_terima: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
   const [showSJModal, setShowSJModal] = useState(false);
   const [showAddItemModal, setShowAddItemModal] = useState(false);
@@ -52,7 +57,8 @@ export default function PODetail() {
   const isAuditor = user?.role === "auditor";
   const isAkuntan = user?.role === "akuntan";
   const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
-  const canViewPurchaseHealth = ["super_admin", "admin", "finance"].includes(user?.role);
+  const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance"].includes(user?.role);
+  const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
 
   const load = useCallback(() => {
@@ -91,6 +97,14 @@ export default function PODetail() {
               setError(err.response?.data?.detail || "Gagal memuat pemeriksaan kesehatan PO");
             }));
         }
+        if (canViewPurchaseHealth) {
+          promises.push(poApi.supplierReceipts(id)
+            .then(r => setSupplierReceiptStatus(r.data))
+            .catch(err => {
+              setSupplierReceiptStatus(null);
+              setError(err.response?.data?.detail || "Gagal memuat status nota supplier");
+            }));
+        }
           
         Promise.all(promises).finally(() => setLoading(false));
       })
@@ -105,6 +119,13 @@ export default function PODetail() {
     configApi.getMargin().then(m => setMargin(m)).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!canManageSupplierReceipts) return;
+    supplierApi.list({ is_active: true })
+      .then(r => setSupplierList(r.data))
+      .catch(err => setError(err.response?.data?.detail || "Gagal memuat daftar supplier"));
+  }, [canManageSupplierReceipts]);
+
   const showSuccess = (msg) => {
     setSuccess(msg);
     setTimeout(() => setSuccess(""), 3000);
@@ -114,6 +135,88 @@ export default function PODetail() {
     if (!confirm("Approve PO ini?")) return;
     try { await poApi.approve(id); load(); }
     catch (err) { setError(err.response?.data?.detail || "Gagal approve"); }
+  };
+
+  const saveSupplierMapping = async (item) => {
+    const supplierId = Number(selectedSupplierByDetail[item.po_detail_id]);
+    if (!supplierId) {
+      setError("Pilih supplier untuk item ini terlebih dahulu");
+      return;
+    }
+    try {
+      const result = await poApi.saveSupplierMapping(id, {
+        po_detail_id: item.po_detail_id,
+        supplier_id: supplierId,
+      });
+      setSupplierReceiptStatus(result.data);
+      showSuccess(`Supplier ${item.nama_item} disimpan untuk dapur ini`);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menyimpan pemetaan supplier per dapur");
+    }
+  };
+
+  const openSupplierReceipt = (supplier) => {
+    setReceiptSupplierId(supplier.supplier_id);
+    setReceiptForm({
+      tanggal_terima: new Date().toISOString().slice(0, 10),
+      nomor_nota: "",
+      details: supplier.details.map(detail => ({
+        ...detail,
+        qty_diterima: String(detail.qty),
+        harga_satuan: String(detail.harga_satuan),
+      })),
+    });
+  };
+
+  const updateReceiptDetail = (index, patch) => {
+    setReceiptForm(current => ({
+      ...current,
+      details: current.details.map((detail, detailIndex) =>
+        detailIndex === index ? { ...detail, ...patch } : detail
+      ),
+    }));
+  };
+
+  const addReceiptExtra = () => {
+    setReceiptForm(current => ({
+      ...current,
+      details: [...current.details, {
+        po_detail_id: null,
+        item_id: null,
+        nama_item: "",
+        satuan: "pcs",
+        qty_diterima: "",
+        harga_satuan: "",
+      }],
+    }));
+  };
+
+  const handleConfirmSupplierReceipt = async () => {
+    if (!receiptForm.nomor_nota.trim()) {
+      setError("Nomor nota supplier wajib diisi");
+      return;
+    }
+    try {
+      const result = await poApi.confirmSupplierReceipt(id, {
+        supplier_id: receiptSupplierId,
+        tanggal_terima: receiptForm.tanggal_terima,
+        nomor_nota: receiptForm.nomor_nota.trim(),
+        details: receiptForm.details.map(detail => ({
+          po_detail_id: detail.po_detail_id,
+          item_id: detail.item_id,
+          nama_item: detail.nama_item,
+          satuan: detail.satuan,
+          qty_diterima: Number(detail.qty_diterima) || 0,
+          harga_satuan: Number(detail.harga_satuan) || 0,
+        })),
+      });
+      setSupplierReceiptStatus(result.data);
+      setReceiptSupplierId(null);
+      showSuccess("Nota supplier dikonfirmasi; transaksi dan hutang diperbarui");
+      load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal mengonfirmasi nota supplier");
+    }
   };
 
   const handleDeletePO = async (permanent = false) => {
@@ -402,6 +505,111 @@ export default function PODetail() {
         </div>
       )}
 
+      {canViewPurchaseHealth && supplierReceiptStatus && (
+        <section className="card" style={{ marginBottom: 16 }}>
+          <div className="card-title" style={{ marginBottom: 8 }}>🧾 Hutang supplier dari PO</div>
+          <div style={{ color: "var(--color-muted)", fontSize: 12, marginBottom: 12 }}>
+            Saat PO disetujui, sistem membuat transaksi dan hutang estimasi. Konfirmasikan nota supplier untuk mengganti estimasi dengan qty dan harga beli aktual.
+          </div>
+          {supplierReceiptStatus.unresolved?.length > 0 && (
+            <div className="alert alert-warning" style={{ marginBottom: 12 }}>
+              <div style={{ marginBottom: 8 }}>
+                Supplier belum dipetakan untuk dapur {po.dapur?.nama}. Pemetaan disimpan per dapur dan item, karena supplier barang yang sama dapat berbeda antar dapur.
+              </div>
+              {supplierReceiptStatus.unresolved.map(item => (
+                <div key={item.po_detail_id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 6 }}>
+                  <strong>{item.nama_item}</strong>
+                  {canManageSupplierReceipts && po.status === "draft" && item.item_id ? (
+                    <>
+                      <select className="form-control" style={{ width: "auto", minWidth: 180 }}
+                        value={selectedSupplierByDetail[item.po_detail_id] || ""}
+                        onChange={event => setSelectedSupplierByDetail(current => ({
+                          ...current,
+                          [item.po_detail_id]: event.target.value,
+                        }))}>
+                        <option value="">Pilih supplier</option>
+                        {supplierList.map(supplier => (
+                          <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
+                        ))}
+                      </select>
+                      <button className="btn btn-ghost btn-sm" onClick={() => saveSupplierMapping(item)}>Simpan untuk dapur ini</button>
+                    </>
+                  ) : !item.item_id ? (
+                    <span>Item belum cocok dengan Master Item; <Link href="/master-item">petakan item terlebih dahulu</Link>.</span>
+                  ) : canManageSupplierReceipts ? (
+                    <span>Pemetaan hanya dapat diubah saat PO masih draft.</span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+          {supplierReceiptStatus.suppliers.length === 0 ? (
+            <div style={{ color: "var(--color-muted)", fontSize: 12 }}>
+              {po.status === "draft" ? "Hutang dan transaksi supplier dibuat setelah PO disetujui." : "Belum ada transaksi supplier otomatis untuk PO ini."}
+            </div>
+          ) : supplierReceiptStatus.suppliers.map(supplier => (
+            <div key={supplier.supplier_id} style={{ borderTop: "1px solid var(--color-border)", paddingTop: 10, marginTop: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                <div>
+                  <strong>{supplier.supplier_nama}</strong>
+                  <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
+                    Estimasi hutang: {formatRupiah(supplier.total)}
+                    {supplier.nomor_nota ? ` · Nota ${supplier.nomor_nota}` : " · Menunggu konfirmasi nota"}
+                  </div>
+                </div>
+                {canManageSupplierReceipts && !supplier.confirmed_at && (
+                  <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
+                    Konfirmasi nota supplier
+                  </button>
+                )}
+              </div>
+              {receiptSupplierId === supplier.supplier_id && (
+                <div style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+                    <label className="form-group">
+                      <span className="form-label">Tanggal nota</span>
+                      <input className="form-control" type="date" value={receiptForm.tanggal_terima}
+                        onChange={event => setReceiptForm(current => ({ ...current, tanggal_terima: event.target.value }))} />
+                    </label>
+                    <label className="form-group">
+                      <span className="form-label">Nomor nota supplier</span>
+                      <input className="form-control" value={receiptForm.nomor_nota}
+                        onChange={event => setReceiptForm(current => ({ ...current, nomor_nota: event.target.value }))} />
+                    </label>
+                  </div>
+                  <div className="table-wrapper">
+                    <table>
+                      <thead><tr><th>Item</th><th>Qty aktual</th><th>Harga beli</th></tr></thead>
+                      <tbody>
+                        {receiptForm.details.map((detail, index) => (
+                          <tr key={`${detail.po_detail_id || "extra"}-${index}`}>
+                            <td>
+                              {detail.po_detail_id ? detail.nama_item : (
+                                <input className="form-control" placeholder="Nama item tambahan" value={detail.nama_item}
+                                  onChange={event => updateReceiptDetail(index, { nama_item: event.target.value })} />
+                              )}
+                            </td>
+                            <td><input className="form-control" type="number" min="0" step="0.001" value={detail.qty_diterima}
+                              onChange={event => updateReceiptDetail(index, { qty_diterima: event.target.value })} /></td>
+                            <td><input className="form-control" type="number" min="0" step="0.01" value={detail.harga_satuan}
+                              onChange={event => updateReceiptDetail(index, { harga_satuan: event.target.value })} /></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button className="btn btn-ghost btn-sm" onClick={addReceiptExtra}>+ Item tambahan pada nota</button>
+                    <button className="btn btn-primary btn-sm" onClick={handleConfirmSupplierReceipt}>Simpan konfirmasi</button>
+                    <button className="btn btn-ghost btn-sm" onClick={() => setReceiptSupplierId(null)}>Batal</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
       {canViewPurchaseHealth && purchaseHealth && (
         <section className="card" style={{ marginBottom: 16, borderLeft: `4px solid ${purchaseHealth.checks.some(check => check.jenis === "error") ? "#ef4444" : purchaseHealth.checks.length ? "#f59e0b" : "#22c55e"}` }}>
           <div className="card-title" style={{ marginBottom: 12 }}>🔎 Pemeriksaan PO, Invoice & Belanja</div>
@@ -450,12 +658,16 @@ export default function PODetail() {
             <div className="table-wrapper">
               <table>
                 <thead>
-                  <tr><th>Tanggal / Transaksi</th><th>Supplier</th><th>Item aktual yang masuk ke PO</th><th style={{ textAlign: "right" }}>Nilai</th></tr>
+                  <tr><th>Tanggal / Transaksi</th><th>Supplier</th><th>Item / Qty</th><th style={{ textAlign: "right" }}>Nilai</th></tr>
                 </thead>
                 <tbody>
                   {purchaseHealth.transactions.map(transaction => (
                     <tr key={transaction.id}>
-                      <td>{isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}<div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div></td>
+                      <td>
+                        {isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}
+                        {transaction.estimasi && <span style={{ marginLeft: 6, color: "#b45309", fontSize: 10, fontWeight: 700 }}>ESTIMASI</span>}
+                        <div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div>
+                      </td>
                       <td>{transaction.supplier_nama || "—"}</td>
                       <td>{transaction.details.map((detail, index) => (
                         <div key={`${detail.nama_item}-${index}`} style={{ fontSize: 12, marginBottom: 3 }}>

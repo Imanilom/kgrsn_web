@@ -122,6 +122,45 @@ def migrate_user_roles(connection):
     ))
 
 
+def migrate_po_supplier_purchase_columns(connection):
+    """Track automatically generated PO purchases and their supplier receipt confirmation."""
+    if "transaksi_belanja" not in inspect(connection).get_table_names():
+        return
+    inspector = inspect(connection)
+    columns = {column["name"] for column in inspector.get_columns("transaksi_belanja")}
+    if "auto_po_id" not in columns:
+        connection.execute(text(
+            "ALTER TABLE transaksi_belanja ADD COLUMN auto_po_id INTEGER NULL"
+        ))
+        if connection.dialect.name == "mysql":
+            connection.execute(text(
+                "ALTER TABLE transaksi_belanja ADD INDEX ix_transaksi_belanja_auto_po_id (auto_po_id)"
+            ))
+            connection.execute(text(
+                "ALTER TABLE transaksi_belanja ADD CONSTRAINT fk_transaksi_belanja_auto_po "
+                "FOREIGN KEY (auto_po_id) REFERENCES purchase_order(id)"
+            ))
+    if "nomor_nota_supplier" not in columns:
+        connection.execute(text(
+            "ALTER TABLE transaksi_belanja ADD COLUMN nomor_nota_supplier VARCHAR(100) NULL"
+        ))
+    if "receipt_confirmed_at" not in columns:
+        connection.execute(text(
+            "ALTER TABLE transaksi_belanja ADD COLUMN receipt_confirmed_at DATETIME NULL"
+        ))
+    inspector = inspect(connection)
+    indexes = {index["name"] for index in inspector.get_indexes("transaksi_belanja")}
+    constraints = {
+        constraint["name"]
+        for constraint in inspector.get_unique_constraints("transaksi_belanja")
+    }
+    if "uq_transaksi_auto_po_supplier" not in (indexes | constraints):
+        connection.execute(text(
+            "CREATE UNIQUE INDEX uq_transaksi_auto_po_supplier "
+            "ON transaksi_belanja (auto_po_id, supplier_id)"
+        ))
+
+
 def get_db():
     """Dependency untuk FastAPI - inject database session dengan retry singkat."""
     db = SessionLocal()
@@ -149,6 +188,7 @@ def init_db():
                 migrate_mutasi_kas_links(conn)
                 migrate_invoice_po_item_order(conn)
                 migrate_user_roles(conn)
+                migrate_po_supplier_purchase_columns(conn)
             try:
                 with engine.connect() as conn:
                     conn.execute(text("ALTER TABLE master_harga MODIFY COLUMN margin_persen DECIMAL(10, 2) DEFAULT 0.00;"))

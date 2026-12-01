@@ -375,6 +375,27 @@ class POOut(BaseModel):
     updated_at: Optional[datetime]
 
 
+class POSupplierReceiptDetail(BaseModel):
+    po_detail_id: Optional[int] = None
+    item_id: Optional[int] = None
+    nama_item: Optional[str] = None
+    satuan: Optional[str] = None
+    qty_diterima: Decimal = Field(ge=0)
+    harga_satuan: Decimal = Field(ge=0)
+
+
+class POSupplierReceiptConfirm(BaseModel):
+    supplier_id: int
+    tanggal_terima: date
+    nomor_nota: str = Field(min_length=1, max_length=100)
+    details: List[POSupplierReceiptDetail] = Field(min_length=1)
+
+
+class POSupplierMappingCreate(BaseModel):
+    po_detail_id: int
+    supplier_id: int
+
+
 class POListOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

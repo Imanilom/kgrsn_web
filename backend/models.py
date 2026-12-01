@@ -221,6 +221,25 @@ class MasterHarga(Base):
     updated_by_user = relationship("User")
 
 
+class DapurItemSupplier(Base):
+    __tablename__ = "dapur_item_supplier"
+    __table_args__ = (
+        UniqueConstraint("dapur_id", "item_id", name="uq_dapur_item_supplier_item"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    dapur_id = Column(Integer, ForeignKey("dapur.id"), nullable=False)
+    item_id = Column(Integer, ForeignKey("master_item.id"), nullable=False)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False)
+    updated_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    dapur = relationship("Dapur")
+    item = relationship("MasterItem")
+    supplier = relationship("Supplier")
+    updated_by_user = relationship("User")
+
+
 class PurchaseOrder(Base):
     __tablename__ = "purchase_order"
 
@@ -816,6 +835,9 @@ class TransaksiBelanja(Base):
     Bisa mencakup barang untuk beberapa PO sekaligus.
     """
     __tablename__ = "transaksi_belanja"
+    __table_args__ = (
+        UniqueConstraint("auto_po_id", "supplier_id", name="uq_transaksi_auto_po_supplier"),
+    )
 
     id                  = Column(Integer, primary_key=True, index=True)
     nomor_transaksi     = Column(String(50), unique=True, nullable=False, index=True)
@@ -826,6 +848,9 @@ class TransaksiBelanja(Base):
     status              = Column(SAEnum(BelanjaStatus), default=BelanjaStatus.draft)
     catatan             = Column(Text, nullable=True)
     hutang_id           = Column(Integer, ForeignKey("hutang_supplier.id"), nullable=True)
+    auto_po_id          = Column(Integer, ForeignKey("purchase_order.id"), nullable=True, index=True)
+    nomor_nota_supplier = Column(String(100), nullable=True)
+    receipt_confirmed_at = Column(DateTime, nullable=True)
     created_by          = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at          = Column(DateTime, server_default=func.now())
     updated_at          = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -833,6 +858,7 @@ class TransaksiBelanja(Base):
     # Relationships
     supplier            = relationship("Supplier")
     hutang              = relationship("HutangSupplier")
+    auto_po             = relationship("PurchaseOrder")
     details             = relationship("TransaksiBelanjDetail", back_populates="transaksi", cascade="all, delete-orphan")
     created_by_user     = relationship("User")
 
