@@ -607,9 +607,8 @@ export default function CreatePO() {
   }, [form.dapur_id, form.tanggal_po, fetchPagu]);
 
   const handleQtyChange = (hargaItem, qtyStr) => {
-    const qty = parseFloat(qtyStr);
     const id = hargaItem.item.id;
-    if (isNaN(qty) || qty <= 0) {
+    if (qtyStr === "") {
       setCart(current => {
         const updated = { ...current };
         delete updated[id];
@@ -617,12 +616,16 @@ export default function CreatePO() {
       });
       return;
     }
+    const qty = Number(qtyStr);
+    if (!Number.isFinite(qty) || qty < 0) return;
     setCart(current => ({
       ...current,
       [id]: {
         ...current[id],
         item_id: id, nama_item: hargaItem.item.nama_item,
-        satuan: hargaItem.item.satuan, harga_satuan: hargaItem.harga_beli, harga_jual: hargaItem.harga_jual, qty,
+        satuan: hargaItem.item.satuan, harga_satuan: hargaItem.harga_beli, harga_jual: hargaItem.harga_jual,
+        qty,
+        qtyInput: qtyStr,
         kategori: hargaItem.item.kategori,
         supplier_id: current[id]?.supplier_user_modified
           && current[id]?.supplier_context === String(form.dapur_id)
@@ -645,6 +648,16 @@ export default function CreatePO() {
         user_modified: true,
       },
     }));
+  };
+
+  const handleQtyBlur = (id) => {
+    setCart(current => {
+      const entry = current[id];
+      if (!entry || Number(entry.qty) > 0) return current;
+      const updated = { ...current };
+      delete updated[id];
+      return updated;
+    });
   };
 
   const handleSupplierChange = (key, value) => {
@@ -704,11 +717,15 @@ export default function CreatePO() {
   };
 
   const handleCartQtyInput = (key, value) => {
-    const qty = value === "" ? "" : Number(value);
-    if (qty !== "" && (!Number.isFinite(qty) || qty < 0)) return;
+    if (value !== "" && (!Number.isFinite(Number(value)) || Number(value) < 0)) return;
     setCart(current => ({
       ...current,
-      [key]: { ...current[key], qty, user_modified: true },
+      [key]: {
+        ...current[key],
+        qty: value === "" ? "" : Number(value),
+        qtyInput: value,
+        user_modified: true,
+      },
     }));
   };
 
@@ -819,6 +836,7 @@ export default function CreatePO() {
             nama_item: item.nama_item,
             satuan: item.satuan,
             qty: item.recommended_qty,
+            qtyInput: undefined,
             harga_satuan: existing.harga_satuan ?? catalogItem?.harga_beli ?? 0,
             harga_jual: existing.harga_jual ?? catalogItem?.harga_jual ?? item.harga_jual,
             kategori: existing.kategori ?? catalogItem?.item?.kategori ?? "lainnya",
@@ -1133,13 +1151,13 @@ export default function CreatePO() {
                 <tbody>
                   {filteredCatalog.map(h => {
                     const id = h.item.id;
-                    const val = cart[id]?.qty || "";
+                    const val = cart[id]?.qtyInput ?? cart[id]?.qty ?? "";
                     const namaKey = h.item.nama_item.toLowerCase();
                     const tren = trenData[namaKey];
                     const bMark = benchmarks[namaKey];
                     const modelRec = recommendationsByItem.get(String(id));
                     const recQty = (bMark && totalPMToday > 0) ? ((bMark.avg_per_100_pm * totalPMToday) / 100) : null;
-                    const qtyVal = cart[id]?.qty || 0;
+                    const qtyVal = Number(cart[id]?.qty) || 0;
                     const isOverCritical = recQty && qtyVal > recQty * 2;
                     const isOverWarning = recQty && qtyVal > recQty * 1.5 && !isOverCritical;
                     let rowBg = cart[id] ? "rgba(99,102,241,0.04)" : "";
@@ -1191,10 +1209,14 @@ export default function CreatePO() {
                           <input
                             type="number" min="0" step="0.01"
                             className="form-control"
-                            disabled={aiLoading}
                             placeholder="0" value={val}
-                            style={isOverCritical ? { borderColor: "#ef4444", background: "#fef2f2" } : isOverWarning ? { borderColor: "#f59e0b" } : {}}
+                            style={{
+                              minWidth: 88,
+                              textAlign: "right",
+                              ...(isOverCritical ? { borderColor: "#ef4444", background: "#fef2f2" } : isOverWarning ? { borderColor: "#f59e0b" } : {}),
+                            }}
                             onChange={e => handleQtyChange(h, e.target.value)}
+                            onBlur={() => handleQtyBlur(id)}
                           />
                         </td>
                       </tr>
@@ -1217,7 +1239,7 @@ export default function CreatePO() {
                 value={manualItem.nama_item} onChange={e => setManualItem({ ...manualItem, nama_item: e.target.value })} />
               <div style={{ display: "flex", gap: 10 }}>
                 <input type="number" min="0" step="0.01" className="form-control" placeholder="Qty" style={{ flex: 1 }}
-                    value={manualItem.qty} disabled={aiLoading} onChange={e => setManualItem({ ...manualItem, qty: e.target.value })} />
+                    value={manualItem.qty} onChange={e => setManualItem({ ...manualItem, qty: e.target.value })} />
                 <input className="form-control" placeholder="Satuan (pcs, kg, dll)" style={{ flex: 1 }}
                   value={manualItem.satuan} onChange={e => setManualItem({ ...manualItem, satuan: e.target.value })} />
               </div>
@@ -1234,7 +1256,7 @@ export default function CreatePO() {
                   💡 Harga Jual dihitung otomatis dari margin katalog aktif.
                 </div>
               )}
-              <button className="btn btn-primary" onClick={handleAddManualItem} disabled={aiLoading}>+ Tambah ke PO</button>
+              <button className="btn btn-primary" onClick={handleAddManualItem}>+ Tambah ke PO</button>
             </div>
             <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 8 }}>
               *Item manual akan otomatis tersimpan ke Master Item.
@@ -1337,9 +1359,8 @@ export default function CreatePO() {
                             min="0"
                             step="0.001"
                             className="form-control po-qty-input"
-                            disabled={aiLoading}
                             aria-label={`Qty ${item.nama_item}`}
-                            value={item.qty ?? ""}
+                            value={item.qtyInput ?? item.qty ?? ""}
                             onChange={e => handleCartQtyInput(k, e.target.value)}
                           />
                           <span>{item.satuan} × {formatRupiah(getCartDisplayPrice(item))}</span>
@@ -1454,7 +1475,7 @@ export default function CreatePO() {
             </div>
 
             <button className="btn btn-primary" style={{ width: "100%", marginTop: 12 }}
-              disabled={saving || aiLoading || Object.values(cart).length === 0 || hasHardBlock || budgetExceeded}
+              disabled={saving || aiLoading || Object.values(cart).filter(item => Number(item.qty) > 0).length === 0 || hasHardBlock || budgetExceeded}
               onClick={handleSave}>
               {saving ? "Menyimpan..." : hasHardBlock ? "🚫 Tidak Dapat Disimpan" : budgetExceeded ? "⛔ Melebihi Limit" : "✔ Simpan PO"}
             </button>
