@@ -1,7 +1,9 @@
 import unittest
+from datetime import datetime
 
 import models
 from auth import has_role_access
+from routers.notifikasi import NotificationOut
 
 
 class RoleAccessTests(unittest.TestCase):
@@ -52,6 +54,33 @@ class RoleAccessTests(unittest.TestCase):
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/hutang/12"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/items"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/auth/users/12"))
+
+    def test_admin_koperasi_can_access_po_creation_helpers_and_notifications(self):
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/analitik-dapur/bahan-baku"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/tren-harga/batch"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/tren-harga/item/Beras"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/recommendations"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/bulk-pdf"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/po/details/12"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/notifikasi/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/notifikasi/12/read"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/notifikasi/read-all"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/analitik-dapur/summary"))
+
+    def test_notification_out_handles_nullable_fields(self):
+        notif = models.Notification(
+            id=1,
+            user_id=1,
+            title="PO Baru",
+            message="Ada PO baru",
+            is_read=None,
+            notif_type=None,
+            link=None,
+            created_at=datetime(2026, 12, 1, 10, 0, 0),
+        )
+        serialized = NotificationOut.model_validate(notif)
+        self.assertFalse(serialized.is_read)
+        self.assertEqual(serialized.notif_type, "system")
 
     def test_admin_roles_can_access_po_approval_endpoint(self):
         self.assertTrue(has_role_access(models.UserRole.admin, "POST", "/api/po/12/approve"))

@@ -16,10 +16,46 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// Handle 401 - redirect ke login
+export function formatApiDetail(detail) {
+  if (!detail) return "";
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((part) => part !== "body").join(".")
+            : "";
+          const msg = item.msg || item.message || JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return messages.join("; ");
+  }
+  if (typeof detail === "object") {
+    return detail.msg || detail.message || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
+export function getApiErrorMessage(err, fallback = "Terjadi kesalahan") {
+  return formatApiDetail(err?.response?.data?.detail) || fallback;
+}
+
+// Handle 401 - redirect ke login, dan normalisasi detail error validasi (422) agar aman dirender React
 api.interceptors.response.use(
   (res) => res,
   (err) => {
+    if (err.response?.data && typeof err.response.data === "object" && err.response.data.detail != null) {
+      const detail = err.response.data.detail;
+      if (typeof detail !== "string") {
+        err.response.data.rawDetail = detail;
+        err.response.data.detail = formatApiDetail(detail);
+      }
+    }
     if (err.response?.status === 401 && typeof window !== "undefined") {
       localStorage.removeItem("access_token");
       localStorage.removeItem("user");

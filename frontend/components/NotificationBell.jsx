@@ -39,8 +39,12 @@ export default function NotificationBell() {
 
   const handleRead = async (notif) => {
     if (!notif.is_read) {
-      await notifikasiApi.read(notif.id);
-      fetchNotifs();
+      try {
+        await notifikasiApi.read(notif.id);
+        fetchNotifs();
+      } catch (e) {
+        console.error("Gagal update notif", e);
+      }
     }
     if (notif.link) {
       router.push(notif.link);
@@ -49,8 +53,12 @@ export default function NotificationBell() {
   };
 
   const handleReadAll = async () => {
-    await notifikasiApi.readAll();
-    fetchNotifs();
+    try {
+      await notifikasiApi.readAll();
+      fetchNotifs();
+    } catch (e) {
+      console.error("Gagal update semua notif", e);
+    }
   };
 
   return (

@@ -1,28 +1,38 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 from typing import List, Optional
 from datetime import datetime
 import models, auth
 from database import get_db
-import requests
 
 router = APIRouter(tags=["Notifikasi"])
 
 class NotificationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     title: str
     message: str
-    is_read: bool
-    notif_type: str
-    link: Optional[str]
-    created_at: datetime
-    class Config:
-        from_attributes = True
+    is_read: bool = False
+    notif_type: str = "system"
+    link: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+    @field_validator("is_read", mode="before")
+    @classmethod
+    def _coerce_is_read(cls, value):
+        return bool(value) if value is not None else False
+
+    @field_validator("notif_type", mode="before")
+    @classmethod
+    def _coerce_notif_type(cls, value):
+        if value is None:
+            return "system"
+        return value.value if hasattr(value, "value") else str(value)
 
 @router.get("/", response_model=List[NotificationOut])
 def get_my_notifications(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):

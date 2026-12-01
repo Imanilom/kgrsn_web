@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { hargaApi, poApi, dapurApi, jadwalPMApi, trenHargaApi, configApi, analitikDapurApi, supplierApi } from "@/lib/api";
+import { hargaApi, poApi, dapurApi, jadwalPMApi, trenHargaApi, configApi, analitikDapurApi, supplierApi, getApiErrorMessage } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import { useRouter } from "next/router";
 import Link from "next/link";
@@ -377,7 +377,7 @@ export default function CreatePO() {
         if (["super_admin", "admin", "admin_koperasi", "finance"].includes(u?.role)) {
           supplierApi.list({ is_active: true })
             .then(r => setSupplierList(r.data))
-            .catch(err => setError(err.response?.data?.detail || "Gagal memuat daftar supplier"));
+            .catch(err => setError(getApiErrorMessage(err, "Gagal memuat daftar supplier")));
         }
         if (!u || !["operator", "akuntan"].includes(u.role)) {
           const dRes = await dapurApi.list({ is_active: true });
@@ -439,7 +439,7 @@ export default function CreatePO() {
       });
     }).catch(err => {
       if (requestId === supplierRecommendationRequestRef.current) {
-        setError(err.response?.data?.detail || "Gagal memuat rekomendasi supplier dari histori transaksi");
+        setError(getApiErrorMessage(err, "Gagal memuat rekomendasi supplier dari histori transaksi"));
       }
     }).finally(() => {
       if (requestId === supplierRecommendationRequestRef.current) {
@@ -453,11 +453,29 @@ export default function CreatePO() {
     if (catalog.length === 0 || trenFetchedRef.current) return;
     trenFetchedRef.current = true;
 
-    const names = catalog.map(h => h.item.nama_item.toLowerCase());
+    const names = [...new Set(
+      catalog
+        .filter(h => h?.item?.nama_item)
+        .map(h => h.item.nama_item.toLowerCase())
+    )];
+    if (names.length === 0) return;
+
+    const chunks = [];
+    for (let i = 0; i < names.length; i += 100) {
+      chunks.push(names.slice(i, i + 100));
+    }
+
     setLoadingTren(true);
-    trenHargaApi.batch(names)
-      .then(r => setTrenData(r.data.results || {}))
-      .catch(() => { })
+    Promise.allSettled(chunks.map(chunk => trenHargaApi.batch(chunk)))
+      .then(responses => {
+        const merged = {};
+        responses.forEach(res => {
+          if (res.status === "fulfilled" && res.value?.data?.results) {
+            Object.assign(merged, res.value.data.results);
+          }
+        });
+        setTrenData(merged);
+      })
       .finally(() => setLoadingTren(false));
   }, [catalog]);
 
@@ -650,19 +668,25 @@ export default function CreatePO() {
       alert("Lengkapi nama item, qty, dan harga beli");
       return;
     }
+    const qtyVal = parseFloat(manualItem.qty);
     const hargaBeli = parseFloat(manualItem.harga_satuan);
+    if (!Number.isFinite(qtyVal) || qtyVal <= 0 || !Number.isFinite(hargaBeli) || hargaBeli < 0) {
+      alert("Qty dan harga beli harus berupa angka positif yang valid");
+      return;
+    }
     // Akuntan tidak mengisi harga jual — dihitung otomatis dari margin
-    const hargaJual = (isAdmin && manualItem.harga_jual)
-      ? parseFloat(manualItem.harga_jual)
+    const parsedHargaJual = parseFloat(manualItem.harga_jual);
+    const hargaJual = (isAdmin && manualItem.harga_jual && Number.isFinite(parsedHargaJual) && parsedHargaJual >= 0)
+      ? parsedHargaJual
       : hargaBeli * (1 + margin / 100);
     const id = `manual-${Date.now()}`;
     setCart({
       ...cart,
       [id]: {
         item_id: null,
-        nama_item: manualItem.nama_item,
+        nama_item: manualItem.nama_item.trim(),
         satuan: manualItem.satuan,
-        qty: parseFloat(manualItem.qty),
+        qty: qtyVal,
         harga_satuan: hargaBeli,
         harga_jual: hargaJual,
         kategori: "lainnya",
@@ -689,34 +713,40 @@ export default function CreatePO() {
   };
 
   const handleAiRecommendation = useCallback(async (automatic = false) => {
-    if (!form.dapur_id || !form.tanggal_po) {
-      setError("Pilih dapur dan tanggal PO terlebih dahulu");
+    const dapurId = Number(form.dapur_id);
+    if (!Number.isInteger(dapurId) || dapurId <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(form.tanggal_po || "")) {
+      setError("Pilih dapur dan tanggal PO yang valid terlebih dahulu");
       return;
     }
     if (form.jenis_po !== "bahan_baku") {
       setError("Rekomendasi AI saat ini tersedia untuk PO bahan baku");
       return;
     }
+    const toNonNegativeNumber = (value) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const validCatalog = catalog.filter(hargaItem => hargaItem?.item?.id != null && hargaItem?.item?.nama_item);
     const catalogByItemId = Object.fromEntries(
-      catalog.map(hargaItem => [String(hargaItem.item.id), hargaItem])
+      validCatalog.map(hargaItem => [String(hargaItem.item.id), hargaItem])
     );
-    const catalogItems = catalog.map(hargaItem => ({
+    const catalogItems = validCatalog.map(hargaItem => ({
       key: String(hargaItem.item.id),
       item_id: hargaItem.item.id,
-      nama_item: hargaItem.item.nama_item,
-      satuan: hargaItem.item.satuan,
-      qty: Number(cart[String(hargaItem.item.id)]?.qty) || 0,
-      harga_jual: Number(hargaItem.harga_jual) || Number(hargaItem.harga_beli) || 0,
+      nama_item: String(hargaItem.item.nama_item),
+      satuan: hargaItem.item.satuan ?? null,
+      qty: toNonNegativeNumber(cart[String(hargaItem.item.id)]?.qty),
+      harga_jual: toNonNegativeNumber(hargaItem.harga_jual) || toNonNegativeNumber(hargaItem.harga_beli),
     }));
     const manualItems = Object.entries(cart)
-      .filter(([, item]) => item.item_id == null)
+      .filter(([, item]) => item.item_id == null && item?.nama_item)
       .map(([key, item]) => ({
-      key,
-      item_id: null,
-      nama_item: item.nama_item,
-      satuan: item.satuan,
-      qty: Number(item.qty) || 0,
-      harga_jual: Number(item.harga_jual) || Number(item.harga_satuan) || 0,
+        key: String(key),
+        item_id: null,
+        nama_item: String(item.nama_item),
+        satuan: item.satuan ?? null,
+        qty: toNonNegativeNumber(item.qty),
+        harga_jual: toNonNegativeNumber(item.harga_jual) || toNonNegativeNumber(item.harga_satuan),
       }));
     const items = [...catalogItems, ...manualItems];
     if (items.length === 0) {
@@ -730,7 +760,7 @@ export default function CreatePO() {
     setError("");
     try {
       const res = await poApi.recommend({
-        dapur_id: Number(form.dapur_id),
+        dapur_id: dapurId,
         tanggal_po: form.tanggal_po,
         items,
       });
@@ -804,7 +834,7 @@ export default function CreatePO() {
       setAiSummary(res.data);
     } catch (err) {
       if (requestId === recommendationRequestRef.current) {
-        setError(err.response?.data?.detail || "Gagal menghitung rekomendasi dari histori belanja");
+        setError(getApiErrorMessage(err, "Gagal menghitung rekomendasi dari histori belanja"));
       }
     } finally {
       if (requestId === recommendationRequestRef.current) setAiLoading(false);
@@ -902,7 +932,7 @@ export default function CreatePO() {
       const poRes = await poApi.create(poPayload);
       router.push(`/po/${poRes.data.id}`);
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal menyimpan PO");
+      setError(getApiErrorMessage(err, "Gagal menyimpan PO"));
       setSaving(false);
     }
   };

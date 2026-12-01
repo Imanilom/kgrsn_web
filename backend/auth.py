@@ -35,17 +35,26 @@ _ROLE_READ_PATHS = (
     "/api/surat-jalan",
     "/api/supplier",
 )
-_ADMIN_KOPERASI_READ_PATHS = ("/api/hutang",)
+_ADMIN_KOPERASI_READ_PATHS = (
+    "/api/hutang",
+    "/api/analitik-dapur/bahan-baku",
+    "/api/tren-harga",
+)
 _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/po/?"),
     ("POST", r"/api/po/recommendations"),
+    ("POST", r"/api/po/bulk-pdf"),
     ("PUT", r"/api/po/\d+"),
     ("POST", r"/api/po/\d+/details"),
     ("POST", r"/api/po/\d+/supplier-receipts"),
     ("POST", r"/api/po/\d+/supplier-mappings"),
     ("PUT", r"/api/po/details/\d+"),
+    ("DELETE", r"/api/po/details/\d+"),
     ("PUT", r"/api/po/\d+/details/reorder"),
     ("DELETE", r"/api/po/\d+"),
+    ("POST", r"/api/tren-harga/batch"),
+    ("PUT", r"/api/notifikasi/\d+/read"),
+    ("PUT", r"/api/notifikasi/read-all"),
     ("POST", r"/api/belanja/?"),
     ("PUT", r"/api/belanja/\d+"),
     ("POST", r"/api/jadwal-pm/?"),
