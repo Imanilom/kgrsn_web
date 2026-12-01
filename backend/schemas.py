@@ -804,8 +804,8 @@ class RABOut(BaseModel):
 # ─── Supplier ─────────────────────────────────────────────────────────────────
 
 class SupplierCreate(BaseModel):
-    kode: str
-    nama: str
+    kode: Optional[str] = None
+    nama: str = Field(min_length=1, max_length=150)
     alamat: Optional[str] = None
     kontak: Optional[str] = None
     email: Optional[str] = None

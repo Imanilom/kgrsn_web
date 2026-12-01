@@ -11,8 +11,13 @@ router = APIRouter()
 
 
 def generate_kode_supplier(db: Session) -> str:
-    count = db.query(func.count(models.Supplier.id)).scalar() + 1
-    return f"SUP{count:04d}"
+    seq = (db.query(func.count(models.Supplier.id)).scalar() or 0) + 1
+    while True:
+        candidate = f"SUP{seq:04d}"
+        exists = db.query(models.Supplier.id).filter(models.Supplier.kode == candidate).first()
+        if not exists:
+            return candidate
+        seq += 1
 
 
 @router.get("/", response_model=list[schemas.SupplierOut])
@@ -21,7 +26,7 @@ def list_supplier(
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
         models.UserRole.admin, models.UserRole.super_admin,
-        models.UserRole.finance, models.UserRole.akuntan
+        models.UserRole.admin_koperasi, models.UserRole.finance, models.UserRole.akuntan
     )),
 ):
     q = db.query(models.Supplier)
@@ -47,14 +52,23 @@ def create_supplier(
     payload: schemas.SupplierCreate,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin,
+        models.UserRole.admin_koperasi, models.UserRole.finance
     )),
 ):
-    # Check kode unik
-    if db.query(models.Supplier).filter(models.Supplier.kode == payload.kode).first():
-        raise HTTPException(status_code=400, detail=f"Kode supplier '{payload.kode}' sudah digunakan")
+    nama = payload.nama.strip()
+    if not nama:
+        raise HTTPException(status_code=400, detail="Nama supplier wajib diisi")
 
-    supplier = models.Supplier(**payload.model_dump())
+    kode = (payload.kode or "").strip() or generate_kode_supplier(db)
+    # Check kode unik
+    if db.query(models.Supplier).filter(models.Supplier.kode == kode).first():
+        raise HTTPException(status_code=400, detail=f"Kode supplier '{kode}' sudah digunakan")
+
+    data = payload.model_dump()
+    data["kode"] = kode
+    data["nama"] = nama
+    supplier = models.Supplier(**data)
     db.add(supplier)
     db.commit()
     db.refresh(supplier)

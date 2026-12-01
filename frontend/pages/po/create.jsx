@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { hargaApi, poApi, dapurApi, jadwalPMApi, trenHargaApi, configApi, analitikDapurApi, supplierApi, getApiErrorMessage } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
+import SupplierPicker from "@/components/SupplierPicker";
 import { useRouter } from "next/router";
 import Link from "next/link";
 
@@ -336,8 +337,11 @@ export default function CreatePO() {
     satuan: "pcs",
     qty: "",
     harga_satuan: "",
-    harga_jual: ""
+    harga_jual: "",
+    supplier_id: null,
+    supplier_name: "",
   });
+  const [bulkSupplierId, setBulkSupplierId] = useState(null);
 
   // Tren harga state
   const [trenData, setTrenData] = useState({});   // { nama_item: mini_result }
@@ -660,20 +664,53 @@ export default function CreatePO() {
     });
   };
 
-  const handleSupplierChange = (key, value) => {
-    const supplier = supplierList.find(item => String(item.id) === value);
+  const handleSupplierCreated = useCallback((created) => {
+    if (!created?.id) return;
+    setSupplierList(current => {
+      if (current.some(item => String(item.id) === String(created.id))) return current;
+      return [...current, created].sort((a, b) => (a.nama || "").localeCompare(b.nama || "", "id"));
+    });
+  }, []);
+
+  const handleSupplierChange = (key, supplierId, supplierObj) => {
+    const supplier = supplierObj || supplierList.find(item => String(item.id) === String(supplierId));
     setCart(current => ({
       ...current,
       [key]: {
         ...current[key],
-        supplier_id: value ? Number(value) : null,
+        supplier_id: supplierId ? Number(supplierId) : null,
         supplier_name: supplier?.nama ?? "",
-        supplier_source: value ? "pilihan_manual" : "",
+        supplier_source: supplierId ? "pilihan_manual" : "",
         supplier_history_date: null,
         supplier_user_modified: true,
         supplier_context: String(form.dapur_id),
       },
     }));
+  };
+
+  const applyBulkSupplier = (onlyUnassigned = true) => {
+    if (!bulkSupplierId) return;
+    const supplier = supplierList.find(item => String(item.id) === String(bulkSupplierId));
+    if (!supplier) return;
+    setCart(current => {
+      const updated = {};
+      Object.entries(current).forEach(([key, item]) => {
+        if (onlyUnassigned && item.supplier_id != null) {
+          updated[key] = item;
+          return;
+        }
+        updated[key] = {
+          ...item,
+          supplier_id: supplier.id,
+          supplier_name: supplier.nama,
+          supplier_source: "pilihan_manual",
+          supplier_history_date: null,
+          supplier_user_modified: true,
+          supplier_context: String(form.dapur_id),
+        };
+      });
+      return updated;
+    });
   };
 
   const handleAddManualItem = () => {
@@ -703,10 +740,24 @@ export default function CreatePO() {
         harga_satuan: hargaBeli,
         harga_jual: hargaJual,
         kategori: "lainnya",
+        supplier_id: manualItem.supplier_id ?? null,
+        supplier_name: manualItem.supplier_name ?? "",
+        supplier_source: manualItem.supplier_id ? "pilihan_manual" : "",
+        supplier_history_date: null,
+        supplier_user_modified: Boolean(manualItem.supplier_id),
+        supplier_context: String(form.dapur_id),
         user_modified: true,
       }
     });
-    setManualItem({ nama_item: "", satuan: "pcs", qty: "", harga_satuan: "", harga_jual: "" });
+    setManualItem({
+      nama_item: "",
+      satuan: "pcs",
+      qty: "",
+      harga_satuan: "",
+      harga_jual: "",
+      supplier_id: null,
+      supplier_name: "",
+    });
   };
 
   const removeFromCart = (key) => {
@@ -1016,15 +1067,16 @@ export default function CreatePO() {
         .tren-btn:hover { background: #f1f5f9; }
         .catalog-row:hover { background: rgba(99,102,241,0.03); }
         .po-create-layout { display: flex; gap: 24px; align-items: flex-start; }
-        .po-create-catalog { flex: 2; min-width: 0; }
-        .po-create-summary { flex: 1; min-width: 300px; position: sticky; top: 20px; }
+        .po-create-catalog { flex: 1.85; min-width: 0; }
+        .po-create-summary { flex: 1.15; min-width: 340px; }
         .po-recommendation-panel { border: 1px solid #c7d2fe; border-radius: 14px; padding: 14px; margin-bottom: 16px; background: linear-gradient(145deg, #f8faff, #eef2ff); }
         .po-recommendation-stat { flex: 1; min-width: 85px; background: rgba(255,255,255,0.78); border: 1px solid rgba(148,163,184,0.2); border-radius: 10px; padding: 9px 10px; }
         .po-qty-input { width: 92px; text-align: right; font-weight: 700; }
+        .po-cart-item { border: 1px solid var(--color-border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: #ffffff; }
+        .po-supplier-bulk { border: 1px solid #e2e8f0; background: #f8fafc; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
         @media (max-width: 1050px) {
           .po-create-layout { flex-direction: column; }
           .po-create-catalog, .po-create-summary { width: 100%; min-width: 0; flex: auto; }
-          .po-create-summary { position: static; }
         }
       `}</style>
 
@@ -1256,6 +1308,26 @@ export default function CreatePO() {
                   💡 Harga Jual dihitung otomatis dari margin katalog aktif.
                 </div>
               )}
+              {canManageSupplierMapping && (
+                <div>
+                  <label className="form-label" style={{ fontSize: 11, marginBottom: 4 }}>Supplier (Opsional)</label>
+                  <SupplierPicker
+                    compact
+                    suppliers={supplierList}
+                    value={manualItem.supplier_id}
+                    fallbackName={manualItem.supplier_name}
+                    placeholder="Pilih atau tambah supplier baru..."
+                    onChange={(supplierId, supplierObj) =>
+                      setManualItem(prev => ({
+                        ...prev,
+                        supplier_id: supplierId,
+                        supplier_name: supplierObj?.nama || "",
+                      }))
+                    }
+                    onSupplierCreated={handleSupplierCreated}
+                  />
+                </div>
+              )}
               <button className="btn btn-primary" onClick={handleAddManualItem}>+ Tambah ke PO</button>
             </div>
             <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 8 }}>
@@ -1264,7 +1336,27 @@ export default function CreatePO() {
           </div>
 
           <div className="card po-create-summary">
-            <div className="card-title" style={{ marginBottom: 12 }}>Ringkasan PO</div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12 }}>
+              <div className="card-title">Ringkasan PO</div>
+              {Object.values(cart).length > 0 && (() => {
+                const itemsInCart = Object.values(cart);
+                const withSupplier = itemsInCart.filter(i => i.supplier_id != null).length;
+                const allMapped = withSupplier === itemsInCart.length;
+                return (
+                  <span style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: "3px 9px",
+                    borderRadius: 99,
+                    background: allMapped ? "#ecfdf5" : "#fffbeb",
+                    color: allMapped ? "#047857" : "#b45309",
+                    border: `1px solid ${allMapped ? "#a7f3d0" : "#fde68a"}`,
+                  }}>
+                    {withSupplier}/{itemsInCart.length} bersupplier
+                  </span>
+                );
+              })()}
+            </div>
             <div className="po-recommendation-panel">
               <div style={{ display: "flex", gap: 10, alignItems: "flex-start", marginBottom: 10 }}>
                 <span style={{ width: 34, height: 34, borderRadius: 10, display: "grid", placeItems: "center", background: "#e0e7ff", fontSize: 18 }}>✨</span>
@@ -1316,9 +1408,46 @@ export default function CreatePO() {
             </div>
 
             {Object.values(cart).length === 0 ? (
-              <div style={{ color: "var(--color-muted)", fontSize: 13 }}>Belum ada item dipilih.</div>
+              <div style={{ color: "var(--color-muted)", fontSize: 13 }}>Belum ada item dipilih. Masukkan qty di tabel katalog untuk mulai menyusun PO.</div>
             ) : (
-              <div style={{ maxHeight: 300, overflowY: "auto", marginBottom: 8 }}>
+              <>
+                {canManageSupplierMapping && (
+                  <div className="po-supplier-bulk">
+                    <div style={{ fontSize: 11, fontWeight: 700, color: "#334155", marginBottom: 6 }}>
+                      Atur supplier cepat (atau tambah supplier baru)
+                    </div>
+                    <SupplierPicker
+                      compact
+                      suppliers={supplierList}
+                      value={bulkSupplierId}
+                      placeholder="Cari / buat supplier baru..."
+                      onChange={(supplierId) => setBulkSupplierId(supplierId)}
+                      onSupplierCreated={handleSupplierCreated}
+                    />
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ flex: 1, fontSize: 11, justifyContent: "center" }}
+                        disabled={!bulkSupplierId}
+                        onClick={() => applyBulkSupplier(true)}
+                      >
+                        Isi yg belum ada supplier
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ flex: 1, fontSize: 11, justifyContent: "center" }}
+                        disabled={!bulkSupplierId}
+                        onClick={() => applyBulkSupplier(false)}
+                      >
+                        Terapkan ke semua
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ marginBottom: 8 }}>
                 {Object.entries(cart).map(([k, item]) => {
                   const tren = trenData[item.nama_item.toLowerCase()];
                   const bMark = benchmarks[item.nama_item.toLowerCase()];
@@ -1339,85 +1468,87 @@ export default function CreatePO() {
                   }
 
                   return (
-                    <div key={k} style={{
-                      display: "flex", justifyContent: "space-between",
-                      borderBottom: "1px solid var(--color-border)", padding: "8px 0", fontSize: 12,
-                      background: isCritical ? "rgba(239,68,68,0.04)" : "",
-                      marginLeft: -4, marginRight: -4, paddingLeft: 4, paddingRight: 4,
-                      borderRadius: isCritical ? 4 : 0,
+                    <div key={k} className="po-cart-item" style={{
+                      background: isCritical ? "rgba(239,68,68,0.04)" : undefined,
+                      borderColor: isCritical ? "#fca5a5" : undefined,
                     }}>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ fontWeight: 600, color: isCritical ? "#dc2626" : "inherit" }}>{item.nama_item}</div>
-                        {warningQty && (
-                          <div style={{ color: isCritical ? "#dc2626" : "#b45309", fontSize: 10, marginTop: 2, fontWeight: 700 }}>
-                            {warningQty}
-                          </div>
-                        )}
-                        <div style={{ color: "var(--color-muted)", display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.001"
-                            className="form-control po-qty-input"
-                            aria-label={`Qty ${item.nama_item}`}
-                            value={item.qtyInput ?? item.qty ?? ""}
-                            onChange={e => handleCartQtyInput(k, e.target.value)}
-                          />
-                          <span>{item.satuan} × {formatRupiah(getCartDisplayPrice(item))}</span>
-                        </div>
-                        {item.item_id != null && (
-                          <div style={{ marginTop: 8, maxWidth: 340 }}>
-                            <label style={{ display: "block", fontSize: 10, fontWeight: 700, marginBottom: 3 }}>
-                              Supplier
-                            </label>
-                            <select
-                              className="form-control"
-                              value={item.supplier_id == null ? "" : String(item.supplier_id)}
-                              disabled={!canManageSupplierMapping || aiLoading || loadingSupplierRecommendations}
-                              onChange={event => handleSupplierChange(k, event.target.value)}
-                            >
-                              <option value="">Pilih supplier</option>
-                              {item.supplier_id != null && !supplierList.some(supplier => String(supplier.id) === String(item.supplier_id)) && (
-                                <option value={String(item.supplier_id)}>
-                                  {item.supplier_name || "Supplier rekomendasi"}
-                                </option>
-                              )}
-                              {supplierList.map(supplier => (
-                                <option key={supplier.id} value={String(supplier.id)}>{supplier.nama}</option>
-                              ))}
-                            </select>
-                            <div style={{ fontSize: 10, color: "var(--color-muted)", marginTop: 3 }}>
-                              {loadingSupplierRecommendations
-                                ? "Mencari supplier dari histori..."
-                                : item.supplier_source === "histori_transaksi_terakhir"
-                                  ? `Histori terakhir: ${item.supplier_name} (${new Date(`${item.supplier_history_date}T00:00:00`).toLocaleDateString("id-ID")})`
-                                  : item.supplier_source === "pemetaan_dapur"
-                                    ? `Pemetaan dapur: ${item.supplier_name}`
-                                    : item.supplier_source === "pilihan_manual"
-                                      ? "Supplier dipilih manual"
-                                      : "Belum ada histori supplier untuk item ini"}
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 12.5, color: isCritical ? "#dc2626" : "#0f172a" }}>{item.nama_item}</div>
+                          {warningQty && (
+                            <div style={{ color: isCritical ? "#dc2626" : "#b45309", fontSize: 10, marginTop: 2, fontWeight: 700 }}>
+                              {warningQty}
                             </div>
-                          </div>
-                        )}
-                        {item.recommendation_source && Number(item.qty) !== Number(item.recommended_qty) && (
-                          <div style={{ marginTop: 4, fontSize: 10, color: "#4f46e5" }}>
-                            Model menyarankan {Number(item.recommended_qty).toFixed(2)} {item.satuan}
-                          </div>
-                        )}
-                        {tren && tren.trend && (
-                          <div style={{ marginTop: 4 }}>
-                            <TrendBadge tren={tren.trend} pct={tren.trend_pct} />
-                          </div>
-                        )}
+                          )}
+                        </div>
+                        <div style={{ textAlign: "right", flexShrink: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 12.5 }}>{formatRupiah((Number(item.qty) || 0) * getCartDisplayPrice(item))}</div>
+                          <button onClick={() => removeFromCart(k)} style={{ color: "#dc2626", background: "none", border: "none", cursor: "pointer", fontSize: 11, padding: 0, marginTop: 2 }}>Hapus</button>
+                        </div>
                       </div>
-                      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "space-between" }}>
-                        <div style={{ fontWeight: 700 }}>{formatRupiah(item.qty * getCartDisplayPrice(item))}</div>
-                        <button onClick={() => removeFromCart(k)} disabled={aiLoading} style={{ color: "#dc2626", background: "none", border: "none", cursor: aiLoading ? "not-allowed" : "pointer", fontSize: 11, padding: 0, marginTop: 4 }}>Hapus</button>
+
+                      <div style={{ color: "var(--color-muted)", display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 12 }}>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.001"
+                          className="form-control po-qty-input"
+                          aria-label={`Qty ${item.nama_item}`}
+                          value={item.qtyInput ?? item.qty ?? ""}
+                          onChange={e => handleCartQtyInput(k, e.target.value)}
+                        />
+                        <span>{item.satuan} × {formatRupiah(getCartDisplayPrice(item))}</span>
                       </div>
+
+                      <div style={{ marginTop: 8 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}>
+                          <label style={{ fontSize: 10.5, fontWeight: 700, color: "#475569" }}>
+                            Supplier
+                          </label>
+                          <span style={{
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: item.supplier_id ? "#047857" : "#b45309",
+                          }}>
+                            {loadingSupplierRecommendations
+                              ? "Mencari histori..."
+                              : item.supplier_source === "histori_transaksi_terakhir"
+                                ? `Histori ${new Date(`${item.supplier_history_date}T00:00:00`).toLocaleDateString("id-ID")}`
+                                : item.supplier_source === "pemetaan_dapur"
+                                  ? "Pemetaan dapur"
+                                  : item.supplier_source === "pilihan_manual"
+                                    ? "Dipilih manual"
+                                    : "Belum dipilih"}
+                          </span>
+                        </div>
+                        <SupplierPicker
+                          compact
+                          suppliers={supplierList}
+                          value={item.supplier_id}
+                          fallbackName={item.supplier_name}
+                          disabled={!canManageSupplierMapping || loadingSupplierRecommendations}
+                          allowCreate={canManageSupplierMapping}
+                          placeholder="Pilih atau tambah supplier baru..."
+                          onChange={(supplierId, supplierObj) => handleSupplierChange(k, supplierId, supplierObj)}
+                          onSupplierCreated={handleSupplierCreated}
+                        />
+                      </div>
+
+                      {item.recommendation_source && Number(item.qty) !== Number(item.recommended_qty) && (
+                        <div style={{ marginTop: 5, fontSize: 10, color: "#4f46e5" }}>
+                          Model menyarankan {Number(item.recommended_qty).toFixed(2)} {item.satuan}
+                        </div>
+                      )}
+                      {tren && tren.trend && (
+                        <div style={{ marginTop: 5 }}>
+                          <TrendBadge tren={tren.trend} pct={tren.trend_pct} />
+                        </div>
+                      )}
                     </div>
                   );
                 })}
-              </div>
+                </div>
+              </>
             )}
 
             <div style={{ padding: "12px 0", borderTop: "2px solid var(--color-border)" }}>

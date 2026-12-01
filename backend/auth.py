@@ -55,6 +55,7 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/tren-harga/batch"),
     ("PUT", r"/api/notifikasi/\d+/read"),
     ("PUT", r"/api/notifikasi/read-all"),
+    ("POST", r"/api/supplier/?"),
     ("POST", r"/api/belanja/?"),
     ("PUT", r"/api/belanja/\d+"),
     ("POST", r"/api/jadwal-pm/?"),
