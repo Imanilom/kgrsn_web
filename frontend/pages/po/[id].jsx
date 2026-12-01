@@ -56,7 +56,7 @@ export default function PODetail() {
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
   const isAuditor = user?.role === "auditor";
   const isAkuntan = user?.role === "akuntan";
-  const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
+  const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance"].includes(user?.role);
   const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
@@ -432,6 +432,9 @@ export default function PODetail() {
       <style>{`
         .edit-input { padding: 4px 8px; border: 1.5px solid #6366f1; border-radius: 6px; font-size: 13px; width: 80px; }
         .item-row-editing { background: rgba(99,102,241,0.04); }
+        .supplier-mapping-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: 100%; }
+        .supplier-mapping-card { display: grid; gap: 8px; min-width: 0; padding: 12px; background: white; border: 1px solid #fcd34d; border-radius: 10px; }
+        .supplier-mapping-card .form-control { width: 100%; min-width: 0; }
       `}</style>
 
       <div className="page-header">
@@ -512,35 +515,37 @@ export default function PODetail() {
             Saat PO disetujui, sistem membuat transaksi dan hutang estimasi. Konfirmasikan nota supplier untuk mengganti estimasi dengan qty dan harga beli aktual.
           </div>
           {supplierReceiptStatus.unresolved?.length > 0 && (
-            <div className="alert alert-warning" style={{ marginBottom: 12 }}>
+            <div className="alert alert-warning" style={{ marginBottom: 12, display: "block" }}>
               <div style={{ marginBottom: 8 }}>
                 Supplier belum dipetakan untuk dapur {po.dapur?.nama}. Pemetaan disimpan per dapur dan item, karena supplier barang yang sama dapat berbeda antar dapur.
               </div>
-              {supplierReceiptStatus.unresolved.map(item => (
-                <div key={item.po_detail_id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 6 }}>
-                  <strong>{item.nama_item}</strong>
-                  {canManageSupplierReceipts && po.status === "draft" && item.item_id ? (
-                    <>
-                      <select className="form-control" style={{ width: "auto", minWidth: 180 }}
-                        value={selectedSupplierByDetail[item.po_detail_id] || ""}
-                        onChange={event => setSelectedSupplierByDetail(current => ({
-                          ...current,
-                          [item.po_detail_id]: event.target.value,
-                        }))}>
-                        <option value="">Pilih supplier</option>
-                        {supplierList.map(supplier => (
-                          <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
-                        ))}
-                      </select>
-                      <button className="btn btn-ghost btn-sm" onClick={() => saveSupplierMapping(item)}>Simpan untuk dapur ini</button>
-                    </>
-                  ) : !item.item_id ? (
-                    <span>Item belum cocok dengan Master Item; <Link href="/master-item">petakan item terlebih dahulu</Link>.</span>
-                  ) : canManageSupplierReceipts ? (
-                    <span>Pemetaan hanya dapat diubah saat PO masih draft.</span>
-                  ) : null}
-                </div>
-              ))}
+              <div className="supplier-mapping-list">
+                {supplierReceiptStatus.unresolved.map(item => (
+                  <div key={item.po_detail_id} className="supplier-mapping-card">
+                    <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
+                    {canManageSupplierReceipts && po.status === "draft" && item.item_id ? (
+                      <>
+                        <select className="form-control"
+                          value={selectedSupplierByDetail[item.po_detail_id] || ""}
+                          onChange={event => setSelectedSupplierByDetail(current => ({
+                            ...current,
+                            [item.po_detail_id]: event.target.value,
+                          }))}>
+                          <option value="">Pilih supplier</option>
+                          {supplierList.map(supplier => (
+                            <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
+                          ))}
+                        </select>
+                        <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan pemetaan supplier</button>
+                      </>
+                    ) : !item.item_id ? (
+                      <span style={{ fontSize: 12 }}>Item belum cocok dengan Master Item; <Link href="/master-item">petakan item terlebih dahulu</Link>.</span>
+                    ) : canManageSupplierReceipts ? (
+                      <span style={{ fontSize: 12, color: "var(--color-muted)" }}>Pemetaan hanya dapat diubah saat PO masih draft.</span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
           {supplierReceiptStatus.suppliers.length === 0 ? (

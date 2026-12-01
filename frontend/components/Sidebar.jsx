@@ -14,7 +14,7 @@ const menuGroups = [
     items: [
       { href: "/jadwal-pm", icon: "📅", label: "Jadwal PM & Pagu", roles: ["admin_koperasi", "auditor"] },
       { href: "/jadwal-pm/weekly", icon: "📊", label: "Rekap Pagu Mingguan", roles: ["admin_koperasi", "auditor"] },
-      { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin_koperasi", "auditor"] },
+      { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin", "super_admin", "admin_koperasi", "auditor"] },
       { href: "/po/create", icon: "➕", label: "Buat PO Manual", roles: ["admin_koperasi"] },
       { href: "/po/import", icon: "📥", label: "Import PO dari Tabel", roles: ["admin_koperasi"] },
       { href: "/realisasi", icon: "✅", label: "PO Realisasi", roles: ["admin_koperasi", "auditor"] },
@@ -101,6 +101,7 @@ const menuGroups = [
 export default function Sidebar({ isOpen, onClose }) {
   const router = useRouter();
   const user = useCurrentUser();
+  const isSuperAdmin = user?.role === "super_admin";
 
   const handleLogout = () => {
     localStorage.removeItem("access_token");
@@ -146,9 +147,9 @@ export default function Sidebar({ isOpen, onClose }) {
 
       <nav className="sidebar-nav">
         {menuGroups
-          .filter(group => !group.roles || (user && group.roles.includes(user.role)))
+          .filter(group => isSuperAdmin || !group.roles || (user && group.roles.includes(user.role)))
           .map((group) => {
-            const visibleItems = group.items.filter(item => !item.roles || (user && item.roles.includes(user.role)));
+            const visibleItems = group.items.filter(item => isSuperAdmin || !item.roles || (user && item.roles.includes(user.role)));
             if (visibleItems.length === 0) return null;
             return (
               <div key={group.label} className="sidebar-section">

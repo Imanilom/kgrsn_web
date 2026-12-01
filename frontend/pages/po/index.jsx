@@ -29,7 +29,7 @@ export default function POPage() {
   }, []);
   const isAdmin = ["admin", "super_admin"].includes(user?.role);
   const canInputPO = ["admin_koperasi"].includes(user?.role);
-  const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
+  const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewHealth = ["super_admin", "admin", "finance"].includes(user?.role);
 
   const load = async (page = currentPage) => {

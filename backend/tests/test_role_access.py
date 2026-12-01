@@ -52,6 +52,10 @@ class RoleAccessTests(unittest.TestCase):
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/items"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/auth/users/12"))
 
+    def test_admin_roles_can_access_po_approval_endpoint(self):
+        self.assertTrue(has_role_access(models.UserRole.admin, "POST", "/api/po/12/approve"))
+        self.assertTrue(has_role_access(models.UserRole.super_admin, "POST", "/api/po/12/approve"))
+
 
 if __name__ == "__main__":
     unittest.main()
