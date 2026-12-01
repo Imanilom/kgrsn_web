@@ -22,7 +22,7 @@ export default function InvoiceDetail() {
     if (userData) setUser(JSON.parse(userData));
   }, []);
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
-  const canEditInvoice = ["super_admin", "admin", "finance"].includes(user?.role) && invoice?.status !== "paid";
+  const canEditInvoice = ["super_admin", "admin", "finance", "admin_koperasi"].includes(user?.role) && invoice?.status !== "paid";
   const canDeleteInvoice = ["super_admin", "admin", "finance"].includes(user?.role);
 
   const fetchPagu = (inv) => {

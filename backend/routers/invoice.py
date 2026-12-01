@@ -657,6 +657,7 @@ def _generate_and_save_pdf(invoice: models.Invoice, db: Session):
     }
     pdf_path = generate_invoice_pdf(invoice_data)
     invoice.pdf_path = pdf_path
+    return pdf_path
 
 
 def _generate_and_save_pdf_realisasi(invoice: models.Invoice, realisasi: models.PORealisasi, db: Session):
@@ -706,11 +707,10 @@ def download_invoice(
         raise HTTPException(status_code=404, detail="Invoice tidak ditemukan")
 
     # Selalu regenerate agar perubahan template langsung terlihat
-    _generate_and_save_pdf(invoice, db)
-    db.commit()
+    pdf_path = _generate_and_save_pdf(invoice, db)
 
     return FileResponse(
-        path=invoice.pdf_path,
+        path=pdf_path,
         media_type="application/pdf",
         filename=f"Invoice_{invoice.nomor_invoice.replace('/', '-')}.pdf",
     )

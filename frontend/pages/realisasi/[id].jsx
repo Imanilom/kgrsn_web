@@ -176,7 +176,8 @@ export default function RealisasiDetail() {
   };
 
   const isAdmin = user?.role && ["admin", "super_admin", "finance"].includes(user.role);
-  const isAkuntan = user?.role && ["akuntan", "operator"].includes(user.role);
+  const isAkuntan = user?.role && ["akuntan", "operator", "admin_koperasi"].includes(user.role);
+  const canGenerateInvoice = isAdmin || user?.role === "admin_koperasi";
 
   if (loading) return <div className="loading-overlay"><div className="spinner" style={{ width: 32, height: 32 }}></div></div>;
   if (!rel) return (
@@ -234,7 +235,7 @@ export default function RealisasiDetail() {
             </>
           )}
           {/* Admin: generate invoice jika approved & belum ada invoice */}
-          {isAdmin && rel.status === "approved" && !hasInvoice && (
+          {canGenerateInvoice && rel.status === "approved" && !hasInvoice && (
             <button className="btn btn-primary" onClick={() => setShowInvoiceModal(true)}>
               🧾 Generate Invoice
             </button>

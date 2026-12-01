@@ -28,6 +28,7 @@ export default function POPage() {
     } catch {}
   }, []);
   const isAdmin = ["admin", "super_admin"].includes(user?.role);
+  const canInputPO = ["admin_koperasi"].includes(user?.role);
   const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
   const canViewHealth = ["super_admin", "admin", "finance"].includes(user?.role);
 
@@ -207,12 +208,16 @@ export default function POPage() {
           <button className="btn btn-outline" style={{ color: "#059669", borderColor: "#059669" }} onClick={() => setShowMarketlist(true)}>
             📄 Print Marketlist
           </button>
-          <Link href="/po/create" className="btn btn-outline">
-            ➕ Buat PO Manual
-          </Link>
-          <Link href="/po/import" className="btn btn-primary">
-            📥 Import PO dari Tabel
-          </Link>
+          {user?.role !== "auditor" && (
+            <>
+              <Link href="/po/create" className="btn btn-outline">
+                ➕ Buat PO Manual
+              </Link>
+              <Link href="/po/import" className="btn btn-primary">
+                📥 Import PO dari Tabel
+              </Link>
+            </>
+          )}
         </div>
       </div>
 
@@ -408,7 +413,7 @@ export default function POPage() {
                             ✓ Approve
                           </button>
                         )}
-                        {po.status === "draft" && (
+                        {po.status === "draft" && !canInputPO && user?.role !== "auditor" && (
                           <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, false)} title="Batalkan PO">
                             ✕ Batal
                           </button>

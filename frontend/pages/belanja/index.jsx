@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { belanjaApi, supplierApi, belanjaHarianApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 const STATUS_COLOR = {
   draft: { bg: "#f1f5f9", text: "#475569", label: "📝 Draft" },
@@ -15,6 +16,7 @@ function formatDate(d) {
 }
 
 export default function BelanjaIndex() {
+  const user = useCurrentUser();
   const [list, setList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [supplierList, setSupplierList] = useState([]);
@@ -52,7 +54,10 @@ export default function BelanjaIndex() {
       .finally(() => setLoadingSummary(false));
   }, [filter]);
 
-  useEffect(() => { load(); supplierApi.list().then(r => setSupplierList(r.data)).catch(() => {}); }, [load]);
+  useEffect(() => {
+    load();
+    supplierApi.list().then(r => setSupplierList(r.data)).catch(() => {});
+  }, [load]);
 
   const handleDelete = async (id, nomor) => {
     if (!confirm(`Hapus transaksi ${nomor}?`)) return;
@@ -127,6 +132,8 @@ export default function BelanjaIndex() {
   };
 
   const totalSelected = selected.reduce((s, id) => s + (list.find(t => t.id === id)?.total || 0), 0);
+  const isAuditor = user?.role === "auditor";
+  const canPayOrConsolidate = !["auditor", "admin_koperasi"].includes(user?.role);
 
   return (
     <div>
@@ -145,7 +152,7 @@ export default function BelanjaIndex() {
           <p className="page-subtitle">Catat pembelian aktual dan alokasi ke PO</p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          {selected.length > 0 && (
+          {canPayOrConsolidate && selected.length > 0 && (
             <>
               <button className="btn btn-success" disabled={saving} onClick={handleBayarMassal}>
                 ✓ Lunas {selected.length} Transaksi
@@ -155,7 +162,7 @@ export default function BelanjaIndex() {
               </button>
             </>
           )}
-          <Link href="/belanja/create" className="btn btn-primary">+ Catat Belanja</Link>
+          {!isAuditor && <Link href="/belanja/create" className="btn btn-primary">+ Catat Belanja</Link>}
         </div>
       </div>
 
@@ -251,7 +258,7 @@ export default function BelanjaIndex() {
         </div>
       ) : (
         <>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+          {canPayOrConsolidate && <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
             <input
               type="checkbox"
               checked={allUnpaidSelected}
@@ -262,7 +269,7 @@ export default function BelanjaIndex() {
             <span style={{ fontSize: 13, fontWeight: 700, color: "var(--color-muted)" }}>
               Pilih semua transaksi belum lunas ({unpaidList.length})
             </span>
-          </div>
+          </div>}
           {list.map(t => {
           const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
           const isExpanded = expanded[t.id];
@@ -270,7 +277,7 @@ export default function BelanjaIndex() {
           return (
             <div key={t.id} className="belanja-row" style={{ borderLeft: `4px solid ${t.status === "lunas" ? "#10b981" : t.status === "sebagian" ? "#f59e0b" : "#e2e8f0"}` }}>
               <div className="belanja-header">
-                {t.status !== "lunas" && (
+                {canPayOrConsolidate && t.status !== "lunas" && (
                   <div
                     className={`check-box ${isSelected ? "checked" : ""}`}
                     onClick={(e) => { e.stopPropagation(); toggleSelect(t.id); }}
@@ -292,10 +299,12 @@ export default function BelanjaIndex() {
                   <div style={{ fontWeight: 900, fontSize: 18, color: "var(--color-primary)" }}>{formatRupiah(t.total)}</div>
                   <div style={{ display: "flex", gap: 6, marginTop: 6, justifyContent: "flex-end" }}>
                     <Link href={`/belanja/${t.id}`} className="btn btn-ghost btn-sm">Detail</Link>
-                    {t.status === "draft" && (
+                    {canPayOrConsolidate && t.status === "draft" && (
                       <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
                     )}
-                    <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
+                    {!["auditor", "admin_koperasi"].includes(user?.role) && (
+                      <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
+                    )}
                   </div>
                 </div>
               </div>

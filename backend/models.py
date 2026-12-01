@@ -16,6 +16,8 @@ import enum
 class UserRole(str, enum.Enum):
     super_admin = "super_admin"
     admin = "admin"
+    admin_koperasi = "admin_koperasi"
+    auditor = "auditor"
     finance = "finance"
     akuntan = "akuntan"    # Dapat buat PO, PO Realisasi, terima invoice
     operator = "operator"  # Legacy

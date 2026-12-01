@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { sjApi } from "@/lib/api";
 import { formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 export default function SuratJalanPage() {
+  const user = useCurrentUser();
   const [sjs, setSjs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState({ status: "", search: "" });
@@ -20,7 +22,9 @@ export default function SuratJalanPage() {
     }
   };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+  }, []);
 
   const markReceived = async (id) => {
     if (!confirm("Tandai surat jalan ini sebagai DITERIMA?")) return;
@@ -153,7 +157,7 @@ export default function SuratJalanPage() {
                         <Link href={`/surat-jalan/${sj.id}`} className="btn btn-ghost btn-sm">
                           👁️ Lihat
                         </Link>
-                        <button 
+                        <button
                           onClick={() => {
                             sjApi.download(sj.id).then(res => {
                               const url = window.URL.createObjectURL(new Blob([res.data]));
@@ -169,7 +173,7 @@ export default function SuratJalanPage() {
                         >
                           📥 PDF
                         </button>
-                        {sj.status !== "received" && (
+                        {sj.status !== "received" && !["auditor", "admin_koperasi"].includes(user?.role) && (
                           <button className="btn btn-success btn-sm" onClick={() => markReceived(sj.id)}>
                             ✓ Diterima
                           </button>

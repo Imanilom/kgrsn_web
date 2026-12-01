@@ -1,0 +1,40 @@
+import unittest
+
+import models
+from auth import has_role_access
+
+
+class RoleAccessTests(unittest.TestCase):
+    def test_auditor_is_read_only_within_audit_scope(self):
+        self.assertTrue(has_role_access(models.UserRole.auditor, "GET", "/api/po/"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/po/"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "GET", "/api/auth/users"))
+
+    def test_auditor_can_download_audit_documents(self):
+        self.assertTrue(
+            has_role_access(
+                models.UserRole.auditor,
+                "GET",
+                "/api/surat-jalan/12/download",
+            )
+        )
+
+    def test_admin_koperasi_can_input_only_allowed_business_data(self):
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/belanja/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/jadwal-pm/bulk"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/realisasi/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/surat-jalan/generate/12"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/harga"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/invoice/generate/12"))
+
+    def test_admin_koperasi_cannot_approve_delete_or_manage_unrelated_records(self):
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/12/approve"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/po/12"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/belanja/12/bayar"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/items"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/auth/users/12"))
+
+
+if __name__ == "__main__":
+    unittest.main()

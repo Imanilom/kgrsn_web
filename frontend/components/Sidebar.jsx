@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 const menuGroups = [
   {
@@ -12,31 +12,31 @@ const menuGroups = [
   {
     label: "Purchase Order",
     items: [
-      { href: "/jadwal-pm", icon: "📅", label: "Jadwal PM & Pagu" },
-      { href: "/jadwal-pm/weekly", icon: "📊", label: "Rekap Pagu Mingguan" },
-      { href: "/po", icon: "📋", label: "Daftar PO" },
-      { href: "/po/create", icon: "➕", label: "Buat PO Manual" },
-      { href: "/po/import", icon: "📥", label: "Import PO dari Tabel" },
-      { href: "/realisasi", icon: "✅", label: "PO Realisasi" },
+      { href: "/jadwal-pm", icon: "📅", label: "Jadwal PM & Pagu", roles: ["admin_koperasi", "auditor"] },
+      { href: "/jadwal-pm/weekly", icon: "📊", label: "Rekap Pagu Mingguan", roles: ["admin_koperasi", "auditor"] },
+      { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin_koperasi", "auditor"] },
+      { href: "/po/create", icon: "➕", label: "Buat PO Manual", roles: ["admin_koperasi"] },
+      { href: "/po/import", icon: "📥", label: "Import PO dari Tabel", roles: ["admin_koperasi"] },
+      { href: "/realisasi", icon: "✅", label: "PO Realisasi", roles: ["admin_koperasi", "auditor"] },
     ],
   },
   {
     label: "Pembelanjaan",
-    roles: ["admin", "super_admin"],
+    roles: ["admin", "super_admin", "admin_koperasi", "auditor"],
     items: [
-      { href: "/belanja", icon: "🛒", label: "Transaksi Belanja" },
-      { href: "/rekap-pembelanjaan", icon: "🛒", label: "Rekap Pembelanjaan" },
-      { href: "/supplier", icon: "🏭", label: "Manajemen Supplier" },
+      { href: "/belanja", icon: "🛒", label: "Transaksi Belanja", roles: ["admin_koperasi", "auditor"] },
+      { href: "/rekap-pembelanjaan", icon: "🛒", label: "Rekap Pembelanjaan", roles: ["auditor"] },
+      { href: "/supplier", icon: "🏭", label: "Manajemen Supplier", roles: ["admin", "super_admin", "finance"] },
       { href: "/reimbursement", icon: "💸", label: "Reimbursement", roles: ["admin", "super_admin"] },
     ],
   },
   {
     label: "Dokumen",
     items: [
-      { href: "/invoice", icon: "🧾", label: "Invoice" },
-      { href: "/invoice-kendaraan", icon: "🚚", label: "Invoice Kendaraan" },
-      { href: "/invoice/rekap", icon: "📦", label: "Rekap Item Invoice" },
-      { href: "/surat-jalan", icon: "🚛", label: "Surat Jalan" },
+      { href: "/invoice", icon: "🧾", label: "Invoice", roles: ["admin_koperasi", "auditor"] },
+      { href: "/invoice-kendaraan", icon: "🚚", label: "Invoice Kendaraan", roles: ["admin", "super_admin", "finance"] },
+      { href: "/invoice/rekap", icon: "📦", label: "Rekap Item Invoice", roles: ["admin", "super_admin", "finance"] },
+      { href: "/surat-jalan", icon: "🚛", label: "Surat Jalan", roles: ["admin_koperasi", "auditor"] },
       { href: "/rekap", icon: "📊", label: "Rekap Mingguan", roles: ["admin", "super_admin", "finance"] },
     ],
   },
@@ -72,11 +72,11 @@ const menuGroups = [
 
   {
     label: "Master Data",
-    roles: ["admin", "super_admin", "finance"],
+    roles: ["admin", "super_admin", "finance", "admin_koperasi", "auditor"],
     items: [
-      { href: "/master-harga", icon: "💰", label: "Master Harga" },
-      { href: "/master-item", icon: "📦", label: "Master Item" },
-      { href: "/dapur", icon: "🍳", label: "Dapur" },
+      { href: "/master-harga", icon: "💰", label: "Master Harga", roles: ["admin_koperasi", "auditor"] },
+      { href: "/master-item", icon: "📦", label: "Master Item", roles: ["admin", "super_admin", "finance"] },
+      { href: "/dapur", icon: "🍳", label: "Dapur", roles: ["admin", "super_admin", "finance", "admin_koperasi", "auditor"] },
     ],
   },
   {
@@ -100,12 +100,7 @@ const menuGroups = [
 
 export default function Sidebar({ isOpen, onClose }) {
   const router = useRouter();
-  const [user, setUser] = useState(null);
-
-  useEffect(() => {
-    const userData = localStorage.getItem("user");
-    if (userData) setUser(JSON.parse(userData));
-  }, []);
+  const user = useCurrentUser();
 
   const handleLogout = () => {
     localStorage.removeItem("access_token");

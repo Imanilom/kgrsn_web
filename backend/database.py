@@ -98,6 +98,30 @@ def migrate_invoice_po_item_order(connection):
         ))
 
 
+def migrate_user_roles(connection):
+    """Add the dedicated koperasi-admin and auditor roles to the MySQL enum."""
+    if connection.dialect.name != "mysql":
+        return
+    columns = {column["name"]: column for column in inspect(connection).get_columns("users")}
+    role_column = columns.get("role")
+    if not role_column:
+        return
+
+    required_roles = (
+        "super_admin", "admin", "admin_koperasi", "auditor", "finance",
+        "akuntan", "operator", "dapur",
+    )
+    existing_roles = getattr(role_column["type"], "enums", [])
+    if all(role in existing_roles for role in required_roles):
+        return
+
+    enum_values = ", ".join(f"'{role}'" for role in required_roles)
+    connection.execute(text(
+        "ALTER TABLE users "
+        f"MODIFY COLUMN role ENUM({enum_values}) NOT NULL DEFAULT 'operator'"
+    ))
+
+
 def get_db():
     """Dependency untuk FastAPI - inject database session dengan retry singkat."""
     db = SessionLocal()
@@ -124,6 +148,7 @@ def init_db():
                 migrate_mutasi_kas_kind(conn)
                 migrate_mutasi_kas_links(conn)
                 migrate_invoice_po_item_order(conn)
+                migrate_user_roles(conn)
             try:
                 with engine.connect() as conn:
                     conn.execute(text("ALTER TABLE master_harga MODIFY COLUMN margin_persen DECIMAL(10, 2) DEFAULT 0.00;"))

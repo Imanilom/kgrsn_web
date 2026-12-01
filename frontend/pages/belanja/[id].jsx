@@ -3,6 +3,7 @@ import { useRouter } from "next/router";
 import Link from "next/link";
 import { belanjaApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 function formatDate(d) {
   if (!d) return "—";
@@ -16,6 +17,7 @@ const STATUS_COLOR = {
 };
 
 export default function BelanjaDetail() {
+  const user = useCurrentUser();
   const router = useRouter();
   const { id } = router.query;
   const [data, setData] = useState(null);
@@ -69,11 +71,13 @@ export default function BelanjaDetail() {
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <Link href={`/belanja/edit/${id}`} className="btn btn-ghost" style={{ color: "#4f46e5", border: "1px solid #e0e7ff" }}>✏️ Edit</Link>
-          {data.status === "draft" && (
+          {user?.role !== "auditor" && <Link href={`/belanja/edit/${id}`} className="btn btn-ghost" style={{ color: "#4f46e5", border: "1px solid #e0e7ff" }}>✏️ Edit</Link>}
+          {data.status === "draft" && !["auditor", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-success" onClick={handleBayar}>✓ Tandai Lunas</button>
           )}
-          <button className="btn btn-ghost" style={{ color: "#ef4444" }} onClick={handleDelete}>🗑️ Hapus</button>
+          {!["auditor", "admin_koperasi"].includes(user?.role) && (
+            <button className="btn btn-ghost" style={{ color: "#ef4444" }} onClick={handleDelete}>🗑️ Hapus</button>
+          )}
           <Link href="/belanja" className="btn btn-ghost">← Daftar Belanja</Link>
         </div>
       </div>

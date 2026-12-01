@@ -3,6 +3,8 @@ import { authApi, dapurApi } from "@/lib/api";
 import { formatDate } from "@/components/Layout";
 
 const ROLE_OPTIONS = [
+  { value: "admin_koperasi", label: "Admin Koperasi", desc: "Input PO, transaksi, pagu, realisasi, surat jalan, harga barang, dan invoice" },
+  { value: "auditor", label: "Auditor", desc: "Akses baca-saja untuk mengaudit aktivitas admin koperasi" },
   { value: "akuntan", label: "Akuntan", desc: "Buat PO & Realisasi, terima invoice" },
   { value: "operator", label: "Operator (Legacy)", desc: "Sama dengan akuntan (role lama)" },
   { value: "finance", label: "Finance", desc: "Kelola invoice, RAB, approve realisasi" },
@@ -11,6 +13,8 @@ const ROLE_OPTIONS = [
 ];
 
 const ROLE_COLOR = {
+  admin_koperasi: "#16a34a",
+  auditor: "#8b5cf6",
   akuntan: "#6366f1",
   operator: "#64748b",
   finance: "#0ea5e9",

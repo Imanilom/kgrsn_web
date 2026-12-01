@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { hargaApi, itemApi, configApi } from "@/lib/api";
 import { formatRupiah, formatDate } from "@/components/Layout";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 export default function MasterHargaPage() {
+  const user = useCurrentUser();
   const [harga, setHarga] = useState([]);
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -36,7 +38,12 @@ export default function MasterHargaPage() {
       .finally(() => setLoading(false));
   };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+  }, []);
+
+  const canEditPrices = user?.role !== "auditor";
+  const canDeletePrices = ["admin", "super_admin"].includes(user?.role);
 
   const handleSave = async () => {
     if (!form.item_id || !form.harga_beli || !form.harga_jual) { setError("Item, harga beli, dan harga jual wajib diisi"); return; }
@@ -143,7 +150,7 @@ export default function MasterHargaPage() {
           <h1 className="page-title">Master Harga</h1>
           <p className="page-subtitle">Kelola harga beli & jual manual per item</p>
         </div>
-        <button className="btn btn-primary" onClick={() => setShowModal(true)}>+ Update Harga</button>
+        {canEditPrices && <button className="btn btn-primary" onClick={() => setShowModal(true)}>+ Update Harga</button>}
       </div>
 
       {success && <div className="alert alert-success">{success}</div>}
@@ -167,7 +174,7 @@ export default function MasterHargaPage() {
             <span className="search-box-icon">🔍</span>
             <input placeholder="Cari item atau supplier..." value={search} onChange={e => setSearch(e.target.value)} />
           </div>
-          {selectedIds.length > 0 && (
+          {canDeletePrices && selectedIds.length > 0 && (
             <button className="btn btn-ghost" style={{ color: "#ef4444" }} onClick={handleBulkDelete}>
               🗑️ Hapus Terpilih ({selectedIds.length})
             </button>
@@ -187,9 +194,9 @@ export default function MasterHargaPage() {
             <table>
               <thead>
                 <tr>
-                  <th style={{ width: 40, textAlign: "center" }}>
+                  {canDeletePrices && <th style={{ width: 40, textAlign: "center" }}>
                     <input type="checkbox" onChange={toggleSelectAll} checked={filtered.length > 0 && selectedIds.length === filtered.length} />
-                  </th>
+                  </th>}
                   <th>Item</th>
                   <th>Kategori</th>
                   <th>Supplier</th>
@@ -197,7 +204,7 @@ export default function MasterHargaPage() {
                   <th style={{ textAlign: "right" }}>Harga Jual</th>
                   <th style={{ textAlign: "right" }}>Keuntungan</th>
                   <th>Berlaku Dari</th>
-                  <th style={{ textAlign: "center" }}>Aksi</th>
+                  {canEditPrices && <th style={{ textAlign: "center" }}>Aksi</th>}
                 </tr>
               </thead>
               <tbody>
@@ -210,9 +217,9 @@ export default function MasterHargaPage() {
 
                   return (
                     <tr key={h.id} style={{ background: isEditing ? "rgba(99,102,241,0.04)" : "none" }}>
-                      <td style={{ textAlign: "center" }}>
+                      {canDeletePrices && <td style={{ textAlign: "center" }}>
                         <input type="checkbox" checked={selectedIds.includes(h.id)} onChange={() => toggleSelect(h.id)} />
-                      </td>
+                      </td>}
                       <td>
                         <div style={{ fontWeight: 600 }}>{h.item?.nama_item}</div>
                         <div style={{ fontSize: 11, color: "var(--color-muted)" }}>{h.item?.satuan}</div>
@@ -275,7 +282,7 @@ export default function MasterHargaPage() {
                           formatDate(h.berlaku_dari)
                         )}
                       </td>
-                      <td style={{ textAlign: "center" }}>
+                      {canEditPrices && <td style={{ textAlign: "center" }}>
                         {isEditing ? (
                           <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
                             <button className="btn btn-success btn-sm" onClick={() => handleUpdate(h.id)} disabled={updating}>✓</button>
@@ -284,10 +291,10 @@ export default function MasterHargaPage() {
                         ) : (
                           <div style={{ display: "flex", gap: 4, justifyContent: "center" }}>
                             <button className="btn btn-ghost btn-sm" onClick={() => startEdit(h)}>✏️ Edit</button>
-                            <button className="btn btn-ghost btn-sm" onClick={() => handleDelete(h.id, h.item?.nama_item)} style={{ color: "#ef4444" }}>🗑️ Hapus</button>
+                            {canDeletePrices && <button className="btn btn-ghost btn-sm" onClick={() => handleDelete(h.id, h.item?.nama_item)} style={{ color: "#ef4444" }}>🗑️ Hapus</button>}
                           </div>
                         )}
-                      </td>
+                      </td>}
                     </tr>
                   );
                 })}

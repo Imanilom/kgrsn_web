@@ -361,7 +361,7 @@ export default function CreatePO() {
     const init = async () => {
       try {
         let u = null;
-        try { u = JSON.parse(localStorage.getItem("user")); setUser(u); setIsAdmin(["super_admin", "admin"].includes(u?.role)); } catch { }
+        try { u = JSON.parse(localStorage.getItem("user")); setUser(u); setIsAdmin(["super_admin", "admin", "admin_koperasi"].includes(u?.role)); } catch { }
         if (!u || !["operator", "akuntan"].includes(u.role)) {
           const dRes = await dapurApi.list({ is_active: true });
           setDapurList(dRes.data);

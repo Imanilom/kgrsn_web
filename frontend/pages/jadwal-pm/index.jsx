@@ -160,6 +160,7 @@ export default function JadwalPMPage() {
   const totalPagu = rows.reduce((s, r) => s + Number(r.pagu_total), 0);
   const totalTerpakai = rows.reduce((s, r) => s + Number(r.terpakai_harian || 0), 0);
   const isOperator = user?.role === "operator";
+  const isAuditor = user?.role === "auditor";
 
   return (
     <div>
@@ -168,9 +169,11 @@ export default function JadwalPMPage() {
           <h1 className="page-title">Jadwal PM & Pagu Harian</h1>
           <p className="page-subtitle">Kelola jadwal penerima manfaat dan pagu anggaran per hari</p>
         </div>
-        <button className="btn btn-primary" onClick={() => { setShowBulk(true); setError(""); }}>
-          📅 Tambah Periode
-        </button>
+        {!isAuditor && (
+          <button className="btn btn-primary" onClick={() => { setShowBulk(true); setError(""); }}>
+            📅 Tambah Periode
+          </button>
+        )}
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -290,7 +293,7 @@ export default function JadwalPMPage() {
                               <button className="btn btn-success btn-sm" onClick={() => handleSaveRow(row)}>✓ Simpan</button>
                               <button className="btn btn-ghost btn-sm" onClick={() => setEditing(p => { const n = { ...p }; delete n[row.key]; return n; })}>✕</button>
                             </>
-                          ) : (
+                          ) : !isAuditor ? (
                             <>
                               <button className="btn btn-ghost btn-sm"
                                 onClick={() => setEditing(p => ({ 
@@ -302,12 +305,12 @@ export default function JadwalPMPage() {
                                 }))}>
                                 ✏️ Edit
                               </button>
-                              {!isOperator && (
+                              {!isOperator && user?.role !== "admin_koperasi" && (
                                 <button className="btn btn-ghost btn-sm" style={{ color: "var(--color-danger)" }}
                                   onClick={() => handleDelete(row)}>🗑</button>
                               )}
                             </>
-                          )}
+                          ) : null}
                         </div>
                       </td>
                     </tr>

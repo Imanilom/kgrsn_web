@@ -3,6 +3,7 @@ import { sjApi } from "@/lib/api";
 import { formatDate, StatusBadge } from "@/components/Layout";
 import { useRouter } from "next/router";
 import Link from "next/link";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 export default function SuratJalanDetail() {
   const router = useRouter();
@@ -11,6 +12,7 @@ export default function SuratJalanDetail() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [marking, setMarking] = useState(false);
+  const user = useCurrentUser();
 
   useEffect(() => {
     if (!id) return;
@@ -85,7 +87,7 @@ export default function SuratJalanDetail() {
               {sj.status === "pending" ? "⏳ Pending" : sj.status === "sent" ? "📤 Dikirim" : "✅ Diterima"}
             </div>
           </div>
-          {sj.status !== "received" && (
+          {sj.status !== "received" && !["auditor", "admin_koperasi"].includes(user?.role) && (
             <button onClick={handleMarkReceived} disabled={marking} className="btn btn-success">
               {marking ? "⏳" : "✅"} Tandai Diterima
             </button>

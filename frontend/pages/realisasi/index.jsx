@@ -61,6 +61,7 @@ export default function RealisasiPage() {
 
   const isAdmin = user?.role && ["admin", "super_admin", "finance"].includes(user.role);
   const isAkuntan = user?.role && ["akuntan", "operator"].includes(user.role);
+  const canCreateRealisasi = isAkuntan || user?.role === "admin_koperasi";
 
   const filtered = filter.search
     ? list.filter(r => {
@@ -83,7 +84,7 @@ export default function RealisasiPage() {
             {filtered.length} realisasi · Total nilai jual approved: {formatRupiah(totalApproved)}
           </p>
         </div>
-        {isAkuntan && (
+        {canCreateRealisasi && (
           <Link href="/realisasi/create" className="btn btn-primary">
             ➕ Buat Realisasi
           </Link>
@@ -120,7 +121,7 @@ export default function RealisasiPage() {
             <div className="empty-state-icon">✅</div>
             <div className="empty-state-title">Belum ada PO Realisasi</div>
             <div className="empty-state-sub">
-              {isAkuntan ? "Klik \"Buat Realisasi\" untuk membuat realisasi dari PO yang sudah approved." : "Belum ada data."}
+              {canCreateRealisasi ? "Klik \"Buat Realisasi\" untuk membuat realisasi dari PO yang sudah approved." : "Belum ada data."}
             </div>
           </div>
         ) : (

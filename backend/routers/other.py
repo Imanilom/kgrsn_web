@@ -165,10 +165,8 @@ def download_sj(
         ],
     }
     pdf_path = generate_surat_jalan_pdf(sj_data)
-    sj.pdf_path = pdf_path
-    db.commit()
     return FileResponse(
-        path=sj.pdf_path,
+        path=pdf_path,
         media_type="application/pdf",
         filename=f"SuratJalan_{sj.nomor_sj.replace('/', '-')}.pdf",
     )

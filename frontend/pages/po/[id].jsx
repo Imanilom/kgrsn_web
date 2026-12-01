@@ -49,6 +49,7 @@ export default function PODetail() {
     if (userData) setUser(JSON.parse(userData));
   }, []);
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
+  const isAuditor = user?.role === "auditor";
   const isAkuntan = user?.role === "akuntan";
   const canApprove = ["super_admin", "admin", "finance", "operator"].includes(user?.role);
   const canViewPurchaseHealth = ["super_admin", "admin", "finance"].includes(user?.role);
@@ -302,7 +303,7 @@ export default function PODetail() {
   );
 
   const isDraft = po.status === "draft";
-  const canEditItems = po.status !== "cancelled";
+  const canEditItems = po.status !== "cancelled" && user?.role !== "auditor";
 
   // Pagu info display
   const sisaMingguan = paguInfo ? Number(paguInfo.sisa_limit_mingguan) : null;
@@ -351,7 +352,7 @@ export default function PODetail() {
               {syncing ? "🔄 Syncing..." : "🔄 Sync Harga Master"}
             </button>
           )}
-          {isDraft && (
+          {isDraft && !isAuditor && (
             <>
               <button className="btn btn-primary" onClick={() => { setShowAddItemModal(true); setError(""); }}>
                 + Tambah Item
@@ -359,16 +360,16 @@ export default function PODetail() {
               {canApprove && (
                 <button className="btn btn-success" onClick={handleApprove}>✓ Approve PO</button>
               )}
-              <button className="btn btn-ghost" onClick={() => handleDeletePO(false)} style={{ color: "#dc2626" }}>✕ Batalkan PO</button>
+              {!["admin_koperasi", "auditor"].includes(user?.role) && <button className="btn btn-ghost" onClick={() => handleDeletePO(false)} style={{ color: "#dc2626" }}>✕ Batalkan PO</button>}
             </>
           )}
           {po.status === "cancelled" && isAdmin && (
             <button className="btn btn-ghost" onClick={() => handleDeletePO(true)} style={{ color: "#dc2626" }}>🗑 Hapus Permanen</button>
           )}
-          {["approved", "delivered"].includes(po.status) && (
+          {["approved", "delivered"].includes(po.status) && !isAuditor && (
             <button className="btn btn-primary" onClick={() => setShowSJModal(true)}>🚚 Buat Surat Jalan</button>
           )}
-          {["approved", "delivered"].includes(po.status) && (
+          {["approved", "delivered"].includes(po.status) && !isAuditor && (
             <button className="btn btn-warning" onClick={() => setShowInvoiceModal(true)}>🧾 Generate Invoice</button>
           )}
         </div>
