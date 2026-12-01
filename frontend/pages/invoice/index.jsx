@@ -30,7 +30,7 @@ export default function InvoicePage() {
     if (userData) setUser(JSON.parse(userData));
   }, []);
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
-  const canDeleteInvoice = ["super_admin", "admin", "finance"].includes(user?.role);
+  const canDeleteInvoice = ["super_admin", "admin", "finance", "admin_koperasi"].includes(user?.role);
 
   const load = async (page = currentPage) => {
     setLoading(true);
@@ -70,10 +70,10 @@ export default function InvoicePage() {
   };
 
   const handleDelete = async (inv) => {
-    if (!confirm(`Hapus invoice ${inv.nomor_invoice} beserta PO sumbernya?`)) return;
+    if (!confirm(`Hapus invoice ${inv.nomor_invoice}? PO sumber tetap disimpan. Invoice lunas tidak dapat dihapus.`)) return;
     try {
       await invoiceApi.delete(inv.id);
-      alert("Invoice dan PO berhasil dihapus");
+      alert("Invoice berhasil dihapus");
       load();
     } catch (err) {
       alert(err.response?.data?.detail || "Gagal menghapus invoice");
@@ -454,9 +454,9 @@ export default function InvoicePage() {
                               ✓ Lunas
                             </button>
                           )}
-                          {canDeleteInvoice && (
+                          {canDeleteInvoice && inv.status !== "paid" && (
                             <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(inv)}>
-                              🗑️ Hapus + PO
+                              🗑️ Hapus Invoice
                             </button>
                           )}
                         </div>

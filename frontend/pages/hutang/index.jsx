@@ -78,6 +78,7 @@ export default function HutangPage() {
   const [suppliers, setSuppliers] = useState([]);
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState(null);
   const today = new Date();
   const getPresetDates = (preset) => {
     const now = new Date();
@@ -119,6 +120,15 @@ export default function HutangPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const canManageHutang = ["admin", "super_admin", "finance"].includes(user?.role);
+
+  useEffect(() => {
+    try {
+      setUser(JSON.parse(localStorage.getItem("user")));
+    } catch {
+      setUser(null);
+    }
+  }, []);
 
   const load = async () => {
     setLoading(true);
@@ -187,7 +197,7 @@ export default function HutangPage() {
             💸 Hutang Supplier
           </h1>
           <p style={{ color: "var(--color-muted)", margin: "4px 0 0", fontSize: 13 }}>
-            Kelola hutang pembelian ke supplier
+            {canManageHutang ? "Kelola hutang pembelian ke supplier" : "Lihat hutang pembelian ke supplier"}
             {overdueCount > 0 && (
               <span style={{ marginLeft: 10, background: "rgba(239,68,68,0.12)", color: "#dc2626", padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700 }}>
                 ⚠️ {overdueCount} lewat jatuh tempo
@@ -195,9 +205,11 @@ export default function HutangPage() {
             )}
           </p>
         </div>
-        <button className="btn btn-primary" style={{ gap: 6 }} onClick={() => setShowCreate(true)}>
-          ＋ Catat Hutang
-        </button>
+        {canManageHutang && (
+          <button className="btn btn-primary" style={{ gap: 6 }} onClick={() => setShowCreate(true)}>
+            ＋ Catat Hutang
+          </button>
+        )}
       </div>
 
       {/* Alerts */}
@@ -386,13 +398,15 @@ export default function HutangPage() {
                     </td>
                     <td style={{ padding: "12px 14px" }}><StatusBadge status={h.status} /></td>
                     <td style={{ padding: "12px 14px" }}>
-                      {h.status !== "lunas" ? (
+                      {canManageHutang && h.status !== "lunas" ? (
                         <button className="btn btn-primary btn-sm"
                           onClick={() => { setShowBayar(h); setBayarForm({ ...bayarForm, jumlah_bayar: h.sisa }); }}>
                           💳 Bayar
                         </button>
-                      ) : (
+                      ) : canManageHutang ? (
                         <span style={{ fontSize: 18 }}>✅</span>
+                      ) : (
+                        <span style={{ color: "var(--color-muted)", fontSize: 12 }}>Lihat saja</span>
                       )}
                     </td>
                   </tr>

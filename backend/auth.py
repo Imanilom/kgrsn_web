@@ -35,6 +35,7 @@ _ROLE_READ_PATHS = (
     "/api/surat-jalan",
     "/api/supplier",
 )
+_ADMIN_KOPERASI_READ_PATHS = ("/api/hutang",)
 _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/po/?"),
     ("POST", r"/api/po/recommendations"),
@@ -44,6 +45,7 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/po/\d+/supplier-mappings"),
     ("PUT", r"/api/po/details/\d+"),
     ("PUT", r"/api/po/\d+/details/reorder"),
+    ("DELETE", r"/api/po/\d+"),
     ("POST", r"/api/belanja/?"),
     ("PUT", r"/api/belanja/\d+"),
     ("POST", r"/api/jadwal-pm/?"),
@@ -63,6 +65,7 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("POST", r"/api/invoice/\d+/details"),
     ("PUT", r"/api/invoice/details/\d+"),
     ("PUT", r"/api/invoice/\d+/details/reorder"),
+    ("DELETE", r"/api/invoice/\d+"),
 )
 _AUDITOR_RECONCILIATION_WRITE_PATHS = (
     r"/api/rekonsiliasi-kas/import",
@@ -88,7 +91,10 @@ def has_role_access(role: models.UserRole, method: str, path: str) -> bool:
 
     if role == models.UserRole.admin_koperasi:
         if method in _READ_METHODS:
-            return in_role_scope
+            return in_role_scope or any(
+                path == prefix or path.startswith(prefix + "/")
+                for prefix in _ADMIN_KOPERASI_READ_PATHS
+            )
         return any(
             method == allowed_method and re.fullmatch(pattern, path)
             for allowed_method, pattern in _ADMIN_KOPERASI_WRITE_PATHS

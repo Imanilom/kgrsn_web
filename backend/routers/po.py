@@ -1946,6 +1946,21 @@ def delete_po(
 
     # Jika PO sudah berstatus cancelled atau permanent=True, lakukan Hard Delete (hapus permanen dari database)
     if po.status == models.POStatus.cancelled or permanent:
+        has_linked_records = any((
+            db.query(models.HutangSupplier.id).filter(models.HutangSupplier.po_id == po.id).first(),
+            db.query(models.TransaksiBelanja.id).filter(models.TransaksiBelanja.auto_po_id == po.id).first(),
+            db.query(models.Invoice.id).filter(models.Invoice.po_id == po.id).first(),
+            db.query(models.SuratJalan.id).filter(models.SuratJalan.po_id == po.id).first(),
+            db.query(models.PORealisasi.id).filter(models.PORealisasi.po_id == po.id).first(),
+            db.query(models.BelanjaPOAlokasi.id).filter(models.BelanjaPOAlokasi.po_id == po.id).first(),
+            db.query(models.BelanjaPOTambahan.id).filter(models.BelanjaPOTambahan.po_id == po.id).first(),
+        ))
+        if has_linked_records:
+            raise HTTPException(
+                status_code=400,
+                detail="PO masih memiliki hutang, transaksi, invoice, atau dokumen terkait dan tidak bisa dihapus permanen",
+            )
+
         detail_ids = [d.id for d in po.details]
         if detail_ids:
             db.query(models.BelanjaPOAlokasi).filter(models.BelanjaPOAlokasi.po_detail_id.in_(detail_ids)).delete(synchronize_session=False)

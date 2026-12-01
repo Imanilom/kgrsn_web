@@ -413,12 +413,12 @@ export default function POPage() {
                             ✓ Approve
                           </button>
                         )}
-                        {po.status === "draft" && !canInputPO && user?.role !== "auditor" && (
+                        {po.status === "draft" && (!canInputPO || user?.role === "admin_koperasi") && user?.role !== "auditor" && (
                           <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, false)} title="Batalkan PO">
                             ✕ Batal
                           </button>
                         )}
-                        {po.status === "cancelled" && ["super_admin", "admin"].includes(user?.role) && (
+                        {po.status === "cancelled" && ["super_admin", "admin", "admin_koperasi"].includes(user?.role) && (
                           <button className="btn btn-ghost btn-sm" style={{ color: "#dc2626" }} onClick={() => handleDeletePO(po.id, true)} title="Hapus Permanen dari Database">
                             🗑 Hapus
                           </button>

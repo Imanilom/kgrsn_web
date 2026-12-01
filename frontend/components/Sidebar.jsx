@@ -42,12 +42,12 @@ const menuGroups = [
   },
   {
     label: "Hutang & Piutang",
-    roles: ["admin", "super_admin", "finance"],
+    roles: ["admin", "super_admin", "finance", "admin_koperasi"],
     items: [
-      { href: "/hutang", icon: "💸", label: "Hutang Supplier" },
-      { href: "/pembayaran-supplier", icon: "💳", label: "Pembayaran Supplier" },
-      { href: "/piutang", icon: "💰", label: "Piutang Dapur" },
-      { href: "/overhead", icon: "🏢", label: "Overhead & Ops" },
+      { href: "/hutang", icon: "💸", label: "Hutang Supplier", roles: ["admin", "super_admin", "finance", "admin_koperasi"] },
+      { href: "/pembayaran-supplier", icon: "💳", label: "Pembayaran Supplier", roles: ["admin", "super_admin", "finance"] },
+      { href: "/piutang", icon: "💰", label: "Piutang Dapur", roles: ["admin", "super_admin", "finance"] },
+      { href: "/overhead", icon: "🏢", label: "Overhead & Ops", roles: ["admin", "super_admin", "finance"] },
     ],
   },
   {

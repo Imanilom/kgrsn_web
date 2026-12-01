@@ -26,6 +26,7 @@ class RoleAccessTests(unittest.TestCase):
                 "/api/surat-jalan/12/download",
             )
         )
+        self.assertFalse(has_role_access(models.UserRole.auditor, "GET", "/api/hutang/"))
 
     def test_admin_koperasi_can_input_only_allowed_business_data(self):
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/"))
@@ -38,11 +39,16 @@ class RoleAccessTests(unittest.TestCase):
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/surat-jalan/generate/12"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/harga"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/invoice/generate/12"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/hutang/"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/hutang/summary"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/po/12"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/invoice/12"))
 
-    def test_admin_koperasi_cannot_approve_delete_or_manage_unrelated_records(self):
+    def test_admin_koperasi_cannot_approve_or_manage_unrelated_records(self):
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/po/12/approve"))
-        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/po/12"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/belanja/12/bayar"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/hutang/"))
+        self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "DELETE", "/api/hutang/12"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/master/items"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/auth/users/12"))
 

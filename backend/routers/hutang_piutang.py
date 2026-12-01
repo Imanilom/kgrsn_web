@@ -30,7 +30,8 @@ def list_hutang(
     tanggal_sampai: Optional[date] = None,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance,
+        models.UserRole.admin_koperasi,
     )),
 ):
     q = (
@@ -58,7 +59,8 @@ def hutang_summary(
     supplier_id: Optional[int] = None,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance,
+        models.UserRole.admin_koperasi,
     )),
 ):
     """Ringkasan hutang: total hutang, terbayar, sisa (bisa difilter tanggal)."""
@@ -91,7 +93,8 @@ def get_hutang(
     hutang_id: int,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance,
+        models.UserRole.admin_koperasi,
     )),
 ):
     hutang = (

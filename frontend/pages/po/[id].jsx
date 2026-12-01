@@ -463,10 +463,10 @@ export default function PODetail() {
               {canApprove && (
                 <button className="btn btn-success" onClick={handleApprove}>✓ Approve PO</button>
               )}
-              {!["admin_koperasi", "auditor"].includes(user?.role) && <button className="btn btn-ghost" onClick={() => handleDeletePO(false)} style={{ color: "#dc2626" }}>✕ Batalkan PO</button>}
+              {user?.role !== "auditor" && <button className="btn btn-ghost" onClick={() => handleDeletePO(false)} style={{ color: "#dc2626" }}>✕ Batalkan PO</button>}
             </>
           )}
-          {po.status === "cancelled" && isAdmin && (
+          {po.status === "cancelled" && ["super_admin", "admin", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-ghost" onClick={() => handleDeletePO(true)} style={{ color: "#dc2626" }}>🗑 Hapus Permanen</button>
           )}
           {["approved", "delivered"].includes(po.status) && !isAuditor && (
