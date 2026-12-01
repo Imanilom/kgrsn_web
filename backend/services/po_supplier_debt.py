@@ -3,6 +3,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -30,7 +31,144 @@ def _resolve_item_id(db: Session, detail: models.PODetail):
     return matching_items[0].id if len(matching_items) == 1 else None
 
 
+def recommend_suppliers_for_items(
+    db: Session,
+    dapur_id: int,
+    item_ids,
+    tanggal_po: Optional[date] = None,
+):
+    item_ids = set(item_ids)
+    if not item_ids:
+        return {}
+
+    actual_purchase_filter = (
+        (models.TransaksiBelanja.auto_po_id.is_(None))
+        | (models.TransaksiBelanja.receipt_confirmed_at.isnot(None))
+    )
+    active_po_statuses = (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    )
+    history_rows = []
+    planned_query = db.query(
+        models.TransaksiBelanjDetail.item_id,
+        models.TransaksiBelanja.tanggal_belanja,
+        models.TransaksiBelanja.id,
+        models.Supplier.id,
+        models.Supplier.nama,
+    ).select_from(models.TransaksiBelanjDetail).join(
+        models.BelanjaPOAlokasi,
+        models.BelanjaPOAlokasi.detail_id == models.TransaksiBelanjDetail.id,
+    ).join(
+        models.PODetail,
+        models.PODetail.id == models.BelanjaPOAlokasi.po_detail_id,
+    ).join(
+        models.PurchaseOrder,
+        models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+    ).join(
+        models.Supplier,
+        models.Supplier.id == models.TransaksiBelanja.supplier_id,
+    ).filter(
+        models.PurchaseOrder.dapur_id == dapur_id,
+        models.PurchaseOrder.status.in_(active_po_statuses),
+        models.PODetail.po_id == models.BelanjaPOAlokasi.po_id,
+        models.TransaksiBelanjDetail.item_id.in_(item_ids),
+        models.BelanjaPOAlokasi.qty_alokasi > 0,
+        models.Supplier.is_active.is_(True),
+        actual_purchase_filter,
+    )
+    extra_query = db.query(
+        models.TransaksiBelanjDetail.item_id,
+        models.TransaksiBelanja.tanggal_belanja,
+        models.TransaksiBelanja.id,
+        models.Supplier.id,
+        models.Supplier.nama,
+    ).select_from(models.TransaksiBelanjDetail).join(
+        models.BelanjaPOTambahan,
+        models.BelanjaPOTambahan.detail_id == models.TransaksiBelanjDetail.id,
+    ).join(
+        models.PurchaseOrder,
+        models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+    ).join(
+        models.Supplier,
+        models.Supplier.id == models.TransaksiBelanja.supplier_id,
+    ).filter(
+        models.PurchaseOrder.dapur_id == dapur_id,
+        models.PurchaseOrder.status.in_(active_po_statuses),
+        models.TransaksiBelanjDetail.item_id.in_(item_ids),
+        models.BelanjaPOTambahan.qty_alokasi > 0,
+        models.Supplier.is_active.is_(True),
+        actual_purchase_filter,
+    )
+    if tanggal_po:
+        planned_query = planned_query.filter(
+            models.TransaksiBelanja.tanggal_belanja <= tanggal_po
+        )
+        extra_query = extra_query.filter(
+            models.TransaksiBelanja.tanggal_belanja <= tanggal_po
+        )
+    history_rows.extend(planned_query.all())
+    history_rows.extend(extra_query.all())
+
+    latest_by_item = {}
+    for item_id, transaction_date, transaction_id, supplier_id, supplier_name in history_rows:
+        current = latest_by_item.get(item_id)
+        if current is None or (transaction_date, transaction_id) > (
+            current["tanggal_belanja"],
+            current["transaction_id"],
+        ):
+            latest_by_item[item_id] = {
+                "supplier_id": supplier_id,
+                "supplier_nama": supplier_name,
+                "tanggal_belanja": transaction_date,
+                "source": "histori_transaksi_terakhir",
+                "transaction_id": transaction_id,
+            }
+
+    missing_item_ids = item_ids - latest_by_item.keys()
+    if missing_item_ids:
+        mappings = db.query(
+            models.DapurItemSupplier.item_id,
+            models.Supplier.id,
+            models.Supplier.nama,
+        ).join(
+            models.Supplier,
+            models.Supplier.id == models.DapurItemSupplier.supplier_id,
+        ).filter(
+            models.DapurItemSupplier.dapur_id == dapur_id,
+            models.DapurItemSupplier.item_id.in_(missing_item_ids),
+            models.Supplier.is_active.is_(True),
+        ).all()
+        for item_id, supplier_id, supplier_name in mappings:
+            latest_by_item[item_id] = {
+                "supplier_id": supplier_id,
+                "supplier_nama": supplier_name,
+                "tanggal_belanja": None,
+                "source": "pemetaan_dapur",
+            }
+
+    return {
+        item_id: {key: value for key, value in recommendation.items() if key != "transaction_id"}
+        for item_id, recommendation in latest_by_item.items()
+    }
+
+
 def resolve_supplier_for_po_detail(db: Session, detail: models.PODetail, dapur_id: int):
+    if detail.supplier_id:
+        selected_supplier = db.query(models.Supplier).filter(
+            models.Supplier.id == detail.supplier_id,
+            models.Supplier.is_active.is_(True),
+        ).first()
+        if selected_supplier:
+            return selected_supplier
+
     item_id = _resolve_item_id(db, detail)
     if not item_id:
         return None
@@ -44,65 +182,14 @@ def resolve_supplier_for_po_detail(db: Session, detail: models.PODetail, dapur_i
         )
         .first()
     )
-    if mapping:
-        return mapping.supplier if mapping.supplier.is_active else None
+    if mapping and mapping.supplier.is_active:
+        return mapping.supplier
 
-    actual_purchase_filter = (
-        (models.TransaksiBelanja.auto_po_id.is_(None))
-        | (models.TransaksiBelanja.receipt_confirmed_at.isnot(None))
-    )
-    planned_supplier_ids = {
-        supplier_id
-        for (supplier_id,) in (
-            db.query(models.TransaksiBelanja.supplier_id)
-            .join(
-                models.TransaksiBelanjDetail,
-                models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
-            )
-            .join(
-                models.BelanjaPOAlokasi,
-                models.BelanjaPOAlokasi.detail_id == models.TransaksiBelanjDetail.id,
-            )
-            .join(models.PurchaseOrder, models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id)
-            .filter(
-                models.PurchaseOrder.dapur_id == dapur_id,
-                models.TransaksiBelanjDetail.item_id == item_id,
-                models.TransaksiBelanja.supplier_id.isnot(None),
-                actual_purchase_filter,
-            )
-            .distinct()
-            .all()
-        )
-    }
-    extra_supplier_ids = {
-        supplier_id
-        for (supplier_id,) in (
-            db.query(models.TransaksiBelanja.supplier_id)
-            .join(
-                models.TransaksiBelanjDetail,
-                models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
-            )
-            .join(
-                models.BelanjaPOTambahan,
-                models.BelanjaPOTambahan.detail_id == models.TransaksiBelanjDetail.id,
-            )
-            .join(models.PurchaseOrder, models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id)
-            .filter(
-                models.PurchaseOrder.dapur_id == dapur_id,
-                models.TransaksiBelanjDetail.item_id == item_id,
-                models.TransaksiBelanja.supplier_id.isnot(None),
-                actual_purchase_filter,
-            )
-            .distinct()
-            .all()
-        )
-    }
-    supplier_ids = planned_supplier_ids | extra_supplier_ids
-    if len(supplier_ids) != 1:
+    recommendation = recommend_suppliers_for_items(db, dapur_id, {item_id}).get(item_id)
+    if not recommendation:
         return None
-    supplier_id = next(iter(supplier_ids))
     return db.query(models.Supplier).filter(
-        models.Supplier.id == supplier_id,
+        models.Supplier.id == recommendation["supplier_id"],
         models.Supplier.is_active.is_(True),
     ).first()
 
@@ -125,7 +212,10 @@ def _po_detail_supplier_map(db: Session, po: models.PurchaseOrder, required_deta
 
 
 def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id: int, supplier_id: int, user_id: int):
-    detail = next((row for row in po.details if row.id == po_detail_id), None)
+    detail = db.query(models.PODetail).filter(
+        models.PODetail.id == po_detail_id,
+        models.PODetail.po_id == po.id,
+    ).first()
     if not detail:
         raise ValueError("Detail item tidak ditemukan pada PO ini.")
     item_id = _resolve_item_id(db, detail)
@@ -139,6 +229,7 @@ def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id:
         raise ValueError("Supplier tidak ditemukan atau tidak aktif.")
 
     detail.item_id = item_id
+    detail.supplier_id = supplier.id
     mapping = db.query(models.DapurItemSupplier).filter(
         models.DapurItemSupplier.dapur_id == po.dapur_id,
         models.DapurItemSupplier.item_id == item_id,

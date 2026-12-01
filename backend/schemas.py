@@ -275,6 +275,7 @@ class MasterHargaOut(BaseModel):
 
 class PODetailCreate(BaseModel):
     item_id: Optional[int] = None
+    supplier_id: Optional[int] = None
     nama_item_raw: Optional[str] = None
     qty: Decimal
     satuan: Optional[str] = None
@@ -301,6 +302,7 @@ class PODetailOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
     po_id: int
+    supplier_id: Optional[int] = None
     urutan: int
     item_id: Optional[int]
     item: Optional[MasterItemOut]

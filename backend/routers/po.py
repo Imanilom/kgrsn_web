@@ -19,6 +19,7 @@ from services.po_supplier_debt import (
     confirm_po_supplier_receipt,
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
+    recommend_suppliers_for_items,
     set_dapur_item_supplier,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
@@ -876,6 +877,34 @@ def recommend_po_quantities(
     }
 
 
+@router.get("/supplier-recommendations")
+def recommend_po_suppliers(
+    dapur_id: int,
+    tanggal_po: date,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    if current_user.role in (models.UserRole.operator, models.UserRole.akuntan):
+        if current_user.dapur_id != dapur_id:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+
+    item_ids = {
+        item_id
+        for (item_id,) in db.query(models.MasterItem.id).filter(
+            models.MasterItem.is_active.is_(True)
+        ).all()
+    }
+    recommendations = recommend_suppliers_for_items(
+        db, dapur_id, item_ids, tanggal_po
+    )
+    return {
+        "recommendations": [
+            {"item_id": item_id, **recommendation}
+            for item_id, recommendation in recommendations.items()
+        ]
+    }
+
+
 
 def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
     po_details = db.query(models.PODetail).filter(
@@ -1530,6 +1559,11 @@ def create_po(
     total = Decimal(0)
     for order, d in enumerate(payload.details):
         subtotal = Decimal(str(d.qty)) * Decimal(str(d.harga_satuan))
+        if d.supplier_id and not db.query(models.Supplier.id).filter(
+            models.Supplier.id == d.supplier_id,
+            models.Supplier.is_active.is_(True),
+        ).first():
+            raise HTTPException(status_code=400, detail="Supplier tidak ditemukan atau tidak aktif")
         
         # Handle manual item
         item_id = d.item_id
@@ -1557,6 +1591,7 @@ def create_po(
 
         detail = models.PODetail(
             po_id=po.id,
+            supplier_id=d.supplier_id,
             urutan=order,
             item_id=item_id,
             nama_item_raw=d.nama_item_raw,
@@ -1724,6 +1759,11 @@ def add_po_detail(
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.id == po_id).first()
     if not po or po.status != models.POStatus.draft:
         raise HTTPException(status_code=400, detail="PO tidak ditemukan atau sudah dikunci")
+    if payload.supplier_id and not db.query(models.Supplier.id).filter(
+        models.Supplier.id == payload.supplier_id,
+        models.Supplier.is_active.is_(True),
+    ).first():
+        raise HTTPException(status_code=400, detail="Supplier tidak ditemukan atau tidak aktif")
 
     if po.jenis_po != models.JenisPO.ops:
         harga_jual = payload.harga_jual if payload.harga_jual and payload.harga_jual > 0 else payload.harga_satuan
@@ -1766,6 +1806,7 @@ def add_po_detail(
     subtotal = Decimal(str(payload.qty)) * Decimal(str(payload.harga_satuan))
     detail = models.PODetail(
         po_id=po_id,
+        supplier_id=payload.supplier_id,
         urutan=max((item.urutan for item in po.details), default=-1) + 1,
         item_id=item_id,
         nama_item_raw=payload.nama_item_raw,

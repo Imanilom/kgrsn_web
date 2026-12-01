@@ -284,6 +284,7 @@ class PODetail(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     po_id = Column(Integer, ForeignKey("purchase_order.id"), nullable=False)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=True)
     urutan = Column(Integer, nullable=False, default=0, server_default="0")
     item_id = Column(Integer, ForeignKey("master_item.id"), nullable=True)  # Nullable sebelum di-map
     nama_item_raw = Column(String(200), nullable=True)    # Nama asli dari PDF
@@ -296,6 +297,7 @@ class PODetail(Base):
 
     # Relationships
     po = relationship("PurchaseOrder", back_populates="details")
+    supplier = relationship("Supplier")
     item = relationship("MasterItem", back_populates="po_details")
     alokasi_belanja = relationship("BelanjaPOAlokasi", back_populates="po_detail", cascade="all, delete-orphan")
 

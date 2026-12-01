@@ -84,6 +84,7 @@ export const poApi = {
   recommend: (data) => api.post("/po/recommendations", data),
   update: (id, data) => api.put(`/po/${id}`, data),
   approve: (id) => api.post(`/po/${id}/approve`),
+  supplierRecommendations: (params) => api.get("/po/supplier-recommendations", { params }),
   supplierReceipts: (id) => api.get(`/po/${id}/supplier-receipts`),
   saveSupplierMapping: (id, data) => api.post(`/po/${id}/supplier-mappings`, data),
   confirmSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts`, data),

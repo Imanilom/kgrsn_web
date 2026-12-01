@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { hargaApi, poApi, dapurApi, jadwalPMApi, trenHargaApi, configApi, analitikDapurApi } from "@/lib/api";
+import { hargaApi, poApi, dapurApi, jadwalPMApi, trenHargaApi, configApi, analitikDapurApi, supplierApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import { useRouter } from "next/router";
 import Link from "next/link";
@@ -316,6 +316,9 @@ export default function CreatePO() {
   const [margin, setMargin] = useState(15); // default 15%
   const [dapurList, setDapurList] = useState([]);
   const [catalog, setCatalog] = useState([]);
+  const [supplierList, setSupplierList] = useState([]);
+  const [supplierRecommendations, setSupplierRecommendations] = useState({});
+  const [loadingSupplierRecommendations, setLoadingSupplierRecommendations] = useState(false);
   const [search, setSearch] = useState("");
   const [kategoriFilter, setKategoriFilter] = useState("");
   const [loading, setLoading] = useState(true);
@@ -347,6 +350,7 @@ export default function CreatePO() {
   const benchmarkFetchedRef = useRef(false);
   const autoRecommendationKeyRef = useRef("");
   const recommendationRequestRef = useRef(0);
+  const supplierRecommendationRequestRef = useRef(0);
 
   const [form, setForm] = useState({
     nomor_po: "",
@@ -360,6 +364,9 @@ export default function CreatePO() {
   const [cart, setCart] = useState({});
   const recommendationContextRef = useRef("");
   recommendationContextRef.current = `${form.dapur_id}|${form.tanggal_po}|${form.jenis_po}`;
+  const supplierRecommendationContextRef = useRef("");
+  supplierRecommendationContextRef.current = `${form.dapur_id}|${form.tanggal_po}`;
+  const canManageSupplierMapping = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
 
   // Load user & catalog
   useEffect(() => {
@@ -367,6 +374,11 @@ export default function CreatePO() {
       try {
         let u = null;
         try { u = JSON.parse(localStorage.getItem("user")); setUser(u); setIsAdmin(["super_admin", "admin", "admin_koperasi"].includes(u?.role)); } catch { }
+        if (["super_admin", "admin", "admin_koperasi", "finance"].includes(u?.role)) {
+          supplierApi.list({ is_active: true })
+            .then(r => setSupplierList(r.data))
+            .catch(err => setError(err.response?.data?.detail || "Gagal memuat daftar supplier"));
+        }
         if (!u || !["operator", "akuntan"].includes(u.role)) {
           const dRes = await dapurApi.list({ is_active: true });
           setDapurList(dRes.data);
@@ -381,6 +393,60 @@ export default function CreatePO() {
     init();
     configApi.getMargin().then(m => setMargin(m)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!form.dapur_id || !form.tanggal_po || catalog.length === 0) {
+      setSupplierRecommendations({});
+      return;
+    }
+
+    const requestId = ++supplierRecommendationRequestRef.current;
+    const requestContext = `${form.dapur_id}|${form.tanggal_po}`;
+    setLoadingSupplierRecommendations(true);
+    poApi.supplierRecommendations({
+      dapur_id: Number(form.dapur_id),
+      tanggal_po: form.tanggal_po,
+    }).then(response => {
+      if (
+        requestId !== supplierRecommendationRequestRef.current ||
+        requestContext !== supplierRecommendationContextRef.current
+      ) return;
+
+      const byItemId = Object.fromEntries(
+        (response.data.recommendations || []).map(item => [String(item.item_id), item])
+      );
+      setSupplierRecommendations(byItemId);
+      setCart(current => {
+        const updated = { ...current };
+        Object.entries(current).forEach(([key, item]) => {
+          if (item.item_id == null) return;
+          if (
+            item.supplier_user_modified &&
+            item.supplier_context === String(form.dapur_id)
+          ) return;
+          const recommendation = byItemId[String(item.item_id)];
+          updated[key] = {
+            ...item,
+            supplier_id: recommendation?.supplier_id ?? null,
+            supplier_name: recommendation?.supplier_nama ?? "",
+            supplier_source: recommendation?.source ?? "",
+            supplier_history_date: recommendation?.tanggal_belanja ?? null,
+            supplier_user_modified: false,
+            supplier_context: String(form.dapur_id),
+          };
+        });
+        return updated;
+      });
+    }).catch(err => {
+      if (requestId === supplierRecommendationRequestRef.current) {
+        setError(err.response?.data?.detail || "Gagal memuat rekomendasi supplier dari histori transaksi");
+      }
+    }).finally(() => {
+      if (requestId === supplierRecommendationRequestRef.current) {
+        setLoadingSupplierRecommendations(false);
+      }
+    });
+  }, [catalog.length, form.dapur_id, form.tanggal_po]);
 
   // Load tren batch setelah katalog dimuat
   useEffect(() => {
@@ -540,7 +606,41 @@ export default function CreatePO() {
         item_id: id, nama_item: hargaItem.item.nama_item,
         satuan: hargaItem.item.satuan, harga_satuan: hargaItem.harga_beli, harga_jual: hargaItem.harga_jual, qty,
         kategori: hargaItem.item.kategori,
+        supplier_id: current[id]?.supplier_user_modified
+          && current[id]?.supplier_context === String(form.dapur_id)
+          ? current[id].supplier_id
+          : supplierRecommendations[String(id)]?.supplier_id ?? null,
+        supplier_name: current[id]?.supplier_user_modified
+          && current[id]?.supplier_context === String(form.dapur_id)
+          ? current[id].supplier_name
+          : supplierRecommendations[String(id)]?.supplier_nama ?? "",
+        supplier_source: current[id]?.supplier_user_modified
+          && current[id]?.supplier_context === String(form.dapur_id)
+          ? current[id].supplier_source
+          : supplierRecommendations[String(id)]?.source ?? "",
+        supplier_history_date: current[id]?.supplier_user_modified
+          && current[id]?.supplier_context === String(form.dapur_id)
+          ? current[id].supplier_history_date
+          : supplierRecommendations[String(id)]?.tanggal_belanja ?? null,
+        supplier_user_modified: current[id]?.supplier_user_modified ?? false,
+        supplier_context: String(form.dapur_id),
         user_modified: true,
+      },
+    }));
+  };
+
+  const handleSupplierChange = (key, value) => {
+    const supplier = supplierList.find(item => String(item.id) === value);
+    setCart(current => ({
+      ...current,
+      [key]: {
+        ...current[key],
+        supplier_id: value ? Number(value) : null,
+        supplier_name: supplier?.nama ?? "",
+        supplier_source: value ? "pilihan_manual" : "",
+        supplier_history_date: null,
+        supplier_user_modified: true,
+        supplier_context: String(form.dapur_id),
       },
     }));
   };
@@ -645,9 +745,35 @@ export default function CreatePO() {
         );
         res.data.recommendations.forEach(item => {
           const existing = current[item.key] || {};
+          const supplierRecommendation = supplierRecommendations[String(item.item_id)];
+          const preserveSupplier = existing.supplier_user_modified
+            && existing.supplier_context === String(form.dapur_id);
+          const currentSupplier = existing.supplier_context === String(form.dapur_id);
+          const supplierFields = preserveSupplier
+            ? {
+              supplier_id: existing.supplier_id,
+              supplier_name: existing.supplier_name,
+              supplier_source: existing.supplier_source,
+              supplier_history_date: existing.supplier_history_date,
+              supplier_user_modified: true,
+              supplier_context: String(form.dapur_id),
+            }
+            : {
+              supplier_id: supplierRecommendation?.supplier_id
+                ?? (currentSupplier ? existing.supplier_id : null),
+              supplier_name: supplierRecommendation?.supplier_nama
+                ?? (currentSupplier ? existing.supplier_name : ""),
+              supplier_source: supplierRecommendation?.source
+                ?? (currentSupplier ? existing.supplier_source : ""),
+              supplier_history_date: supplierRecommendation?.tanggal_belanja
+                ?? (currentSupplier ? existing.supplier_history_date : null),
+              supplier_user_modified: false,
+              supplier_context: String(form.dapur_id),
+            };
           if (automatic && existing.user_modified) {
             updated[item.key] = {
               ...existing,
+              ...supplierFields,
               recommended_qty: item.recommended_qty,
               recommendation_source: item.source,
               recommendation_observations: item.observations,
@@ -666,6 +792,7 @@ export default function CreatePO() {
             harga_satuan: existing.harga_satuan ?? catalogItem?.harga_beli ?? 0,
             harga_jual: existing.harga_jual ?? catalogItem?.harga_jual ?? item.harga_jual,
             kategori: existing.kategori ?? catalogItem?.item?.kategori ?? "lainnya",
+            ...supplierFields,
             recommended_qty: item.recommended_qty,
             recommendation_source: item.source,
             recommendation_observations: item.observations,
@@ -682,7 +809,7 @@ export default function CreatePO() {
     } finally {
       if (requestId === recommendationRequestRef.current) setAiLoading(false);
     }
-  }, [catalog, cart, form.dapur_id, form.jenis_po, form.tanggal_po]);
+  }, [catalog, cart, form.dapur_id, form.jenis_po, form.tanggal_po, supplierRecommendations]);
 
   useEffect(() => {
     if (
@@ -729,6 +856,7 @@ export default function CreatePO() {
         for (const item of cartItems) {
           await poApi.addDetail(existingDraft.id, {
             item_id: item.item_id,
+            supplier_id: item.supplier_id ?? undefined,
             qty: item.qty,
             harga_satuan: item.harga_satuan,
             harga_jual: item.harga_jual,
@@ -763,6 +891,7 @@ export default function CreatePO() {
         jenis_po: form.jenis_po,
         details: cartItems.map(item => ({
           item_id: item.item_id,
+          supplier_id: item.supplier_id ?? undefined,
           qty: item.qty,
           harga_satuan: item.harga_satuan,
           harga_jual: item.harga_jual,
@@ -1185,6 +1314,40 @@ export default function CreatePO() {
                           />
                           <span>{item.satuan} × {formatRupiah(getCartDisplayPrice(item))}</span>
                         </div>
+                        {item.item_id != null && (
+                          <div style={{ marginTop: 8, maxWidth: 340 }}>
+                            <label style={{ display: "block", fontSize: 10, fontWeight: 700, marginBottom: 3 }}>
+                              Supplier
+                            </label>
+                            <select
+                              className="form-control"
+                              value={item.supplier_id == null ? "" : String(item.supplier_id)}
+                              disabled={!canManageSupplierMapping || aiLoading || loadingSupplierRecommendations}
+                              onChange={event => handleSupplierChange(k, event.target.value)}
+                            >
+                              <option value="">Pilih supplier</option>
+                              {item.supplier_id != null && !supplierList.some(supplier => String(supplier.id) === String(item.supplier_id)) && (
+                                <option value={String(item.supplier_id)}>
+                                  {item.supplier_name || "Supplier rekomendasi"}
+                                </option>
+                              )}
+                              {supplierList.map(supplier => (
+                                <option key={supplier.id} value={String(supplier.id)}>{supplier.nama}</option>
+                              ))}
+                            </select>
+                            <div style={{ fontSize: 10, color: "var(--color-muted)", marginTop: 3 }}>
+                              {loadingSupplierRecommendations
+                                ? "Mencari supplier dari histori..."
+                                : item.supplier_source === "histori_transaksi_terakhir"
+                                  ? `Histori terakhir: ${item.supplier_name} (${new Date(`${item.supplier_history_date}T00:00:00`).toLocaleDateString("id-ID")})`
+                                  : item.supplier_source === "pemetaan_dapur"
+                                    ? `Pemetaan dapur: ${item.supplier_name}`
+                                    : item.supplier_source === "pilihan_manual"
+                                      ? "Supplier dipilih manual"
+                                      : "Belum ada histori supplier untuk item ini"}
+                            </div>
+                          </div>
+                        )}
                         {item.recommendation_source && Number(item.qty) !== Number(item.recommended_qty) && (
                           <div style={{ marginTop: 4, fontSize: 10, color: "#4f46e5" }}>
                             Model menyarankan {Number(item.recommended_qty).toFixed(2)} {item.satuan}

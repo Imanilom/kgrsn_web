@@ -1,17 +1,23 @@
 import unittest
 from datetime import date, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 import models
 import schemas
-from database import Base, migrate_po_supplier_debt_dates
-from routers.po import _po_purchase_health
+from database import (
+    Base,
+    migrate_po_detail_supplier_id,
+    migrate_po_supplier_debt_dates,
+)
+from routers.po import _po_purchase_health, recommend_po_suppliers
 from services.po_supplier_debt import (
     confirm_po_supplier_receipt,
     create_provisional_supplier_purchases,
+    recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
 )
 
@@ -66,11 +72,14 @@ class POSupplierDebtTests(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def _record_historical_purchase(self, dapur_id, supplier, po_suffix):
+    def _record_historical_purchase(
+        self, dapur_id, supplier, po_suffix, purchase_date=date(2026, 11, 1)
+    ):
         po = models.PurchaseOrder(
             nomor_po=f"PO-HIST-{po_suffix}",
             dapur_id=dapur_id,
-            tanggal_po=date(2026, 11, 1),
+            tanggal_po=purchase_date,
+            status=models.POStatus.approved,
         )
         self.db.add(po)
         self.db.flush()
@@ -83,7 +92,7 @@ class POSupplierDebtTests(unittest.TestCase):
         )
         transaction = models.TransaksiBelanja(
             nomor_transaksi=f"BLJ-HIST-{po_suffix}",
-            tanggal_belanja=date(2026, 11, 1),
+            tanggal_belanja=purchase_date,
             supplier_id=supplier.id,
             total=Decimal("1000"),
             status=models.BelanjaStatus.lunas,
@@ -226,6 +235,21 @@ class POSupplierDebtTests(unittest.TestCase):
             second_supplier.id,
         )
 
+    def test_selected_supplier_on_po_detail_overrides_dapur_default(self):
+        selected_supplier = models.Supplier(
+            kode="SUP-PO-SELECTED",
+            nama="Supplier Pilihan PO",
+        )
+        self.db.add(selected_supplier)
+        self.db.flush()
+        self.po_detail.supplier_id = selected_supplier.id
+        self.db.commit()
+
+        self.assertEqual(
+            resolve_supplier_for_po_detail(self.db, self.po_detail, self.po.dapur_id).id,
+            selected_supplier.id,
+        )
+
     def test_supplier_history_is_scoped_to_the_po_dapur(self):
         self.db.query(models.DapurItemSupplier).delete()
         other_dapur = models.Dapur(kode="D-PO-3", nama="Dapur Tegalsari")
@@ -245,6 +269,49 @@ class POSupplierDebtTests(unittest.TestCase):
             resolve_supplier_for_po_detail(self.db, self.po_detail, self.po.dapur_id).id,
             self.supplier.id,
         )
+
+    def test_supplier_recommendation_uses_latest_actual_purchase(self):
+        self.db.query(models.DapurItemSupplier).delete()
+        newer_supplier = models.Supplier(kode="SUP-PO-NEW", nama="Supplier Terbaru")
+        self.db.add(newer_supplier)
+        self.db.flush()
+        self._record_historical_purchase(
+            self.po.dapur_id,
+            self.supplier,
+            "OLDER",
+            purchase_date=date(2026, 10, 20),
+        )
+        self._record_historical_purchase(
+            self.po.dapur_id,
+            newer_supplier,
+            "NEWER",
+            purchase_date=date(2026, 11, 20),
+        )
+        self.db.commit()
+
+        recommendation = recommend_suppliers_for_items(
+            self.db,
+            self.po.dapur_id,
+            {self.item.id},
+            self.po.tanggal_po,
+        )[self.item.id]
+
+        self.assertEqual(recommendation["supplier_id"], newer_supplier.id)
+        self.assertEqual(recommendation["supplier_nama"], "Supplier Terbaru")
+        self.assertEqual(recommendation["tanggal_belanja"], date(2026, 11, 20))
+        self.assertEqual(recommendation["source"], "histori_transaksi_terakhir")
+
+        response = recommend_po_suppliers(
+            self.po.dapur_id,
+            self.po.tanggal_po,
+            self.db,
+            SimpleNamespace(role=models.UserRole.admin_koperasi, dapur_id=None),
+        )
+        api_recommendation = next(
+            item for item in response["recommendations"]
+            if item["item_id"] == self.item.id
+        )
+        self.assertEqual(api_recommendation["supplier_id"], newer_supplier.id)
 
     def test_repeated_approval_does_not_duplicate_estimated_debt(self):
         create_provisional_supplier_purchases(
@@ -307,6 +374,19 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(transaction.tanggal_belanja, self.po.tanggal_po)
         self.assertEqual(debt.tanggal, self.po.tanggal_po)
         self.assertEqual(debt.jatuh_tempo, self.po.tanggal_po + timedelta(days=7))
+
+    def test_migration_adds_supplier_to_existing_po_details(self):
+        legacy_engine = create_engine("sqlite:///:memory:")
+        with legacy_engine.begin() as connection:
+            connection.execute(text("CREATE TABLE supplier (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("CREATE TABLE po_detail (id INTEGER PRIMARY KEY)"))
+            migrate_po_detail_supplier_id(connection)
+            columns = {
+                column["name"] for column in inspect(connection).get_columns("po_detail")
+            }
+        legacy_engine.dispose()
+
+        self.assertIn("supplier_id", columns)
 
 
 if __name__ == "__main__":
