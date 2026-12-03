@@ -821,6 +821,7 @@ export default function PODetail() {
                                     <option value="cancel">Final / batal sisa</option>
                                     <option value="follow_up">Menyusul</option>
                                     <option value="transfer">Pindah ke PO berikutnya</option>
+                                    <option value="stock">Tidak dibeli (stok gudang; PO tetap)</option>
                                   </select>
                                   {detail.shortage_action === "transfer" && (
                                     <select className="form-control" style={{ marginTop: 6 }}
@@ -839,6 +840,11 @@ export default function PODetail() {
                                   <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
                                     Kurang {getReceiptShortage(detail)} {detail.satuan || ""}
                                   </small>
+                                  {detail.shortage_action === "stock" && (
+                                    <small style={{ display: "block", color: "#166534", marginTop: 4 }}>
+                                      Qty PO tetap {detail.qty_rencana}; pembelian aktual {detail.qty_diterima}.
+                                    </small>
+                                  )}
                                 </div>
                               ) : detail.po_detail_id ? "—" : "Item tambahan"}
                             </td>
@@ -879,12 +885,21 @@ export default function PODetail() {
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginBottom: 14 }}>
             {purchaseHealth.items.map(item => (
-              <div key={item.po_detail_id} style={{ padding: 10, background: item.status === "lengkap" ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
+              <div key={item.po_detail_id} style={{ padding: 10, background: ["lengkap", "selesai_stok_gudang"].includes(item.status) ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
                 <div style={{ fontWeight: 700 }}>{item.nama_item}</div>
                 <div style={{ color: "var(--color-muted)", marginTop: 4 }}>
                   Terbeli {item.qty_terbeli}/{item.qty_rencana} {item.satuan || ""}
                 </div>
-                {item.qty_sisa > 0 && <div style={{ color: "#b45309" }}>Sisa belum dibeli: {item.qty_sisa}</div>}
+                {item.qty_tidak_dibeli_stok_gudang > 0 && (
+                  <div style={{ color: "#166534" }}>
+                    Tidak dibeli (stok gudang): {item.qty_tidak_dibeli_stok_gudang} {item.satuan || ""}
+                  </div>
+                )}
+                {item.qty_sisa > item.qty_tidak_dibeli_stok_gudang && (
+                  <div style={{ color: "#b45309" }}>
+                    Sisa belum dibeli: {item.qty_sisa - item.qty_tidak_dibeli_stok_gudang} {item.satuan || ""}
+                  </div>
+                )}
                 {item.status === "alokasi_berlebih" && <div style={{ color: "#b91c1c" }}>Pembelian melebihi rencana</div>}
               </div>
             ))}

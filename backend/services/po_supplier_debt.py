@@ -897,7 +897,7 @@ def record_po_supplier_receipt(
         line_shortages[po_detail.id] = shortage
         action = row.shortage_action if final and shortage > 0 else None
         if final and shortage > 0:
-            if action not in {"cancel", "follow_up", "transfer"}:
+            if action not in {"cancel", "follow_up", "transfer", "stock"}:
                 raise ValueError(
                     f"Pilih keputusan untuk sisa qty {po_detail.nama_item_raw or 'item'}."
                 )
@@ -1102,11 +1102,20 @@ def record_po_supplier_receipt(
                     * Decimal(str(target_detail.harga_satuan or 0))
                 )
 
-            resolution_note = (
-                f"Sisa qty {shortage} dibatalkan dari nota {payload.nomor_nota.strip()}."
-                if action == "cancel"
-                else f"Sisa qty {shortage} dipindahkan ke PO {decision['target_po'].nomor_po}."
-            )
+        if action in {"cancel", "transfer", "stock"}:
+            if action == "cancel":
+                resolution_note = (
+                    f"Sisa qty {shortage} dibatalkan dari nota {payload.nomor_nota.strip()}."
+                )
+            elif action == "transfer":
+                resolution_note = (
+                    f"Sisa qty {shortage} dipindahkan ke PO {decision['target_po'].nomor_po}."
+                )
+            else:
+                resolution_note = (
+                    f"Sisa qty {shortage} tidak dibeli karena tersedia stok gudang; "
+                    "qty PO dipertahankan."
+                )
             for allocation in db.query(models.BelanjaPOAlokasi).filter(
                 models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
                 models.BelanjaPOAlokasi.po_id == locked_po.id,

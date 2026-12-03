@@ -421,6 +421,49 @@ class POSupplierDebtTests(unittest.TestCase):
             before_budget - Decimal("2400"),
         )
 
+    def test_shortage_due_to_warehouse_stock_keeps_po_quantity_and_records_actual_purchase(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.harga_jual = Decimal("1200")
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-STOCK",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("2"),
+                    harga_satuan=Decimal("1000"),
+                    shortage_action="stock",
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        self.assertEqual(self.po_detail.qty, Decimal("5"))
+        self.assertEqual(self.po_detail.subtotal, Decimal("5000"))
+        self.assertEqual(self.po.total_nilai, Decimal("6000"))
+        self.assertEqual(transaction.total, Decimal("2000"))
+        allocation = self.db.query(models.BelanjaPOAlokasi).one()
+        self.assertEqual(allocation.qty_alokasi, Decimal("2"))
+        self.assertEqual(allocation.status, "shortage_resolved")
+        self.assertIn("qty PO dipertahankan", allocation.keterangan)
+        receipt_detail = self.db.query(models.POSupplierReceiptDetail).one()
+        self.assertEqual(receipt_detail.qty_kurang, Decimal("3"))
+        self.assertEqual(receipt_detail.shortage_action, "stock")
+
+        health = _po_purchase_health(self.db, self.po)
+        self.assertEqual(health["items"][0]["qty_terbeli"], 2)
+        self.assertEqual(health["items"][0]["qty_rencana"], 5)
+        self.assertEqual(health["items"][0]["qty_tidak_dibeli_stok_gudang"], 3)
+        self.assertEqual(health["items"][0]["status"], "selesai_stok_gudang")
+
     def test_shortage_follow_up_keeps_receipt_open_for_later_note(self):
         self.po.status = models.POStatus.approved
         create_provisional_supplier_purchases(self.db, self.po, user_id=1)

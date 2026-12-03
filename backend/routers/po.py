@@ -990,22 +990,45 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
             True,
         )
 
+    stock_shortages = db.query(
+        models.POSupplierReceiptDetail.po_detail_id,
+        func.sum(models.POSupplierReceiptDetail.qty_kurang),
+    ).join(
+        models.POSupplierReceipt,
+        models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+    ).filter(
+        models.POSupplierReceipt.po_id == po.id,
+        models.POSupplierReceipt.is_final.is_(True),
+        models.POSupplierReceiptDetail.shortage_action == "stock",
+    ).group_by(models.POSupplierReceiptDetail.po_detail_id).all()
+    stock_shortage_by_line = {
+        detail_id: Decimal(str(qty or 0))
+        for detail_id, qty in stock_shortages
+        if detail_id is not None
+    }
+
     item_status = []
     for po_detail in po_details:
         actual = actual_by_line.get(po_detail.id, {})
         qty_planned = Decimal(str(po_detail.qty or 0))
         qty_purchased = actual.get("qty_terbeli", Decimal(0))
         qty_remaining = qty_planned - qty_purchased
+        qty_stock = min(
+            max(qty_remaining, Decimal(0)),
+            stock_shortage_by_line.get(po_detail.id, Decimal(0)),
+        )
         item_status.append({
             "po_detail_id": po_detail.id,
             "nama_item": po_detail.nama_item_raw or (po_detail.item.nama_item if po_detail.item else ""),
             "qty_rencana": float(qty_planned),
             "qty_terbeli": float(qty_purchased),
             "qty_sisa": float(qty_remaining),
+            "qty_tidak_dibeli_stok_gudang": float(qty_stock),
             "satuan": po_detail.satuan,
             "nilai_beli_aktual": float(actual.get("nilai_beli_aktual", Decimal(0))),
             "status": (
                 "alokasi_berlebih" if qty_remaining < 0
+                else "selesai_stok_gudang" if qty_stock >= qty_remaining and qty_stock > 0
                 else "belum_dibelanjakan" if qty_remaining > 0
                 else "lengkap"
             ),

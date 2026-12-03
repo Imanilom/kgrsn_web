@@ -384,7 +384,7 @@ class POSupplierReceiptDetail(BaseModel):
     satuan: Optional[str] = None
     qty_diterima: Decimal = Field(ge=0)
     harga_satuan: Decimal = Field(ge=0)
-    shortage_action: Optional[Literal["cancel", "follow_up", "transfer"]] = None
+    shortage_action: Optional[Literal["cancel", "follow_up", "transfer", "stock"]] = None
     target_po_id: Optional[int] = Field(default=None, gt=0)
 
 
