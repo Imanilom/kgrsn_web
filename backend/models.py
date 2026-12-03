@@ -853,6 +853,8 @@ class TransaksiBelanja(Base):
     auto_po_id          = Column(Integer, ForeignKey("purchase_order.id"), nullable=True, index=True)
     nomor_nota_supplier = Column(String(100), nullable=True)
     receipt_confirmed_at = Column(DateTime, nullable=True)
+    receipt_status      = Column(String(20), nullable=False, default="pending", server_default="pending")
+    receipt_finalized_at = Column(DateTime, nullable=True)
     created_by          = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at          = Column(DateTime, server_default=func.now())
     updated_at          = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -931,6 +933,8 @@ class BelanjaPOAlokasi(Base):
     qty_alokasi     = Column(Numeric(10, 3), default=0)   # berapa qty yang dialokasi ke PO ini
     harga_satuan    = Column(Numeric(15, 2), default=0)
     subtotal        = Column(Numeric(15, 2), default=0)
+    status          = Column(String(30), nullable=False, default="active", server_default="active")
+    keterangan      = Column(Text, nullable=True)
 
     # Relationships
     detail          = relationship("TransaksiBelanjDetail", back_populates="alokasi")
@@ -951,6 +955,57 @@ class BelanjaPOTambahan(Base):
 
     detail          = relationship("TransaksiBelanjDetail", back_populates="alokasi_tambahan")
     po              = relationship("PurchaseOrder")
+
+
+class POSupplierReceipt(Base):
+    """Audit record for each partial or final supplier receipt note."""
+    __tablename__ = "po_supplier_receipt"
+
+    id = Column(Integer, primary_key=True, index=True)
+    transaksi_id = Column(Integer, ForeignKey("transaksi_belanja.id"), nullable=False, index=True)
+    po_id = Column(Integer, ForeignKey("purchase_order.id"), nullable=False, index=True)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False)
+    nomor_nota = Column(String(100), nullable=False)
+    tanggal_nota = Column(Date, nullable=False)
+    is_final = Column(Boolean, nullable=False, default=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class POSupplierReceiptDetail(Base):
+    """Received quantities and prices recorded on a single supplier note."""
+    __tablename__ = "po_supplier_receipt_detail"
+
+    id = Column(Integer, primary_key=True, index=True)
+    receipt_id = Column(Integer, ForeignKey("po_supplier_receipt.id"), nullable=False, index=True)
+    po_detail_id = Column(Integer, ForeignKey("po_detail.id"), nullable=True)
+    item_id = Column(Integer, ForeignKey("master_item.id"), nullable=True)
+    nama_item = Column(String(200), nullable=False)
+    satuan = Column(String(20), nullable=True)
+    qty_diterima = Column(Numeric(10, 3), nullable=False, default=0)
+    harga_satuan = Column(Numeric(15, 2), nullable=False, default=0)
+    subtotal = Column(Numeric(15, 2), nullable=False, default=0)
+    tambahan = Column(Boolean, nullable=False, default=False)
+    harga_rencana = Column(Numeric(15, 2), nullable=False, default=0, server_default="0")
+    qty_kurang = Column(Numeric(10, 3), nullable=False, default=0, server_default="0")
+    shortage_action = Column(String(20), nullable=True)
+    target_po_id = Column(Integer, ForeignKey("purchase_order.id"), nullable=True)
+
+
+class PerubahanHargaLog(Base):
+    __tablename__ = "perubahan_harga_log"
+
+    id = Column(Integer, primary_key=True, index=True)
+    item_id = Column(Integer, ForeignKey("master_item.id"), nullable=False, index=True)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False)
+    dapur_id = Column(Integer, ForeignKey("dapur.id"), nullable=False)
+    harga_lama = Column(Numeric(15, 2), nullable=False)
+    harga_baru = Column(Numeric(15, 2), nullable=False)
+    sumber_transaksi_id = Column(Integer, ForeignKey("transaksi_belanja.id"), nullable=False)
+    sumber_nota = Column(String(100), nullable=False)
+    po_terdampak = Column(Text, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class InvoiceKendaraan(Base):

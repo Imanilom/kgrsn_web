@@ -331,6 +331,7 @@ def tracking_belanja_invoice(
         .filter(
             models.TransaksiBelanja.tanggal_belanja >= tanggal_dari,
             models.TransaksiBelanja.tanggal_belanja <= tanggal_sampai,
+            models.BelanjaPOAlokasi.status != "superseded",
         )
     )
     if dapur_id:
@@ -559,6 +560,19 @@ def generate_invoice(
     if po.status not in (models.POStatus.approved, models.POStatus.delivered):
         raise HTTPException(status_code=400, detail="PO harus approved/delivered sebelum dibuat invoice")
 
+    pending_supplier_count = db.query(models.TransaksiBelanja).filter(
+        models.TransaksiBelanja.auto_po_id == po_id,
+        models.TransaksiBelanja.receipt_status != "confirmed",
+    ).count()
+    if pending_supplier_count and not payload.allow_pending_receipts:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Masih ada {pending_supplier_count} supplier yang belum mengonfirmasi nota. "
+                "Konfirmasi seluruh supplier atau pilih lanjutkan secara eksplisit."
+            ),
+        )
+
     # Cek sudah ada invoice untuk PO ini
     existing = db.query(models.Invoice).filter(
         models.Invoice.po_id == po_id,
@@ -582,6 +596,7 @@ def generate_invoice(
         tanggal_invoice=payload.tanggal_invoice,
         jatuh_tempo=jatuh_tempo,
         catatan=payload.catatan,
+        is_draft=payload.is_draft,
         created_by=current_user.id,
     )
     db.add(invoice)

@@ -16,9 +16,12 @@ from database import get_db
 from services.price_service import hitung_harga_jual
 from services.po_recommender import cap_recommendations, convert_quantity, predict_item_quantity
 from services.po_supplier_debt import (
+    apply_po_price_impacts,
+    build_po_price_impacts,
     confirm_po_supplier_receipt,
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
+    record_po_supplier_receipt,
     recommend_suppliers_for_items,
     set_dapur_item_supplier,
 )
@@ -752,6 +755,7 @@ def recommend_po_quantities(
             )),
             models.PurchaseOrder.jenis_po == models.JenisPO.bahan_baku,
             models.PODetail.item_id.in_(selected_ids),
+            models.BelanjaPOAlokasi.status != "superseded",
             actual_transaction,
         ).all()
         extra_rows = db.query(
@@ -916,7 +920,10 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         .joinedload(models.TransaksiBelanjDetail.transaksi)
         .joinedload(models.TransaksiBelanja.supplier),
         joinedload(models.BelanjaPOAlokasi.po_detail),
-    ).filter(models.BelanjaPOAlokasi.po_id == po.id).all()
+    ).filter(
+        models.BelanjaPOAlokasi.po_id == po.id,
+        models.BelanjaPOAlokasi.status != "superseded",
+    ).all()
     extra_allocations = db.query(models.BelanjaPOTambahan).options(
         joinedload(models.BelanjaPOTambahan.detail)
         .joinedload(models.TransaksiBelanjDetail.transaksi)
@@ -1203,7 +1210,8 @@ def get_po_health_overview(
         models.TransaksiBelanja,
         models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
     ).filter(
-        actual_purchase_filter
+        actual_purchase_filter,
+        models.BelanjaPOAlokasi.status != "superseded",
     ).group_by(models.BelanjaPOAlokasi.detail_id).subquery()
     extra_allocations = db.query(
         models.BelanjaPOTambahan.detail_id.label("detail_id"),
@@ -1286,7 +1294,8 @@ def get_po_health_overview(
             models.BelanjaPOAlokasi.po_detail_id,
             func.sum(models.BelanjaPOAlokasi.qty_alokasi),
         ).filter(
-            models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids)
+            models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
+            models.BelanjaPOAlokasi.status != "superseded",
         ).join(
             models.TransaksiBelanjDetail,
             models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
@@ -1337,6 +1346,64 @@ def get_po_purchase_health(
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan.")
     return _po_purchase_health(db, po)
+
+
+@router.get("/pending-receipts")
+def list_pending_supplier_receipts(
+    dapur_id: Optional[int] = None,
+    tanggal_dari: Optional[date] = None,
+    tanggal_sampai: Optional[date] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan, models.UserRole.operator,
+        models.UserRole.auditor,
+    )),
+):
+    if tanggal_dari and tanggal_sampai and tanggal_dari > tanggal_sampai:
+        raise HTTPException(status_code=400, detail="Tanggal mulai tidak boleh setelah tanggal akhir")
+    query = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.dapur),
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item),
+    ).filter(
+        models.PurchaseOrder.status.in_(
+            (models.POStatus.approved, models.POStatus.delivered, models.POStatus.invoiced)
+        )
+    )
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            return {"data": [], "total": 0}
+        dapur_id = current_user.dapur_id
+    if dapur_id:
+        query = query.filter(models.PurchaseOrder.dapur_id == dapur_id)
+    if tanggal_dari:
+        query = query.filter(models.PurchaseOrder.tanggal_po >= tanggal_dari)
+    if tanggal_sampai:
+        query = query.filter(models.PurchaseOrder.tanggal_po <= tanggal_sampai)
+
+    pending = []
+    today = date.today()
+    for po in query.order_by(models.PurchaseOrder.tanggal_po, models.PurchaseOrder.id).all():
+        status = get_po_supplier_receipt_status(db, po)
+        pending_suppliers = [
+            supplier for supplier in status["suppliers"]
+            if supplier["receipt_status"] != "confirmed"
+        ]
+        if not pending_suppliers:
+            continue
+        pending.append({
+            "po_id": po.id,
+            "nomor_po": po.nomor_po,
+            "dapur_id": po.dapur_id,
+            "dapur": po.dapur.nama if po.dapur else None,
+            "tanggal_po": po.tanggal_po.isoformat(),
+            "status": po.status.value,
+            "umur_hari": max((today - po.tanggal_po).days, 0),
+            "supplier_belum_konfirmasi": len(pending_suppliers),
+            "nilai_estimasi": sum(item["estimasi_sisa"] for item in pending_suppliers),
+            "suppliers": pending_suppliers,
+        })
+    return {"data": pending, "total": len(pending)}
 
 
 @router.get("/{po_id}", response_model=schemas.POOut)
@@ -1390,6 +1457,79 @@ def sync_po_harga(
     return po
 
 
+@router.post("/{po_id}/sync-sales-prices")
+def sync_po_sales_prices_from_master(
+    po_id: int,
+    payload: schemas.POSalesPriceSync,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details)
+    ).filter(models.PurchaseOrder.id == po_id).with_for_update().first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if len(payload.item_ids) != len(set(payload.item_ids)):
+        raise HTTPException(status_code=400, detail="Daftar item tidak boleh berisi duplikat.")
+    details = [
+        detail for detail in po.details
+        if detail.item_id in set(payload.item_ids)
+    ]
+    if not details or {detail.item_id for detail in details} != set(payload.item_ids):
+        raise HTTPException(status_code=400, detail="Item tidak ditemukan pada PO ini.")
+    master_prices = {
+        price.item_id: price
+        for price in db.query(models.MasterHarga).filter(
+            models.MasterHarga.item_id.in_(payload.item_ids),
+            models.MasterHarga.berlaku_sampai.is_(None),
+        ).all()
+    }
+    if any(
+        item_id not in master_prices or not master_prices[item_id].harga_jual
+        for item_id in payload.item_ids
+    ):
+        raise HTTPException(status_code=400, detail="Harga jual Master Harga belum tersedia untuk item terpilih.")
+
+    updated_item_ids = set()
+    draft_invoices = {}
+    for detail in details:
+        detail.harga_jual = master_prices[detail.item_id].harga_jual
+        updated_item_ids.add(detail.item_id)
+        invoice_details = db.query(models.InvoiceDetail).join(
+            models.Invoice,
+            models.Invoice.id == models.InvoiceDetail.invoice_id,
+        ).filter(
+            models.Invoice.po_id == po.id,
+            models.Invoice.is_draft.is_(True),
+            models.Invoice.status != models.InvoiceStatus.paid,
+            models.InvoiceDetail.po_detail_id == detail.id,
+        ).all()
+        for invoice_detail in invoice_details:
+            invoice_detail.harga_jual = detail.harga_jual
+            invoice_detail.subtotal = Decimal(str(invoice_detail.qty or 0)) * Decimal(str(detail.harga_jual or 0))
+            draft_invoices[invoice_detail.invoice_id] = True
+    po.total_nilai = sum(
+        Decimal(str(detail.qty or 0)) * Decimal(str(detail.harga_jual or 0))
+        for detail in po.details
+    )
+    for invoice_id in draft_invoices:
+        invoice = db.get(models.Invoice, invoice_id)
+        invoice.subtotal = sum(
+            Decimal(str(detail.subtotal or 0)) for detail in invoice.details
+        )
+        invoice.total = invoice.subtotal
+        from routers.invoice import _generate_and_save_pdf
+        _generate_and_save_pdf(invoice, db)
+    db.commit()
+    return {
+        "message": "Harga jual PO diperbarui manual dari Master Harga.",
+        "item_ids": sorted(updated_item_ids),
+        "total_nilai": float(po.total_nilai or 0),
+    }
+
+
 @router.post("/sync-all-harga")
 def sync_all_po_harga(
     db: Session = Depends(get_db),
@@ -1421,7 +1561,10 @@ def get_po_belanja_status(
     for d in details:
         qty_terbeli = db.query(
             sqlfunc.coalesce(sqlfunc.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
-        ).filter(models.BelanjaPOAlokasi.po_detail_id == d.id).scalar()
+        ).filter(
+            models.BelanjaPOAlokasi.po_detail_id == d.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+        ).scalar()
         qty_sisa = float(d.qty) - float(qty_terbeli)
         result.append({
             "po_detail_id": d.id,
@@ -1683,8 +1826,9 @@ def approve_po(
 def get_supplier_receipt_status(
     po_id: int,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan, models.UserRole.auditor,
     )),
 ):
     po = db.query(models.PurchaseOrder).options(
@@ -1692,6 +1836,8 @@ def get_supplier_receipt_status(
     ).filter(models.PurchaseOrder.id == po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator) and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
     return get_po_supplier_receipt_status(db, po)
 
 
@@ -1701,7 +1847,8 @@ def save_po_supplier_mapping(
     payload: schemas.POSupplierMappingCreate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
     )),
 ):
     po = db.query(models.PurchaseOrder).options(
@@ -1709,6 +1856,8 @@ def save_po_supplier_mapping(
     ).filter(models.PurchaseOrder.id == po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
     if po.status != models.POStatus.draft:
         raise HTTPException(status_code=400, detail="Pemetaan supplier hanya dapat diubah saat PO masih draft")
     try:
@@ -1727,7 +1876,8 @@ def confirm_supplier_receipt(
     payload: schemas.POSupplierReceiptConfirm,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
     )),
 ):
     po = db.query(models.PurchaseOrder).options(
@@ -1735,6 +1885,8 @@ def confirm_supplier_receipt(
     ).filter(models.PurchaseOrder.id == po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
     if po.status not in (
         models.POStatus.approved,
         models.POStatus.delivered,
@@ -1747,6 +1899,105 @@ def confirm_supplier_receipt(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return get_po_supplier_receipt_status(db, po)
+
+
+def _check_receipt_permission(po: models.PurchaseOrder, current_user: models.User):
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+
+
+@router.post("/{po_id}/supplier-receipts/partial")
+def save_partial_supplier_receipt(
+    po_id: int,
+    payload: schemas.POSupplierReceiptSubmit,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+    ).filter(models.PurchaseOrder.id == po_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    _check_receipt_permission(po, current_user)
+    if po.status not in (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dicatat")
+    try:
+        transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=False)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    receipt = db.query(models.POSupplierReceipt).filter(
+        models.POSupplierReceipt.transaksi_id == transaction.id
+    ).order_by(models.POSupplierReceipt.id.desc()).first()
+    result = get_po_supplier_receipt_status(db, po)
+    result["price_impacts"] = build_po_price_impacts(db, receipt.id) if receipt else []
+    return result
+
+
+@router.post("/{po_id}/supplier-receipts/final")
+def finalize_supplier_receipt(
+    po_id: int,
+    payload: schemas.POSupplierReceiptSubmit,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+    ).filter(models.PurchaseOrder.id == po_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    _check_receipt_permission(po, current_user)
+    if po.status not in (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dikonfirmasi")
+    try:
+        transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=True)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    receipt = db.query(models.POSupplierReceipt).filter(
+        models.POSupplierReceipt.transaksi_id == transaction.id
+    ).order_by(models.POSupplierReceipt.id.desc()).first()
+    result = get_po_supplier_receipt_status(db, po)
+    result["price_impacts"] = build_po_price_impacts(db, receipt.id) if receipt else []
+    return result
+
+
+@router.post("/price-impact/apply")
+def apply_supplier_price_impact(
+    payload: schemas.POPricePropagationApply,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    try:
+        result = apply_po_price_impacts(
+            db, payload.receipt_id, payload.po_ids, current_user.id
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return {
+        "message": f"Harga beli estimasi diperbarui pada {result['updated_details']} baris PO.",
+        **result,
+    }
 
 
 @router.post("/{po_id}/details", response_model=schemas.PODetailOut)

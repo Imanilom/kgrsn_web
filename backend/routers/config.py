@@ -5,7 +5,7 @@ Hanya admin/super_admin yang bisa mengubah.
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import Optional
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import models, auth
 from database import get_db
 from config import settings
@@ -16,6 +16,7 @@ router = APIRouter()
 DEFAULTS = {
     "tarif_porsi_kecil": {"nilai": str(settings.TARIF_PORSI_KECIL), "deskripsi": "Tarif per penerima manfaat porsi kecil (Rp)"},
     "tarif_porsi_besar": {"nilai": str(settings.TARIF_PORSI_BESAR), "deskripsi": "Tarif per penerima manfaat porsi besar (Rp)"},
+    "margin_min_persen": {"nilai": "15", "deskripsi": "Ambang minimal margin harga jual terhadap harga beli (%)"},
 }
 
 
@@ -32,6 +33,16 @@ def get_config(db: Session, kunci: str) -> str:
 def get_margin_persen(db: Session = None) -> Decimal:
     """Harga jual ditentukan manual per produk, bukan kalkulasi otomatis margin."""
     return Decimal("0.0")
+
+
+def get_margin_min_persen(db: Session) -> Decimal:
+    try:
+        value = Decimal(get_config(db, "margin_min_persen"))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("Konfigurasi margin_min_persen harus berupa angka valid.") from exc
+    if not value.is_finite() or value < 0:
+        raise ValueError("Konfigurasi margin_min_persen harus angka finite dan tidak negatif.")
+    return value
 
 
 
@@ -74,9 +85,13 @@ def update_config(
 
     # Validasi tipe data
     try:
-        float(nilai)
+        numeric_value = Decimal(nilai)
     except ValueError:
         raise HTTPException(status_code=400, detail="Nilai harus berupa angka")
+    except InvalidOperation as exc:
+        raise HTTPException(status_code=400, detail="Nilai harus berupa angka") from exc
+    if kunci == "margin_min_persen" and (not numeric_value.is_finite() or numeric_value < 0):
+        raise HTTPException(status_code=400, detail="Margin minimum harus angka finite dan tidak negatif.")
 
     row = db.query(models.KonfigurasiSystem).filter(
         models.KonfigurasiSystem.kunci == kunci

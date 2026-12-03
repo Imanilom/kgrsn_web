@@ -1,17 +1,25 @@
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { dashboardApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, PieChart, Pie, Cell, Legend,
 } from "recharts";
 
 const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#3b82f6", "#8b5cf6"];
+const receiptRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan", "operator", "auditor"];
 
 export default function Dashboard() {
+  const user = useCurrentUser();
+  const userRole = user?.role;
+  const userDapurId = user?.dapur_id;
   const [summary, setSummary] = useState(null);
   const [trend, setTrend] = useState([]);
   const [perDapur, setPerDapur] = useState([]);
+  const [pendingReceipts, setPendingReceipts] = useState([]);
+  const [pendingReceiptError, setPendingReceiptError] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -25,7 +33,13 @@ export default function Dashboard() {
       setPerDapur(d.data);
     }).catch(console.error)
       .finally(() => setLoading(false));
-  }, []);
+    if (!userRole || !receiptRoles.includes(userRole)) return;
+    dashboardApi.pendingReceipts()
+      .then(result => setPendingReceipts(result.data.data || []))
+      .catch(error => {
+        setPendingReceiptError(error.response?.data?.detail || "Gagal memuat daftar nota supplier yang belum masuk.");
+      });
+  }, [userRole, userDapurId]);
 
   if (loading) return (
     <div className="loading-overlay">
@@ -66,6 +80,43 @@ export default function Dashboard() {
           </div>
         ))}
       </div>
+
+      {pendingReceiptError && (
+        <div className="alert alert-error" style={{ marginBottom: 16 }}>{pendingReceiptError}</div>
+      )}
+      {pendingReceipts.length > 0 && (
+        <section className="card" style={{ marginBottom: 24 }}>
+          <div className="card-header">
+            <div className="card-title">🧾 Nota supplier belum masuk ({pendingReceipts.length} PO)</div>
+          </div>
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>PO / Tanggal</th>
+                  <th>Dapur</th>
+                  <th>Supplier belum konfirmasi</th>
+                  <th>Umur</th>
+                  <th style={{ textAlign: "right" }}>Estimasi sisa</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {pendingReceipts.map(item => (
+                  <tr key={item.po_id}>
+                    <td><strong>{item.nomor_po}</strong><div style={{ color: "var(--color-muted)", fontSize: 11 }}>{item.tanggal_po}</div></td>
+                    <td>{item.dapur || "—"}</td>
+                    <td>{item.suppliers.map(supplier => supplier.supplier_nama).join(", ")}</td>
+                    <td>{item.umur_hari} hari</td>
+                    <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(item.nilai_estimasi)}</td>
+                    <td><Link className="btn btn-primary btn-sm" href={`/po/${item.po_id}`}>Buka PO</Link></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Charts */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 24 }}>

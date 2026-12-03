@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
-import { belanjaApi, supplierApi, hargaApi, dapurApi } from "@/lib/api";
+import { belanjaApi, supplierApi, hargaApi, dapurApi, poApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 
 function formatDate(d) {
@@ -374,6 +374,10 @@ export default function BelanjaCreate() {
   const [supplierList, setSupplierList] = useState([]);
   const [dapurList, setDapurList] = useState([]);
   const [availablePos, setAvailablePos] = useState([]);
+  const [singlePOMode, setSinglePOMode] = useState(false);
+  const [singlePOId, setSinglePOId] = useState("");
+  const [loadingSinglePO, setLoadingSinglePO] = useState(false);
+  const singlePORequestRef = useRef(0);
   const [form, setForm] = useState({
     tanggal_belanja: new Date().toISOString().slice(0, 10),
     supplier_id: "",
@@ -480,10 +484,86 @@ export default function BelanjaCreate() {
   }, [form.dapur_id_alokasi, form.jenis_po_alokasi]);
 
   const updateItem = (idx, patch) => {
-    setItems(prev => prev.map((it, i) => i === idx ? { ...it, ...patch } : it));
+    setItems(prev => prev.map((it, i) => {
+      if (i !== idx) return it;
+      const updated = { ...it, ...patch };
+      if (singlePOMode && patch.qty_beli !== undefined && updated.alokasi?.length === 1) {
+        updated.alokasi = [{ ...updated.alokasi[0], qty_alokasi: patch.qty_beli }];
+      }
+      return updated;
+    }));
   };
   const removeItem = (idx) => setItems(prev => prev.filter((_, i) => i !== idx));
   const addItem = () => setItems(prev => [...prev, { nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
+
+  const selectSinglePO = async (poId) => {
+    const requestId = ++singlePORequestRef.current;
+    setSinglePOId(poId);
+    if (!poId) {
+      setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
+      setLoadingSinglePO(false);
+      return;
+    }
+    const selectedPO = availablePos.find(po => String(po.id) === String(poId));
+    if (!selectedPO || selectedPO.status !== "draft") {
+      setError("Mode ini hanya menerima PO draft. Untuk PO approved, masukkan nota dari halaman detail PO.");
+      setSinglePOId("");
+      return;
+    }
+    setLoadingSinglePO(true);
+    setError("");
+    try {
+      const [poResponse, statusResponse] = await Promise.all([
+        poApi.get(poId),
+        poApi.belanjaStatus(poId),
+      ]);
+      if (requestId !== singlePORequestRef.current) return;
+      const po = poResponse.data;
+      const statusByDetail = new Map(statusResponse.data.map(status => [status.po_detail_id, status]));
+      const selectedItems = (po.details || []).map(detail => {
+        const status = statusByDetail.get(detail.id);
+        const remainingQty = Math.max(Number(status?.qty_sisa ?? detail.qty), 0);
+        return {
+          nama_item: detail.nama_item_raw || detail.item?.nama_item || "",
+          item_id: detail.item_id,
+          supplier_id: detail.supplier_id || "",
+          satuan: detail.satuan || "",
+          qty_beli: String(remainingQty),
+          harga_satuan: String(detail.harga_satuan || 0),
+          alokasi: remainingQty > 0 ? [{
+            po_detail_id: detail.id,
+            po_id: po.id,
+            nomor_po: po.nomor_po,
+            dapur: po.dapur?.nama || selectedPO.dapur,
+            qty_alokasi: remainingQty,
+          }] : [],
+        };
+      }).filter(item => Number(item.qty_beli) > 0);
+      if (!selectedItems.length) {
+        setError("PO ini tidak memiliki qty tersisa untuk dialokasikan.");
+        setSinglePOId("");
+        return;
+      }
+      setForm(current => ({
+        ...current,
+        dapur_id_alokasi: String(po.dapur_id),
+        jenis_po_alokasi: po.jenis_po || current.jenis_po_alokasi,
+      }));
+      const supplierIds = [...new Set(selectedItems.map(item => item.supplier_id).filter(Boolean))];
+      setForm(current => ({
+        ...current,
+        supplier_id: supplierIds.length === 1 ? String(supplierIds[0]) : "",
+        supplier_nama: "",
+      }));
+      setItems(selectedItems);
+    } catch (requestError) {
+      if (requestId !== singlePORequestRef.current) return;
+      setError(requestError.response?.data?.detail || "Gagal memuat item dan sisa qty dari PO");
+      setSinglePOId("");
+    } finally {
+      if (requestId === singlePORequestRef.current) setLoadingSinglePO(false);
+    }
+  };
 
   const total = items.reduce((s, it) => s + (parseFloat(it.qty_beli) || 0) * (parseFloat(it.harga_satuan) || 0), 0);
   const hasAllocationMismatch = items.some(it => {
@@ -495,6 +575,7 @@ export default function BelanjaCreate() {
 
   const handleSave = async () => {
     setError("");
+    if (loadingSinglePO) { setError("Tunggu sampai detail PO selesai dimuat."); return; }
     if (!form.tanggal_belanja) { setError("Tanggal belanja wajib diisi"); return; }
     const details = items.filter(it => it.nama_item && parseFloat(it.qty_beli) > 0);
     if (!details.length) { setError("Tambahkan minimal 1 item"); return; }
@@ -560,6 +641,10 @@ export default function BelanjaCreate() {
         tanggal_belanja: new Date().toISOString().slice(0, 10),
         supplier_id: "", supplier_nama: "", rekening_manual: "", nama_bank_manual: "", dapur_id_alokasi: "", jenis_po_alokasi: "bahan_baku", is_lunas: true, catatan: "",
       });
+      setSinglePOMode(false);
+      setSinglePOId("");
+      singlePORequestRef.current += 1;
+      setLoadingSinglePO(false);
       setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
     }
   };
@@ -575,6 +660,29 @@ export default function BelanjaCreate() {
       </div>
 
       {error && <div className="alert alert-error" style={{ marginBottom: 16 }}>{error}</div>}
+
+      <div className="alert alert-info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 16 }}>
+        <span>
+          Untuk belanja dari satu PO, gunakan halaman <Link href="/po">PO</Link> dan konfirmasi nota di detail PO.
+          Form ini terutama untuk pembelian gabungan lintas PO.
+        </span>
+        <button className="btn btn-ghost btn-sm" onClick={() => {
+          if (singlePOMode) {
+            singlePORequestRef.current += 1;
+            setLoadingSinglePO(false);
+            setSinglePOMode(false);
+            setSinglePOId("");
+            return;
+          }
+          if (items.some(item => item.nama_item) && !confirm("Ganti daftar item saat ini dengan item dari PO draft?")) return;
+          setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
+          singlePORequestRef.current += 1;
+          setSinglePOMode(true);
+          setSinglePOId("");
+        }}>
+          {singlePOMode ? "Kembali ke transaksi gabungan" : "Pilih PO dulu"}
+        </button>
+      </div>
 
       {/* Modal Import dari Invoice */}
       {showImportModal && (
@@ -800,6 +908,23 @@ export default function BelanjaCreate() {
             </div>
           </div>
 
+          {singlePOMode && (
+            <div className="card" style={{ marginBottom: 16, borderLeft: "4px solid var(--color-primary)" }}>
+              <div className="card-title" style={{ marginBottom: 10 }}>Isi item otomatis dari satu PO draft</div>
+              <select className="form-control" value={singlePOId}
+                onChange={event => selectSinglePO(event.target.value)} disabled={loadingSinglePO}>
+                <option value="">Pilih PO draft</option>
+                {availablePos.filter(po => po.status === "draft").map(po => (
+                  <option key={po.id} value={po.id}>{po.nomor_po} · {po.tanggal_po} · {po.dapur}</option>
+                ))}
+              </select>
+              <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 6 }}>
+                Item, harga, supplier, qty tersisa, dan alokasi baris akan diisi otomatis. PO approved tetap dikonfirmasi melalui halaman PO.
+              </div>
+              {loadingSinglePO && <div style={{ fontSize: 12, marginTop: 8 }}>Memuat detail PO…</div>}
+            </div>
+          )}
+
           {/* Items */}
           <div style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>📦 Daftar Item ({items.length})</div>
@@ -824,9 +949,11 @@ export default function BelanjaCreate() {
             />
           ))}
 
-          <button className="btn btn-ghost" style={{ width: "100%", marginTop: 4 }} onClick={addItem}>
-            + Tambah Item
-          </button>
+          {!singlePOMode && (
+            <button className="btn btn-ghost" style={{ width: "100%", marginTop: 4 }} onClick={addItem}>
+              + Tambah Item
+            </button>
+          )}
         </div>
 
         {/* Sidebar summary */}

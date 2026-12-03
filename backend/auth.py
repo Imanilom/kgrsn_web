@@ -47,6 +47,7 @@ _ADMIN_KOPERASI_WRITE_PATHS = (
     ("PUT", r"/api/po/\d+"),
     ("POST", r"/api/po/\d+/details"),
     ("POST", r"/api/po/\d+/supplier-receipts"),
+    ("POST", r"/api/po/\d+/supplier-receipts/(partial|final)"),
     ("POST", r"/api/po/\d+/supplier-mappings"),
     ("PUT", r"/api/po/details/\d+"),
     ("DELETE", r"/api/po/details/\d+"),

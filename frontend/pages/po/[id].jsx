@@ -12,14 +12,20 @@ export default function PODetail() {
   const [catalog, setCatalog] = useState([]);
   const [user, setUser] = useState(null);
   const [paguInfo, setPaguInfo] = useState(null);
+  const [budgetBreakdown, setBudgetBreakdown] = useState(null);
+  const [budgetRechecks, setBudgetRechecks] = useState([]);
   const [margin, setMargin] = useState(15); // default 15%
   const [belanjaStatus, setBelanjaStatus] = useState({}); // { po_detail_id: { qty_terbeli, qty_sisa, persen_terbeli } }
   const [purchaseHealth, setPurchaseHealth] = useState(null);
   const [supplierReceiptStatus, setSupplierReceiptStatus] = useState(null);
   const [supplierList, setSupplierList] = useState([]);
+  const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
-  const [receiptForm, setReceiptForm] = useState({ tanggal_terima: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
+  const [receiptForm, setReceiptForm] = useState({ tanggal_nota: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
+  const [priceImpacts, setPriceImpacts] = useState([]);
+  const [selectedImpactPOs, setSelectedImpactPOs] = useState([]);
+  const [applyingPriceImpacts, setApplyingPriceImpacts] = useState(false);
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
   const [showSJModal, setShowSJModal] = useState(false);
   const [showAddItemModal, setShowAddItemModal] = useState(false);
@@ -58,8 +64,8 @@ export default function PODetail() {
   const isAkuntan = user?.role === "akuntan";
   const canDeletePO = ["super_admin", "admin", "admin_koperasi"].includes(user?.role);
   const canApprove = ["super_admin", "admin"].includes(user?.role);
-  const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance"].includes(user?.role);
-  const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
+  const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance", "akuntan"].includes(user?.role);
+  const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"].includes(user?.role);
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
 
   const load = useCallback(() => {
@@ -158,13 +164,17 @@ export default function PODetail() {
 
   const openSupplierReceipt = (supplier) => {
     setReceiptSupplierId(supplier.supplier_id);
+    poApi.list({ dapur_id: po.dapur_id, status: "draft", size: 100 })
+      .then(result => setDraftPurchaseOrders(result.data.data || []))
+      .catch(err => setError(err.response?.data?.detail || "Gagal memuat PO draft tujuan"));
     setReceiptForm({
-      tanggal_terima: new Date().toISOString().slice(0, 10),
+      tanggal_nota: new Date().toISOString().slice(0, 10),
       nomor_nota: "",
       details: supplier.details.map(detail => ({
         ...detail,
-        qty_diterima: String(detail.qty),
-        harga_satuan: String(detail.harga_satuan),
+        qty_diterima: String(detail.qty_sisa ?? detail.qty),
+        qty_diterima_sebelumnya: detail.qty_diterima,
+        harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan),
       })),
     });
   };
@@ -177,6 +187,24 @@ export default function PODetail() {
       ),
     }));
   };
+
+  const fillReceiptAsPlanned = () => {
+    setReceiptForm(current => ({
+      ...current,
+      details: current.details.map(detail => ({
+        ...detail,
+        qty_diterima: String(detail.qty_sisa ?? detail.qty_rencana ?? 0),
+        harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan ?? 0),
+        shortage_action: "",
+        target_po_id: "",
+      })),
+    }));
+  };
+
+  const getReceiptShortage = (detail) => Math.max(
+    Number(detail.qty_sisa || 0) - (Number(detail.qty_diterima) || 0),
+    0,
+  );
 
   const addReceiptExtra = () => {
     setReceiptForm(current => ({
@@ -192,15 +220,28 @@ export default function PODetail() {
     }));
   };
 
-  const handleConfirmSupplierReceipt = async () => {
+  const handleSubmitSupplierReceipt = async (final) => {
     if (!receiptForm.nomor_nota.trim()) {
       setError("Nomor nota supplier wajib diisi");
       return;
     }
+    if (final) {
+      const unresolvedShortage = receiptForm.details.find(detail => {
+        const shortage = detail.po_detail_id ? getReceiptShortage(detail) : 0;
+        return shortage > 0 && (
+          !detail.shortage_action
+          || (detail.shortage_action === "transfer" && !detail.target_po_id)
+        );
+      });
+      if (unresolvedShortage) {
+        setError(`Pilih keputusan untuk sisa qty ${unresolvedShortage.nama_item}.`);
+        return;
+      }
+    }
     try {
-      const result = await poApi.confirmSupplierReceipt(id, {
+      const payload = {
         supplier_id: receiptSupplierId,
-        tanggal_terima: receiptForm.tanggal_terima,
+        tanggal_nota: receiptForm.tanggal_nota,
         nomor_nota: receiptForm.nomor_nota.trim(),
         details: receiptForm.details.map(detail => ({
           po_detail_id: detail.po_detail_id,
@@ -209,14 +250,55 @@ export default function PODetail() {
           satuan: detail.satuan,
           qty_diterima: Number(detail.qty_diterima) || 0,
           harga_satuan: Number(detail.harga_satuan) || 0,
+          ...(final ? {
+            shortage_action: detail.shortage_action || null,
+            target_po_id: Number(detail.target_po_id) || null,
+          } : {}),
         })),
-      });
+      };
+      const result = final
+        ? await poApi.finalizeSupplierReceipt(id, payload)
+        : await poApi.savePartialSupplierReceipt(id, payload);
       setSupplierReceiptStatus(result.data);
       setReceiptSupplierId(null);
-      showSuccess("Nota supplier dikonfirmasi; transaksi dan hutang diperbarui");
+      if (result.data.price_impacts?.length) {
+        setPriceImpacts(result.data.price_impacts);
+        setSelectedImpactPOs([]);
+      }
+      const savedSupplier = result.data.suppliers?.find(item => item.supplier_id === receiptSupplierId);
+      showSuccess(final && savedSupplier?.receipt_status === "partial"
+        ? "Nota tersimpan; baris yang dipilih menyusul tetap terbuka untuk nota berikutnya"
+        : final
+          ? "Nota supplier dikonfirmasi final; transaksi dan hutang diperbarui"
+          : "Nota sebagian tersimpan; sisa qty dapat dikonfirmasi kemudian");
+      if (po?.dapur_id && po?.tanggal_po) {
+        const targetPOIds = [...new Set(
+          payload.details
+            .filter(detail => detail.shortage_action === "transfer" && detail.target_po_id)
+            .map(detail => Number(detail.target_po_id))
+        )];
+        const affectedPOs = [
+          po,
+          ...targetPOIds.map(targetId => draftPurchaseOrders.find(target => target.id === targetId)).filter(Boolean),
+        ];
+        Promise.all(affectedPOs.map(affected =>
+          jadwalPMApi.paguCheck(affected.dapur_id, affected.tanggal_po)
+        ))
+          .then(results => {
+            setBudgetRechecks(results.map((result, index) => ({
+              nomor_po: affectedPOs[index].nomor_po,
+              data: result.data,
+            })));
+            setPaguInfo(results[0].data);
+          })
+          .catch(err => setError(err.response?.data?.detail || "Gagal memperbarui sisa pagu PO"));
+        poApi.budgetBreakdown(po.dapur_id, po.tanggal_po)
+          .then(result => setBudgetBreakdown(result.data))
+          .catch(err => setError(err.response?.data?.detail || "Gagal memperbarui rincian pagu"));
+      }
       load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal mengonfirmasi nota supplier");
+      setError(err.response?.data?.detail || "Gagal menyimpan nota supplier");
     }
   };
 
@@ -346,9 +428,18 @@ export default function PODetail() {
   };
 
   const handleGenerateInvoice = async () => {
+    const pendingSupplierCount = supplierReceiptStatus?.suppliers
+      ?.filter(supplier => supplier.receipt_status !== "confirmed").length || 0;
+    if (pendingSupplierCount && !confirm(
+      `${pendingSupplierCount} supplier belum mengonfirmasi nota. Generate invoice dari qty PO sekarang? Anda memilih untuk melanjutkan sebelum semua nota masuk.`
+    )) return;
     setActionLoading(true);
     try {
-      const payload = { ...invoiceForm, jatuh_tempo: invoiceForm.jatuh_tempo || null };
+      const payload = {
+        ...invoiceForm,
+        jatuh_tempo: invoiceForm.jatuh_tempo || null,
+        allow_pending_receipts: pendingSupplierCount > 0,
+      };
       const res = await invoiceApi.generate(id, payload);
       setShowInvoiceModal(false);
       router.push(`/invoice/${res.data.id}`);
@@ -416,6 +507,24 @@ export default function PODetail() {
   const limitMingguan = paguInfo ? Number(paguInfo.limit_mingguan) : null;
   const terpakaiMingguan = paguInfo ? Number(paguInfo.terpakai_mingguan) : null;
   const overMingguan = limitMingguan > 0 && po.total_nilai > (sisaMingguan + po.total_nilai - 0); // simplified: total_nilai vs limit
+  const supplierReceiptRows = supplierReceiptStatus?.suppliers || [];
+  const supplierReceiptTotal = supplierReceiptRows.length;
+  const supplierReceiptFinal = supplierReceiptRows.filter(supplier => supplier.receipt_status === "confirmed").length;
+  const invoiceExists = (purchaseHealth?.invoices || []).length > 0;
+  const workflowSteps = [
+    { label: "Pagu OK", done: !paguInfo || (!paguInfo.over_harian && !paguInfo.over_mingguan) },
+    { label: "PO draft", done: po.status !== "draft" },
+    { label: "Approved", done: ["approved", "delivered", "invoiced"].includes(po.status) },
+    { label: `Nota (${supplierReceiptFinal}/${supplierReceiptTotal})`, done: supplierReceiptTotal > 0 && supplierReceiptFinal === supplierReceiptTotal },
+    { label: "Invoice", done: invoiceExists || po.status === "invoiced" },
+  ];
+  const marginWarningsByPO = priceImpacts.reduce((grouped, impact) => {
+    (impact.margin_warnings || []).forEach(warning => {
+      grouped[warning.po_id] = grouped[warning.po_id] || [];
+      grouped[warning.po_id].push(warning);
+    });
+    return grouped;
+  }, {});
 
   const handleSyncHarga = async () => {
     setSyncing(true);
@@ -427,6 +536,36 @@ export default function PODetail() {
       setError(err.response?.data?.detail || "Gagal menyinkronkan harga jual");
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleApplyPriceImpacts = async () => {
+    const receiptId = priceImpacts[0]?.receipt_id;
+    if (!receiptId || selectedImpactPOs.length === 0) return;
+    setApplyingPriceImpacts(true);
+    try {
+      const result = await poApi.applyPriceImpact({
+        receipt_id: receiptId,
+        po_ids: selectedImpactPOs,
+      });
+      showSuccess(result.data.message);
+      setPriceImpacts([]);
+      setSelectedImpactPOs([]);
+      load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal memperbarui estimasi harga PO terdampak");
+    } finally {
+      setApplyingPriceImpacts(false);
+    }
+  };
+
+  const handleSyncImpactedSalesPrice = async (targetPOId, itemIds) => {
+    try {
+      await poApi.syncSalesPrices(targetPOId, itemIds);
+      showSuccess("Harga jual diperbarui manual dari Master Harga; harga beli tidak diubah.");
+      if (Number(targetPOId) === Number(id)) load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menyinkronkan harga jual dari Master Harga");
     }
   };
 
@@ -487,6 +626,38 @@ export default function PODetail() {
         </div>
       </div>
 
+      <section className="card" style={{ marginBottom: 16 }}>
+        <div className="card-title" style={{ marginBottom: 12 }}>Alur PO</div>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          {workflowSteps.map((step, index) => (
+            <div key={step.label} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{
+                padding: "6px 10px",
+                borderRadius: 999,
+                background: step.done ? "#dcfce7" : "#f1f5f9",
+                color: step.done ? "#166534" : "#64748b",
+                fontSize: 12,
+                fontWeight: 700,
+              }}>
+                {step.done ? "✓ " : `${index + 1}. `}{step.label}
+              </span>
+              {index < workflowSteps.length - 1 && <span style={{ color: "#94a3b8" }}>→</span>}
+            </div>
+          ))}
+          {po.status === "draft" && canApprove && (
+            <button className="btn btn-success btn-sm" onClick={handleApprove}>Approve</button>
+          )}
+          {["approved", "delivered", "invoiced"].includes(po.status) && supplierReceiptFinal < supplierReceiptTotal && (
+            <button className="btn btn-primary btn-sm" onClick={() => {
+              document.getElementById("supplier-receipts")?.scrollIntoView({ behavior: "smooth" });
+            }}>Input nota</button>
+          )}
+          {["approved", "delivered"].includes(po.status) && !invoiceExists && (
+            <button className="btn btn-warning btn-sm" onClick={() => setShowInvoiceModal(true)}>Generate invoice</button>
+          )}
+        </div>
+      </section>
+
       {error && <div className="alert alert-error" style={{ marginBottom: 12 }}>{error}<button onClick={() => setError("")} style={{ float: "right", background: "none", border: "none", cursor: "pointer" }}>✕</button></div>}
       {success && <div className="alert alert-success" style={{ marginBottom: 12 }}>{success}</div>}
 
@@ -513,10 +684,22 @@ export default function PODetail() {
           </div>
         </div>
       )}
+      {budgetBreakdown && (
+        <div className="alert alert-info" style={{ marginBottom: 16 }}>
+          Pagu diperbarui setelah keputusan qty: total harian {formatRupiah(budgetBreakdown.total_budget_pm)}
+          {" "}({formatRupiah(budgetBreakdown.budget_kecil)} porsi kecil + {formatRupiah(budgetBreakdown.budget_besar)} porsi besar).
+          {budgetRechecks.map(result => (
+            <div key={result.nomor_po}>
+              {result.nomor_po}: sisa pagu minggu {formatRupiah(result.data.sisa_limit_mingguan)}
+              {result.data.over_mingguan ? " (melewati limit)" : ""}.
+            </div>
+          ))}
+        </div>
+      )}
 
       {canViewPurchaseHealth && supplierReceiptStatus && (
-        <section className="card" style={{ marginBottom: 16 }}>
-          <div className="card-title" style={{ marginBottom: 8 }}>🧾 Hutang supplier dari PO</div>
+        <section id="supplier-receipts" className="card" style={{ marginBottom: 16 }}>
+          <div className="card-title" style={{ marginBottom: 8 }}>🧾 Nota & Penerimaan</div>
           <div style={{ color: "var(--color-muted)", fontSize: 12, marginBottom: 12 }}>
             Saat PO disetujui, sistem membuat transaksi dan hutang estimasi. Konfirmasikan nota supplier untuk mengganti estimasi dengan qty dan harga beli aktual.
           </div>
@@ -564,13 +747,17 @@ export default function PODetail() {
                 <div>
                   <strong>{supplier.supplier_nama}</strong>
                   <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
-                    Estimasi hutang: {formatRupiah(supplier.total)}
-                    {supplier.nomor_nota ? ` · Nota ${supplier.nomor_nota}` : " · Menunggu konfirmasi nota"}
+                    Estimasi sisa: {formatRupiah(supplier.estimasi_sisa)}
+                    {supplier.receipt_status === "confirmed"
+                      ? ` · Nota final ${supplier.nomor_nota || ""}`
+                      : supplier.receipt_status === "partial"
+                        ? ` · Nota sebagian ${supplier.nomor_nota ? `(${supplier.nomor_nota})` : ""}`
+                        : " · Nota belum masuk"}
                   </div>
                 </div>
-                {canManageSupplierReceipts && !supplier.confirmed_at && (
+                {canManageSupplierReceipts && supplier.receipt_status !== "confirmed" && (
                   <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
-                    Konfirmasi nota supplier
+                    {supplier.receipt_status === "partial" ? "Lanjutkan input nota" : "Input nota supplier"}
                   </button>
                 )}
               </div>
@@ -579,8 +766,8 @@ export default function PODetail() {
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
                     <label className="form-group">
                       <span className="form-label">Tanggal nota</span>
-                      <input className="form-control" type="date" value={receiptForm.tanggal_terima}
-                        onChange={event => setReceiptForm(current => ({ ...current, tanggal_terima: event.target.value }))} />
+                      <input className="form-control" type="date" value={receiptForm.tanggal_nota}
+                        onChange={event => setReceiptForm(current => ({ ...current, tanggal_nota: event.target.value }))} />
                     </label>
                     <label className="form-group">
                       <span className="form-label">Nomor nota supplier</span>
@@ -590,7 +777,7 @@ export default function PODetail() {
                   </div>
                   <div className="table-wrapper">
                     <table>
-                      <thead><tr><th>Item</th><th>Qty aktual</th><th>Harga beli</th></tr></thead>
+                      <thead><tr><th>Item</th><th>Qty rencana</th><th>Harga rencana</th><th>Diterima</th><th>Sisa</th><th>Qty nota ini</th><th>Harga aktual</th><th>Selisih harga</th><th>Status</th><th>Keputusan sisa</th></tr></thead>
                       <tbody>
                         {receiptForm.details.map((detail, index) => (
                           <tr key={`${detail.po_detail_id || "extra"}-${index}`}>
@@ -600,18 +787,71 @@ export default function PODetail() {
                                   onChange={event => updateReceiptDetail(index, { nama_item: event.target.value })} />
                               )}
                             </td>
+                            <td>{detail.qty_rencana ?? "—"} {detail.satuan || ""}</td>
+                            <td>{detail.po_detail_id ? formatRupiah(detail.harga_rencana ?? detail.harga_satuan) : "—"}</td>
+                            <td>{detail.qty_diterima_sebelumnya ?? "—"}</td>
+                            <td>{detail.qty_sisa ?? "—"} {detail.satuan || ""}</td>
                             <td><input className="form-control" type="number" min="0" step="0.001" value={detail.qty_diterima}
-                              onChange={event => updateReceiptDetail(index, { qty_diterima: event.target.value })} /></td>
+                              onChange={event => updateReceiptDetail(index, {
+                                qty_diterima: event.target.value,
+                                shortage_action: "",
+                                target_po_id: "",
+                              })} /></td>
                             <td><input className="form-control" type="number" min="0" step="0.01" value={detail.harga_satuan}
                               onChange={event => updateReceiptDetail(index, { harga_satuan: event.target.value })} /></td>
+                            <td>{detail.po_detail_id
+                              ? formatRupiah((Number(detail.harga_satuan) || 0) - (Number(detail.harga_rencana ?? detail.harga_satuan) || 0))
+                              : "—"}</td>
+                            <td>{!detail.po_detail_id
+                              ? "Tambahan"
+                              : Number(detail.qty_diterima) <= 0
+                                ? "Belum"
+                                : Number(detail.qty_diterima) < Number(detail.qty_sisa || 0)
+                                  ? "Sebagian"
+                                  : "Selesai"}</td>
+                            <td>
+                              {detail.po_detail_id && getReceiptShortage(detail) > 0 ? (
+                                <div style={{ minWidth: 180 }}>
+                                  <select className="form-control" value={detail.shortage_action || ""}
+                                    onChange={event => updateReceiptDetail(index, {
+                                      shortage_action: event.target.value,
+                                      target_po_id: "",
+                                    })}>
+                                    <option value="">Pilih keputusan</option>
+                                    <option value="cancel">Final / batal sisa</option>
+                                    <option value="follow_up">Menyusul</option>
+                                    <option value="transfer">Pindah ke PO berikutnya</option>
+                                  </select>
+                                  {detail.shortage_action === "transfer" && (
+                                    <select className="form-control" style={{ marginTop: 6 }}
+                                      value={detail.target_po_id || ""}
+                                      onChange={event => updateReceiptDetail(index, { target_po_id: event.target.value })}>
+                                      <option value="">Pilih PO draft tujuan</option>
+                                      {draftPurchaseOrders
+                                        .filter(target => target.id !== Number(id) && target.tanggal_po > po.tanggal_po)
+                                        .map(target => (
+                                          <option key={target.id} value={target.id}>
+                                            {target.nomor_po} · {target.tanggal_po}
+                                          </option>
+                                        ))}
+                                    </select>
+                                  )}
+                                  <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
+                                    Kurang {getReceiptShortage(detail)} {detail.satuan || ""}
+                                  </small>
+                                </div>
+                              ) : detail.po_detail_id ? "—" : "Item tambahan"}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
                   <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button className="btn btn-ghost btn-sm" onClick={fillReceiptAsPlanned}>Sesuai rencana semua</button>
                     <button className="btn btn-ghost btn-sm" onClick={addReceiptExtra}>+ Item tambahan pada nota</button>
-                    <button className="btn btn-primary btn-sm" onClick={handleConfirmSupplierReceipt}>Simpan konfirmasi</button>
+                    <button className="btn btn-ghost btn-sm" onClick={() => handleSubmitSupplierReceipt(false)}>Simpan sebagai sebagian</button>
+                    <button className="btn btn-primary btn-sm" onClick={() => handleSubmitSupplierReceipt(true)}>Konfirmasi final</button>
                     <button className="btn btn-ghost btn-sm" onClick={() => setReceiptSupplierId(null)}>Batal</button>
                   </div>
                 </div>
@@ -953,6 +1193,87 @@ export default function PODetail() {
               <button className="btn btn-warning" onClick={handleGenerateInvoice} disabled={actionLoading}>
                 {actionLoading ? <span className="spinner"></span> : "🧾 Generate Invoice"}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {priceImpacts.length > 0 && (
+        <div className="modal-overlay" onClick={() => setPriceImpacts([])}>
+          <div className="modal" onClick={event => event.stopPropagation()} style={{ maxWidth: 850 }}>
+            <div className="modal-header">
+              <div className="modal-title">⚠️ Harga berubah setelah nota</div>
+              <button className="btn btn-ghost btn-sm" onClick={() => setPriceImpacts([])}>✕</button>
+            </div>
+            <div className="modal-body">
+              <p style={{ marginTop: 0, color: "var(--color-muted)", fontSize: 13 }}>
+                Perubahan ini hanya memperbarui estimasi harga beli PO jika Anda memilih PO. Harga jual tidak pernah diubah otomatis.
+              </p>
+              {priceImpacts.map((impact, index) => (
+                <div key={`${impact.item_id}-${impact.supplier_id}`} style={{ borderTop: "1px solid var(--color-border)", paddingTop: 12, marginTop: 12 }}>
+                  <strong>{impact.nama_item}</strong>
+                  <span style={{ marginLeft: 8, fontSize: 12, color: "var(--color-muted)" }}>
+                    {impact.supplier_nama} · {impact.sumber_nota || "Nota"}
+                  </span>
+                  <div style={{ marginTop: 5, fontSize: 13 }}>
+                    {formatRupiah(impact.harga_lama)} → <strong>{formatRupiah(impact.harga_baru)}</strong>
+                    {" "}({impact.selisih_persen === null ? "—" : `${impact.selisih_persen}%`})
+                  </div>
+                  {impact.po_terdampak?.length > 0 ? (
+                    <div style={{ marginTop: 8, display: "grid", gap: 7 }}>
+                      {impact.po_terdampak.map(target => (
+                        <label key={`${index}-${target.po_id}`} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: 8, background: "var(--color-bg)", borderRadius: 6 }}>
+                          <input type="checkbox" checked={selectedImpactPOs.includes(target.po_id)}
+                            onChange={event => setSelectedImpactPOs(current => event.target.checked
+                              ? [...new Set([...current, target.po_id])]
+                              : current.filter(poId => poId !== target.po_id))} />
+                          <span>
+                            <strong>{target.nomor_po}</strong> · {target.tanggal_po} · {target.dapur || "Dapur"}
+                            {target.details.map(detail => (
+                              <span key={detail.po_detail_id} style={{ display: "block", fontSize: 12, color: "var(--color-muted)" }}>
+                                {detail.nama_item}: {detail.qty} · {formatRupiah(detail.harga_lama)} → {formatRupiah(detail.harga_baru)}
+                              </span>
+                            ))}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: 6, color: "var(--color-muted)", fontSize: 12 }}>Tidak ada PO berikutnya yang memenuhi syarat pembaruan.</div>
+                  )}
+                </div>
+              ))}
+              {Object.entries(marginWarningsByPO).map(([targetPOId, warnings]) => (
+                <div key={`margin-${targetPOId}`} className="alert alert-warning" style={{ display: "block", marginTop: 12 }}>
+                  <strong>Margin di bawah batas minimum {warnings[0].margin_min_persen}%</strong>
+                  {warnings.map((warning, index) => (
+                    <div key={`${warning.po_detail_id}-${index}`} style={{ fontSize: 12, marginTop: 4 }}>
+                      {warning.nama_item}: margin {warning.margin_persen}% (harga jual {formatRupiah(warning.harga_jual)}, harga beli baru {formatRupiah(warning.harga_beli_baru)})
+                    </div>
+                  ))}
+                  {isAdmin && (
+                    <button className="btn btn-ghost btn-sm" style={{ marginTop: 8 }}
+                      onClick={() => handleSyncImpactedSalesPrice(
+                        Number(targetPOId),
+                        [...new Set(warnings.map(warning => warning.item_id).filter(Boolean))]
+                      )}>
+                      Sinkronkan harga jual dari Master Harga secara manual
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-ghost" onClick={() => {
+                setPriceImpacts([]);
+                setSelectedImpactPOs([]);
+              }}>Biarkan harga PO</button>
+              {isAdmin && (
+                <button className="btn btn-primary" disabled={!selectedImpactPOs.length || applyingPriceImpacts}
+                  onClick={handleApplyPriceImpacts}>
+                  {applyingPriceImpacts ? <span className="spinner"></span> : `Perbarui harga beli (${selectedImpactPOs.length} PO)`}
+                </button>
+              )}
             </div>
           </div>
         </div>

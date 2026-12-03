@@ -1,6 +1,10 @@
+import { useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
+import { poApi } from "@/lib/api";
 import { useCurrentUser } from "@/lib/useCurrentUser";
+
+const receiptRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan", "auditor"];
 
 const menuGroups = [
   {
@@ -14,7 +18,7 @@ const menuGroups = [
     items: [
       { href: "/jadwal-pm", icon: "📅", label: "Jadwal PM & Pagu", roles: ["admin_koperasi", "auditor"] },
       { href: "/jadwal-pm/weekly", icon: "📊", label: "Rekap Pagu Mingguan", roles: ["admin_koperasi", "auditor"] },
-      { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin", "super_admin", "admin_koperasi", "auditor"] },
+      { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin", "super_admin", "admin_koperasi", "finance", "akuntan", "auditor"] },
       { href: "/po/create", icon: "➕", label: "Buat PO Manual", roles: ["admin_koperasi"] },
       { href: "/po/import", icon: "📥", label: "Import PO dari Tabel", roles: ["admin_koperasi"] },
       { href: "/realisasi", icon: "✅", label: "PO Realisasi", roles: ["admin_koperasi", "auditor"] },
@@ -101,7 +105,24 @@ const menuGroups = [
 export default function Sidebar({ isOpen, onClose }) {
   const router = useRouter();
   const user = useCurrentUser();
+  const userRole = user?.role;
+  const userDapurId = user?.dapur_id;
+  const [pendingReceiptCount, setPendingReceiptCount] = useState(null);
   const isSuperAdmin = user?.role === "super_admin";
+
+  useEffect(() => {
+    if (!userRole || !receiptRoles.includes(userRole)) return undefined;
+    let active = true;
+    poApi.pendingReceipts()
+      .then(result => {
+        if (active) setPendingReceiptCount(result.data.total || 0);
+      })
+      .catch(error => {
+        console.error("Gagal memuat jumlah nota supplier tertunda", error);
+        if (active) setPendingReceiptCount(null);
+      });
+    return () => { active = false; };
+  }, [userRole, userDapurId, router.asPath]);
 
   const handleLogout = () => {
     localStorage.removeItem("access_token");
@@ -154,6 +175,47 @@ export default function Sidebar({ isOpen, onClose }) {
             return (
               <div key={group.label} className="sidebar-section">
                 <div className="sidebar-section-label">{group.label}</div>
+                {group.label === "Purchase Order" && receiptRoles.includes(userRole) && (
+                  <div
+                    role="note"
+                    aria-label="Panduan alur PO"
+                    style={{
+                      margin: "4px 8px 10px",
+                      padding: "10px 11px",
+                      border: "1px solid #bfdbfe",
+                      borderLeft: "3px solid #2563eb",
+                      borderRadius: 8,
+                      background: "#eff6ff",
+                      color: "#1e3a8a",
+                      fontSize: 11,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    <div style={{ fontWeight: 800, marginBottom: 4 }}>Panduan alur pengadaan</div>
+                    <div>1. Jadwal PM &amp; pagu</div>
+                    <div>2. Buat lalu approve PO</div>
+                    <div>3. Catat nota di detail PO</div>
+                    <div>4. Generate invoice</div>
+                    {pendingReceiptCount > 0 && (
+                      <div style={{ marginTop: 6, fontWeight: 700, color: "#b45309" }}>
+                        {pendingReceiptCount} PO menunggu nota
+                      </div>
+                    )}
+                    <Link
+                      href="/po"
+                      onClick={handleNavClick}
+                      style={{
+                        display: "inline-block",
+                        marginTop: 6,
+                        color: "#1d4ed8",
+                        fontWeight: 700,
+                        textDecoration: "none",
+                      }}
+                    >
+                      Buka daftar PO →
+                    </Link>
+                  </div>
+                )}
                 {visibleItems.map((item) => (
                   <Link
                     key={item.href}
@@ -163,6 +225,15 @@ export default function Sidebar({ isOpen, onClose }) {
                   >
                     <span className="sidebar-link-icon">{item.icon}</span>
                     {item.label}
+                    {item.href === "/po" && userRole && receiptRoles.includes(userRole) && pendingReceiptCount > 0 && (
+                      <span
+                        className="badge badge-pending"
+                        aria-label={`${pendingReceiptCount} PO menunggu konfirmasi nota`}
+                        style={{ marginLeft: "auto" }}
+                      >
+                        {pendingReceiptCount}
+                      </span>
+                    )}
                   </Link>
                 ))}
               </div>

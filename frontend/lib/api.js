@@ -124,6 +124,13 @@ export const poApi = {
   supplierReceipts: (id) => api.get(`/po/${id}/supplier-receipts`),
   saveSupplierMapping: (id, data) => api.post(`/po/${id}/supplier-mappings`, data),
   confirmSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts`, data),
+  savePartialSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts/partial`, data),
+  finalizeSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts/final`, data),
+  applyPriceImpact: (data) => api.post("/po/price-impact/apply", data),
+  syncSalesPrices: (id, item_ids) => api.post(`/po/${id}/sync-sales-prices`, { item_ids }),
+  pendingReceipts: (params) => api.get("/po/pending-receipts", { params }),
+  budgetBreakdown: (dapurId, tanggal) =>
+    api.get(`/po/budget-breakdown/${dapurId}`, { params: { tanggal } }),
   delete: (id, permanent = false) => api.delete(`/po/${id}`, { params: { permanent } }),
   downloadMarketlist: (params) => api.get("/po/marketlist/pdf", { params, responseType: "blob" }),
   verifyJadwal: (dapurId, tanggalPo) => api.get(`/po/verify-jadwal/${dapurId}/${tanggalPo}`),
@@ -243,6 +250,7 @@ export const dashboardApi = {
   summary: () => api.get("/dashboard/summary"),
   poPerDapur: () => api.get("/dashboard/po-per-dapur"),
   monthlyTrend: (tahun) => api.get("/dashboard/monthly-trend", { params: { tahun } }),
+  pendingReceipts: (params) => api.get("/po/pending-receipts", { params }),
 };
 
 // ─── Jadwal PM & Pagu ─────────────────────────────────────────────────────────

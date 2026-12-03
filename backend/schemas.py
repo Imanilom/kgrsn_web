@@ -2,7 +2,7 @@
 Pydantic schemas untuk request/response validation.
 """
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Optional, List, Any, TypeVar, Generic
+from typing import Optional, List, Any, TypeVar, Generic, Literal
 from datetime import date, datetime
 from decimal import Decimal
 import models
@@ -384,6 +384,8 @@ class POSupplierReceiptDetail(BaseModel):
     satuan: Optional[str] = None
     qty_diterima: Decimal = Field(ge=0)
     harga_satuan: Decimal = Field(ge=0)
+    shortage_action: Optional[Literal["cancel", "follow_up", "transfer"]] = None
+    target_po_id: Optional[int] = Field(default=None, gt=0)
 
 
 class POSupplierReceiptConfirm(BaseModel):
@@ -391,6 +393,22 @@ class POSupplierReceiptConfirm(BaseModel):
     tanggal_terima: date
     nomor_nota: str = Field(min_length=1, max_length=100)
     details: List[POSupplierReceiptDetail] = Field(min_length=1)
+
+
+class POSupplierReceiptSubmit(BaseModel):
+    supplier_id: int
+    tanggal_nota: date
+    nomor_nota: str = Field(min_length=1, max_length=100)
+    details: List[POSupplierReceiptDetail] = Field(default_factory=list)
+
+
+class POPricePropagationApply(BaseModel):
+    receipt_id: int = Field(gt=0)
+    po_ids: List[int] = Field(min_length=1)
+
+
+class POSalesPriceSync(BaseModel):
+    item_ids: List[int] = Field(min_length=1)
 
 
 class POSupplierMappingCreate(BaseModel):
@@ -547,6 +565,7 @@ class InvoiceCreate(BaseModel):
     jatuh_tempo: Optional[date] = None
     catatan: Optional[str] = None
     is_draft: bool = False
+    allow_pending_receipts: bool = False
 
 
 class InvoiceUpdate(BaseModel):

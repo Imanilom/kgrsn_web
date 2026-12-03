@@ -41,7 +41,8 @@ def _nomor_hutang(db: Session) -> str:
 def _qty_terbeli(db: Session, po_detail_id: int) -> Decimal:
     """Hitung total qty yang sudah dialokasikan ke po_detail ini dari semua belanja."""
     result = db.query(func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)).filter(
-        models.BelanjaPOAlokasi.po_detail_id == po_detail_id
+        models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
+        models.BelanjaPOAlokasi.status != "superseded",
     ).scalar()
     return Decimal(str(result))
 
@@ -141,7 +142,10 @@ def _validate_belanja_allocations(
     allocated_query = db.query(
         models.BelanjaPOAlokasi.po_detail_id,
         func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0),
-    ).filter(models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids))
+    ).filter(
+        models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
+        models.BelanjaPOAlokasi.status != "superseded",
+    )
     all_allocations = {
         po_detail_id: Decimal(str(qty or 0))
         for po_detail_id, qty in allocated_query.group_by(models.BelanjaPOAlokasi.po_detail_id).all()
@@ -157,6 +161,7 @@ def _validate_belanja_allocations(
             .join(models.TransaksiBelanjDetail)
             .filter(
                 models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
+                models.BelanjaPOAlokasi.status != "superseded",
                 models.TransaksiBelanjDetail.transaksi_id == transaksi_id,
             )
             .group_by(models.BelanjaPOAlokasi.po_detail_id)
@@ -239,7 +244,10 @@ def sync_po_and_invoice_from_belanja(
     if not pos:
         return 0
 
-    all_aloks = db.query(models.BelanjaPOAlokasi).filter(models.BelanjaPOAlokasi.po_id.in_(po_ids)).all()
+    all_aloks = db.query(models.BelanjaPOAlokasi).filter(
+        models.BelanjaPOAlokasi.po_id.in_(po_ids),
+        models.BelanjaPOAlokasi.status != "superseded",
+    ).all()
     aloks_by_po_detail = {}
     for a in all_aloks:
         aloks_by_po_detail.setdefault(a.po_detail_id, []).append(a)
@@ -331,6 +339,13 @@ def sync_po_and_invoice_from_belanja(
             for inv_d in inv.details:
                 matching_d = next((x for x in po.details if x.id == inv_d.po_detail_id), None)
                 if matching_d:
+                    if inv.is_draft:
+                        planned_qty = Decimal(str(matching_d.qty or 0))
+                        if inv_d.qty != planned_qty or inv_d.qty_po != planned_qty:
+                            inv_d.qty = planned_qty
+                            inv_d.qty_po = planned_qty
+                            inv_d.subtotal = planned_qty * Decimal(str(inv_d.harga_jual or 0))
+                            inv_changed = True
                     # Jika invoice sudah terbit (bukan draft), harga jual & subtotal dikunci!
                     if not inv.is_draft:
                         # Hanya update harga_beli untuk pencatatan margin internal jika berbeda,
@@ -472,7 +487,8 @@ def _cari_po_untuk_item(
             models.BelanjaPOAlokasi.po_detail_id,
             func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
         ).filter(
-            models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids)
+            models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
+            models.BelanjaPOAlokasi.status != "superseded",
         ).group_by(
             models.BelanjaPOAlokasi.po_detail_id
         ).all()
@@ -665,7 +681,8 @@ def get_invoice_items_for_belanja(
                 total_alok = db.query(
                     func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
                 ).filter(
-                    models.BelanjaPOAlokasi.po_detail_id == d.po_detail_id
+                    models.BelanjaPOAlokasi.po_detail_id == d.po_detail_id,
+                    models.BelanjaPOAlokasi.status != "superseded",
                 ).scalar()
                 qty_sisa = float(Decimal(str(d.po_detail.qty or 0)) - Decimal(str(total_alok)))
                 qty_sisa = max(qty_sisa, 0)

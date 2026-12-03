@@ -2,9 +2,11 @@ import unittest
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
+from fastapi import HTTPException
 
 import models
 import schemas
@@ -12,11 +14,22 @@ from database import (
     Base,
     migrate_po_detail_supplier_id,
     migrate_po_supplier_debt_dates,
+    migrate_po_supplier_shortage_tracking,
 )
-from routers.po import _po_purchase_health, recommend_po_suppliers
+from routers.jadwal_pm import _terpakai_mingguan
+from routers.invoice import generate_invoice
+from routers.po import (
+    _po_purchase_health,
+    list_pending_supplier_receipts,
+    recommend_po_suppliers,
+)
 from services.po_supplier_debt import (
+    apply_po_price_impacts,
+    build_po_price_impacts,
     confirm_po_supplier_receipt,
     create_provisional_supplier_purchases,
+    get_po_supplier_receipt_status,
+    record_po_supplier_receipt,
     recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
 )
@@ -198,6 +211,457 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(unresolved[0]["nama_item"], "Beras")
         self.assertEqual(self.db.query(models.TransaksiBelanja).count(), 0)
         self.assertEqual(self.db.query(models.HutangSupplier).count(), 0)
+
+    def test_partial_receipts_accumulate_and_finalize_per_supplier(self):
+        second_supplier = models.Supplier(
+            kode="SUP-PO-SECOND",
+            nama="Supplier Sayur",
+            terms_pembayaran=3,
+        )
+        second_item = models.MasterItem(
+            kode_item="ITEM-PO-SECOND",
+            nama_item="Wortel",
+            satuan="kg",
+        )
+        self.db.add_all([second_supplier, second_item])
+        self.db.flush()
+        self.db.add(models.DapurItemSupplier(
+            dapur_id=self.po.dapur_id,
+            item_id=second_item.id,
+            supplier_id=second_supplier.id,
+        ))
+        second_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=second_item.id,
+            nama_item_raw="Wortel",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("2000"),
+        )
+        self.db.add(second_detail)
+        self.db.flush()
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        def submission(supplier_id, detail_id, qty, price, note_date, note):
+            return schemas.POSupplierReceiptSubmit(
+                supplier_id=supplier_id,
+                tanggal_nota=note_date,
+                nomor_nota=note,
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=detail_id,
+                    qty_diterima=Decimal(qty),
+                    harga_satuan=Decimal(price),
+                )],
+            )
+
+        first_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(self.supplier.id, self.po_detail.id, "2", "1100", date(2026, 12, 2), "NOTA-B1"),
+            user_id=1,
+            final=False,
+        )
+        self.db.commit()
+        first_debt = self.db.get(models.HutangSupplier, first_transaction.hutang_id)
+        self.assertEqual(first_transaction.total, Decimal("2200"))
+        self.assertEqual(first_transaction.receipt_status, "partial")
+        self.assertEqual(first_debt.tanggal, date(2026, 12, 2))
+        self.assertEqual(first_debt.jatuh_tempo, date(2026, 12, 9))
+        first_status = get_po_supplier_receipt_status(self.db, self.po)
+        self.assertEqual(
+            next(row for row in first_status["suppliers"] if row["supplier_id"] == self.supplier.id)["details"][0]["qty_sisa"],
+            3,
+        )
+        self.assertEqual(
+            next(row for row in first_status["suppliers"] if row["supplier_id"] == second_supplier.id)["receipt_status"],
+            "pending",
+        )
+
+        first_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(self.supplier.id, self.po_detail.id, "1", "1200", date(2026, 12, 3), "NOTA-B2"),
+            user_id=1,
+            final=False,
+        )
+        self.db.commit()
+        self.assertEqual(first_transaction.total, Decimal("3400"))
+        self.assertEqual(first_debt.jatuh_tempo, date(2026, 12, 10))
+        self.assertEqual(
+            self.db.query(models.POSupplierReceipt)
+            .filter_by(transaksi_id=first_transaction.id)
+            .count(),
+            2,
+        )
+
+        second_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(second_supplier.id, second_detail.id, "2", "2100", date(2026, 12, 4), "NOTA-S1"),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        receipt_status = get_po_supplier_receipt_status(self.db, self.po)
+        statuses = {row["supplier_id"]: row["receipt_status"] for row in receipt_status["suppliers"]}
+        self.assertEqual(statuses[self.supplier.id], "partial")
+        self.assertEqual(statuses[second_supplier.id], "confirmed")
+        self.assertEqual(second_transaction.total, Decimal("4200"))
+        self.assertIsNotNone(second_transaction.receipt_finalized_at)
+        self.assertEqual(
+            self.db.get(models.HutangSupplier, second_transaction.hutang_id).jatuh_tempo,
+            date(2026, 12, 7),
+        )
+
+    def test_pending_receipts_report_and_invoice_require_explicit_override(self):
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        report = list_pending_supplier_receipts(
+            dapur_id=None,
+            tanggal_dari=None,
+            tanggal_sampai=None,
+            db=self.db,
+            current_user=SimpleNamespace(
+                role=models.UserRole.admin,
+                dapur_id=None,
+            ),
+        )
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["data"][0]["supplier_belum_konfirmasi"], 1)
+        self.assertEqual(report["data"][0]["nilai_estimasi"], 5000)
+
+        with self.assertRaises(HTTPException) as error:
+            generate_invoice(
+                self.po.id,
+                schemas.InvoiceCreate(tanggal_invoice=date(2026, 12, 2)),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_shortage_cancel_adjusts_po_budget_and_draft_invoice_without_deleting_allocations(self):
+        self.po.status = models.POStatus.approved
+        self.po.jenis_po = models.JenisPO.bahan_baku
+        self.po_detail.harga_jual = Decimal("1200")
+        self.db.add(models.JadwalPM(
+            dapur_id=self.po.dapur_id,
+            tanggal=self.po.tanggal_po,
+            jenis_porsi=models.JenisPorsi.kecil,
+            jumlah_pm=10,
+            pagu_harian=Decimal("10000"),
+        ))
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        invoice = models.Invoice(
+            nomor_invoice="INV-DRAFT-SHORTAGE",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=self.po.tanggal_po,
+            subtotal=Decimal("6000"),
+            total=Decimal("6000"),
+            is_draft=True,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            urutan=0,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("5"),
+            qty_po=Decimal("5"),
+            satuan="kg",
+            harga_beli=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+            subtotal=Decimal("6000"),
+        ))
+        self.db.commit()
+        before_budget = _terpakai_mingguan(
+            self.db, self.po.dapur_id, self.po.tanggal_po
+        )
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            record_po_supplier_receipt(
+                self.db,
+                self.po,
+                schemas.POSupplierReceiptSubmit(
+                    supplier_id=self.supplier.id,
+                    tanggal_nota=date(2026, 12, 2),
+                    nomor_nota="NOTA-CANCEL",
+                    details=[schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("3"),
+                        harga_satuan=Decimal("1000"),
+                        shortage_action="cancel",
+                    )],
+                ),
+                user_id=1,
+                final=True,
+            )
+        self.db.commit()
+
+        self.assertEqual(self.po_detail.qty, Decimal("3"))
+        self.assertEqual(self.po_detail.subtotal, Decimal("3000"))
+        self.assertEqual(self.po.total_nilai, Decimal("3600"))
+        self.assertEqual(self.db.query(models.BelanjaPOAlokasi).count(), 1)
+        allocation = self.db.query(models.BelanjaPOAlokasi).one()
+        self.assertEqual(allocation.status, "shortage_resolved")
+        self.assertIn("dibatalkan", allocation.keterangan)
+        self.assertEqual(
+            self.db.query(models.POSupplierReceiptDetail).one().qty_kurang,
+            Decimal("2"),
+        )
+        self.assertEqual(self.db.get(models.Invoice, invoice.id).details[0].qty, Decimal("3"))
+        self.assertEqual(self.db.get(models.Invoice, invoice.id).total, Decimal("3600"))
+        self.assertEqual(
+            _terpakai_mingguan(self.db, self.po.dapur_id, self.po.tanggal_po),
+            before_budget - Decimal("2400"),
+        )
+
+    def test_shortage_follow_up_keeps_receipt_open_for_later_note(self):
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        first = schemas.POSupplierReceiptSubmit(
+            supplier_id=self.supplier.id,
+            tanggal_nota=date(2026, 12, 2),
+            nomor_nota="NOTA-FOLLOW-UP-1",
+            details=[schemas.POSupplierReceiptDetail(
+                po_detail_id=self.po_detail.id,
+                qty_diterima=Decimal("3"),
+                harga_satuan=Decimal("1000"),
+                shortage_action="follow_up",
+            )],
+        )
+        transaction = record_po_supplier_receipt(
+            self.db, self.po, first, user_id=1, final=True
+        )
+        self.db.commit()
+        self.assertEqual(transaction.receipt_status, "partial")
+        self.assertIsNone(transaction.receipt_finalized_at)
+        self.assertEqual(self.po_detail.qty, Decimal("5"))
+
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 3),
+                nomor_nota="NOTA-FOLLOW-UP-2",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("2"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        self.assertEqual(transaction.receipt_status, "confirmed")
+        self.assertEqual(
+            self.db.query(models.BelanjaPOAlokasi)
+            .filter_by(po_detail_id=self.po_detail.id)
+            .with_entities(models.BelanjaPOAlokasi.qty_alokasi)
+            .all(),
+            [(Decimal("3.000"),), (Decimal("2.000"),)],
+        )
+
+    def test_shortage_can_transfer_to_later_draft_po_in_same_kitchen(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.harga_jual = Decimal("1200")
+        target_po = models.PurchaseOrder(
+            nomor_po="PO-SUPPLIER-NEXT",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 5),
+            status=models.POStatus.draft,
+            jenis_po=models.JenisPO.bahan_baku,
+        )
+        self.db.add(target_po)
+        self.db.flush()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-TRANSFER",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("3"),
+                    harga_satuan=Decimal("1000"),
+                    shortage_action="transfer",
+                    target_po_id=target_po.id,
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        self.assertEqual(self.po_detail.qty, Decimal("3"))
+        moved_detail = self.db.query(models.PODetail).filter_by(po_id=target_po.id).one()
+        self.assertEqual(moved_detail.qty, Decimal("2"))
+        self.assertEqual(moved_detail.item_id, self.item.id)
+        self.assertEqual(moved_detail.supplier_id, self.supplier.id)
+        self.assertEqual(target_po.total_nilai, Decimal("2400"))
+        self.assertEqual(
+            self.db.query(models.POSupplierReceiptDetail).one().shortage_action,
+            "transfer",
+        )
+
+    def test_price_propagation_updates_only_unconfirmed_future_po_buy_prices(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.harga_jual = Decimal("1200")
+        target_po = models.PurchaseOrder(
+            nomor_po="PO-PRICE-PENDING",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 5),
+            status=models.POStatus.approved,
+            jenis_po=models.JenisPO.bahan_baku,
+        )
+        confirmed_po = models.PurchaseOrder(
+            nomor_po="PO-PRICE-CONFIRMED",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 7),
+            status=models.POStatus.approved,
+            jenis_po=models.JenisPO.bahan_baku,
+        )
+        self.db.add_all([target_po, confirmed_po])
+        self.db.flush()
+        target_detail = models.PODetail(
+            po_id=target_po.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("5"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+        )
+        confirmed_detail = models.PODetail(
+            po_id=confirmed_po.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+        )
+        self.db.add_all([target_detail, confirmed_detail])
+        self.db.flush()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        create_provisional_supplier_purchases(self.db, target_po, user_id=1)
+        create_provisional_supplier_purchases(self.db, confirmed_po, user_id=1)
+        self.db.commit()
+
+        record_po_supplier_receipt(
+            self.db,
+            confirmed_po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 8),
+                nomor_nota="NOTA-CONFIRMED",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=confirmed_detail.id,
+                    qty_diterima=Decimal("2"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        paid_invoice = models.Invoice(
+            nomor_invoice="INV-PAID-PRICE",
+            po_id=target_po.id,
+            dapur_id=target_po.dapur_id,
+            tanggal_invoice=target_po.tanggal_po,
+            subtotal=Decimal("6000"),
+            total=Decimal("6000"),
+            status=models.InvoiceStatus.paid,
+        )
+        self.db.add(paid_invoice)
+        self.db.flush()
+        paid_invoice_detail = models.InvoiceDetail(
+            invoice_id=paid_invoice.id,
+            urutan=0,
+            po_detail_id=target_detail.id,
+            nama_item="Beras",
+            qty=Decimal("5"),
+            qty_po=Decimal("5"),
+            satuan="kg",
+            harga_beli=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+            subtotal=Decimal("6000"),
+        )
+        self.db.add(paid_invoice_detail)
+        self.db.commit()
+
+        source_transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id,
+            supplier_id=self.supplier.id,
+        ).one()
+        record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-PRICE-CHANGE",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1300"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        source_receipt = self.db.query(models.POSupplierReceipt).filter_by(
+            transaksi_id=source_transaction.id
+        ).order_by(models.POSupplierReceipt.id.desc()).first()
+
+        impacts = build_po_price_impacts(self.db, source_receipt.id)
+        self.assertEqual(len(impacts), 1)
+        self.assertEqual(impacts[0]["harga_lama"], 1000)
+        self.assertEqual(impacts[0]["harga_baru"], 1300)
+        self.assertTrue(impacts[0]["margin_warnings"])
+        self.assertEqual(
+            [row["po_id"] for row in impacts[0]["po_terdampak"]],
+            [target_po.id],
+        )
+
+        result = apply_po_price_impacts(
+            self.db, source_receipt.id, [target_po.id], user_id=1
+        )
+        self.db.commit()
+
+        self.assertEqual(result["updated_details"], 1)
+        self.assertEqual(target_detail.harga_satuan, Decimal("1300"))
+        self.assertEqual(target_detail.harga_jual, Decimal("1200"))
+        target_transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=target_po.id,
+            supplier_id=self.supplier.id,
+        ).one()
+        target_debt = self.db.get(models.HutangSupplier, target_transaction.hutang_id)
+        self.assertEqual(target_transaction.total, Decimal("6500"))
+        self.assertEqual(target_debt.jumlah, Decimal("6500"))
+        self.assertEqual(paid_invoice.total, Decimal("6000"))
+        self.assertEqual(paid_invoice_detail.harga_jual, Decimal("1200"))
+        audit = self.db.query(models.PerubahanHargaLog).one()
+        self.assertEqual(audit.harga_lama, Decimal("1000"))
+        self.assertEqual(audit.harga_baru, Decimal("1300"))
+        self.assertEqual(audit.sumber_nota, "NOTA-PRICE-CHANGE")
+        self.assertEqual(audit.po_terdampak, f"[{target_po.id}]")
 
     def test_same_item_can_resolve_to_different_suppliers_per_dapur(self):
         second_dapur = models.Dapur(kode="D-PO-2", nama="Dapur Bakung")
@@ -387,6 +851,32 @@ class POSupplierDebtTests(unittest.TestCase):
         legacy_engine.dispose()
 
         self.assertIn("supplier_id", columns)
+
+    def test_shortage_migration_adds_compatible_history_columns(self):
+        legacy_engine = create_engine("sqlite:///:memory:")
+        with legacy_engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE belanja_po_alokasi (id INTEGER PRIMARY KEY)"
+            ))
+            connection.execute(text(
+                "CREATE TABLE po_supplier_receipt_detail (id INTEGER PRIMARY KEY)"
+            ))
+            migrate_po_supplier_shortage_tracking(connection)
+            allocation_columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("belanja_po_alokasi")
+            }
+            receipt_columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("po_supplier_receipt_detail")
+            }
+        legacy_engine.dispose()
+
+        self.assertIn("status", allocation_columns)
+        self.assertIn("keterangan", allocation_columns)
+        self.assertIn("qty_kurang", receipt_columns)
+        self.assertIn("shortage_action", receipt_columns)
+        self.assertIn("target_po_id", receipt_columns)
 
 
 if __name__ == "__main__":

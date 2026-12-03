@@ -163,6 +163,84 @@ def migrate_po_supplier_purchase_columns(connection):
         ))
 
 
+def migrate_po_supplier_receipt_status(connection):
+    """Track partial/final supplier receipt status on PO-generated purchases."""
+    tables = set(inspect(connection).get_table_names())
+    if "transaksi_belanja" not in tables:
+        return
+    columns = {
+        column["name"] for column in inspect(connection).get_columns("transaksi_belanja")
+    }
+    if "receipt_status" not in columns:
+        connection.execute(text(
+            "ALTER TABLE transaksi_belanja "
+            "ADD COLUMN receipt_status VARCHAR(20) NOT NULL DEFAULT 'pending'"
+        ))
+    if "receipt_finalized_at" not in columns:
+        connection.execute(text(
+            "ALTER TABLE transaksi_belanja ADD COLUMN receipt_finalized_at DATETIME NULL"
+        ))
+    connection.execute(text(
+        "UPDATE transaksi_belanja "
+        "SET receipt_status = 'confirmed', "
+        "receipt_finalized_at = COALESCE(receipt_finalized_at, receipt_confirmed_at) "
+        "WHERE receipt_confirmed_at IS NOT NULL AND receipt_status = 'pending'"
+    ))
+
+
+def migrate_po_supplier_shortage_tracking(connection):
+    """Keep shortage decisions and allocation history without removing old rows."""
+    tables = set(inspect(connection).get_table_names())
+    if "belanja_po_alokasi" in tables:
+        columns = {
+            column["name"] for column in inspect(connection).get_columns("belanja_po_alokasi")
+        }
+        if "status" not in columns:
+            connection.execute(text(
+                "ALTER TABLE belanja_po_alokasi "
+                "ADD COLUMN status VARCHAR(30) NOT NULL DEFAULT 'active'"
+            ))
+        if "keterangan" not in columns:
+            connection.execute(text(
+                "ALTER TABLE belanja_po_alokasi ADD COLUMN keterangan TEXT NULL"
+            ))
+        if "transaksi_belanj_detail" in tables:
+            connection.execute(text(
+                "UPDATE belanja_po_alokasi "
+                "SET status = 'superseded', "
+                "keterangan = 'Estimasi lama tanpa detail transaksi dipertahankan sebagai histori.' "
+                "WHERE detail_id NOT IN (SELECT id FROM transaksi_belanj_detail)"
+            ))
+    if "po_supplier_receipt_detail" in tables:
+        columns = {
+            column["name"]
+            for column in inspect(connection).get_columns("po_supplier_receipt_detail")
+        }
+        if "harga_rencana" not in columns:
+            connection.execute(text(
+                "ALTER TABLE po_supplier_receipt_detail "
+                "ADD COLUMN harga_rencana DECIMAL(15, 2) NOT NULL DEFAULT 0"
+            ))
+            if "harga_satuan" in columns:
+                connection.execute(text(
+                    "UPDATE po_supplier_receipt_detail "
+                    "SET harga_rencana = harga_satuan WHERE harga_rencana = 0"
+                ))
+        if "qty_kurang" not in columns:
+            connection.execute(text(
+                "ALTER TABLE po_supplier_receipt_detail "
+                "ADD COLUMN qty_kurang DECIMAL(10, 3) NOT NULL DEFAULT 0"
+            ))
+        if "shortage_action" not in columns:
+            connection.execute(text(
+                "ALTER TABLE po_supplier_receipt_detail ADD COLUMN shortage_action VARCHAR(20) NULL"
+            ))
+        if "target_po_id" not in columns:
+            connection.execute(text(
+                "ALTER TABLE po_supplier_receipt_detail ADD COLUMN target_po_id INTEGER NULL"
+            ))
+
+
 def migrate_po_detail_supplier_id(connection):
     """Store the supplier selected for each PO line."""
     tables = set(inspect(connection).get_table_names())
@@ -287,6 +365,8 @@ def init_db():
                 migrate_invoice_po_item_order(conn)
                 migrate_user_roles(conn)
                 migrate_po_supplier_purchase_columns(conn)
+                migrate_po_supplier_receipt_status(conn)
+                migrate_po_supplier_shortage_tracking(conn)
                 migrate_po_detail_supplier_id(conn)
                 migrate_po_supplier_debt_dates(conn)
             try:

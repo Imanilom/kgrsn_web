@@ -225,7 +225,7 @@ function TrenPanel({ nama, onClose }) {
 }
 
 // ── Pagu Widget ───────────────────────────────────────────────────────────────
-function PaguWidget({ pagu }) {
+function PaguWidget({ pagu, budgetBreakdown, plannedSpend = 0 }) {
   if (!pagu) return null;
   const {
     jadwal_ada, pagu_harian, terpakai_harian, sisa_pagu_harian, over_harian,
@@ -244,6 +244,7 @@ function PaguWidget({ pagu }) {
 
   const pctH = Math.min((Number(terpakai_harian) / Number(pagu_harian)) * 100, 100);
   const pctW = limit_mingguan > 0 ? Math.min((Number(terpakai_mingguan) / Number(limit_mingguan)) * 100, 100) : 0;
+  const projectedWeeklyBalance = Number(sisa_limit_mingguan) - Number(plannedSpend || 0);
   const colorH = over_harian ? "#ef4444" : pctH >= 80 ? "#f59e0b" : "#22c55e";
   const colorW = over_mingguan ? "#ef4444" : pctW >= 80 ? "#f59e0b" : "#22c55e";
 
@@ -267,6 +268,11 @@ function PaguWidget({ pagu }) {
           <div style={{ background: "#e2e8f0", borderRadius: 4, height: 8 }}>
             <div style={{ width: `${pctH}%`, height: "100%", background: colorH, borderRadius: 4, transition: "width 0.3s" }} />
           </div>
+          {budgetBreakdown && (
+            <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 5 }}>
+              Pagu PM: kecil {formatRupiah(budgetBreakdown.budget_kecil)} · besar {formatRupiah(budgetBreakdown.budget_besar)}
+            </div>
+          )}
           {over_harian && <div style={{ fontSize: 11, color: "#ef4444", marginTop: 2 }}>⚠️ Pagu harian terlampaui. Masih diperbolehkan selama limit mingguan mencukupi.</div>}
         </div>
         <div style={{ flex: 1, minWidth: 220 }}>
@@ -281,6 +287,9 @@ function PaguWidget({ pagu }) {
           </div>
           <div style={{ background: "#e2e8f0", borderRadius: 4, height: 8 }}>
             <div style={{ width: `${pctW}%`, height: "100%", background: colorW, borderRadius: 4, transition: "width 0.3s" }} />
+          </div>
+          <div style={{ fontSize: 12, marginTop: 5, color: projectedWeeklyBalance < 0 ? "#ef4444" : "var(--color-muted)" }}>
+            Sisa setelah PO ini: <strong>{formatRupiah(projectedWeeklyBalance)}</strong>
           </div>
           {over_mingguan && <div style={{ fontSize: 11, color: "#ef4444", marginTop: 2 }}>⚠️ Limit mingguan terlampaui (Soft Warning).</div>}
         </div>
@@ -326,6 +335,7 @@ export default function CreatePO() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [paguInfo, setPaguInfo] = useState(null);
+  const [budgetBreakdown, setBudgetBreakdown] = useState(null);
   const [paguContext, setPaguContext] = useState(null);
   const [loadingPagu, setLoadingPagu] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
@@ -588,20 +598,28 @@ export default function CreatePO() {
   const fetchPagu = useCallback(async (dapur_id, tanggal) => {
     if (!dapur_id || !tanggal) {
       setPaguInfo(null);
+      setBudgetBreakdown(null);
       setPaguContext(null);
       setLoadingPagu(false);
       return;
     }
     setLoadingPagu(true);
     setPaguInfo(null);
+    setBudgetBreakdown(null);
     setPaguContext(null);
     try {
-      const res = await jadwalPMApi.paguCheck(dapur_id, tanggal);
-      setPaguInfo(res.data);
+      const [paguResponse, breakdownResponse] = await Promise.all([
+        jadwalPMApi.paguCheck(dapur_id, tanggal),
+        poApi.budgetBreakdown(dapur_id, tanggal),
+      ]);
+      setPaguInfo(paguResponse.data);
+      setBudgetBreakdown(breakdownResponse.data);
       setPaguContext({ dapur_id: String(dapur_id), tanggal });
-    } catch {
+    } catch (requestError) {
       setPaguInfo(null);
+      setBudgetBreakdown(null);
       setPaguContext(null);
+      setError(getApiErrorMessage(requestError, "Gagal memuat pagu dan breakdown Jadwal PM"));
     }
     finally { setLoadingPagu(false); }
   }, []);
@@ -1148,7 +1166,7 @@ export default function CreatePO() {
         loadingPagu ? (
           <div style={{ marginBottom: 16, color: "var(--color-muted)", fontSize: 13 }}>⏳ Memuat info pagu...</div>
         ) : (
-          <PaguWidget pagu={paguInfo} />
+          <PaguWidget pagu={paguInfo} budgetBreakdown={budgetBreakdown} plannedSpend={cartTotalJual} />
         )
       )}
 

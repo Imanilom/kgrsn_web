@@ -1,0 +1,585 @@
+# Dokumentasi Sistem KGRSN
+
+Dokumen ini menjelaskan arsitektur, struktur direktori, modul, fungsi utama, alur proses, konfigurasi, dan cara menjalankan aplikasi KGRSN berdasarkan source code yang ada di repository. Dokumentasi ini berfokus pada source project; file hasil build, dependency lokal, data upload, dan PDF hasil generate bukan bagian dari daftar modul.
+
+## 1. Ringkasan Sistem
+
+KGRSN adalah aplikasi manajemen pengadaan dan keuangan operasional multi-dapur. Sistem menangani data master, jadwal/pagu, Purchase Order (PO), realisasi, pembelian, invoice, supplier, hutang-piutang, kas, laporan, dan analitik harga.
+
+Komponen utama:
+
+| Komponen | Teknologi | Tanggung jawab |
+|---|---|---|
+| Frontend | Next.js 16, React 19, Axios, Recharts | Antarmuka pengguna, halaman operasional, dashboard, dan visualisasi |
+| Backend utama | FastAPI, SQLAlchemy, Pydantic | API aplikasi dan logika bisnis utama |
+| Database | MySQL 8 | Penyimpanan data transaksional dan master |
+| Backend migrasi | Go, `database/sql`, GORM | Fondasi migrasi; saat ini menyediakan health, login, profil, dan baca PO |
+| Gateway WhatsApp | Node.js, Express, `whatsapp-web.js` | Pengiriman pesan WhatsApp melalui sesi Web |
+| Reverse proxy | Nginx (contoh konfigurasi) | Meneruskan trafik domain ke frontend atau API |
+| Deployment lokal/server | Docker Compose | Menjalankan MySQL, backend, frontend, dan bot |
+
+Alur umum:
+
+```text
+Browser
+  └── Next.js frontend (:3000)
+        ├── REST API /api/* ──> FastAPI (:8000) ──> MySQL
+        └── (integrasi bot bila digunakan) ──> WhatsApp gateway (:3001)
+
+Go backend (:8080) ──> MySQL yang sama (fitur migrasi terbatas)
+Nginx ──> frontend dan/atau FastAPI
+```
+
+FastAPI adalah backend yang saat ini memuat sebagian besar modul bisnis. Backend Go berdiri sendiri dan belum menggantikan endpoint FastAPI secara menyeluruh.
+
+## 2. Struktur Repository
+
+```text
+.
+├── backend/                 # API utama FastAPI dan domain bisnis
+│   ├── routers/             # Endpoint REST berdasarkan domain
+│   ├── services/            # Pembuatan dokumen, impor, analitik, dan utilitas domain
+│   ├── tests/               # Test backend Python
+│   ├── generated/            # Dokumen keluaran backend
+│   ├── uploads/              # File yang diunggah ke backend
+│   ├── main.py               # Pembuatan aplikasi dan registrasi router
+│   ├── models.py             # ORM SQLAlchemy dan enum domain
+│   ├── schemas.py            # Request/response Pydantic
+│   ├── database.py           # Engine, session, bootstrap dan migrasi ringan
+│   ├── config.py             # Pengaturan aplikasi
+│   └── auth.py               # Password, JWT, pengguna aktif, dan aturan role
+├── backend-go/               # Backend Go pada tahap migrasi/fondasi
+│   ├── handlers/             # Handler HTTP
+│   └── models/               # Model Go yang memetakan tabel MySQL
+├── frontend/                 # Aplikasi web Next.js Pages Router
+│   ├── pages/                 # Halaman dan route UI
+│   ├── components/            # Layout dan komponen bersama
+│   ├── lib/                   # Klien API dan helper frontend
+│   ├── styles/                # CSS
+│   └── public/                # Aset statis
+├── wa-bot/                   # Gateway WhatsApp berbasis Express
+├── generated/                 # Direktori keluaran dokumen tingkat repository
+├── uploads/                  # Direktori upload tingkat repository
+├── docker-compose.yml        # Definisi layanan lokal/server
+├── nginx.conf.example        # Contoh reverse proxy Nginx
+└── DOKUMENTASI.md            # Dokumen ini
+```
+
+Repository juga berisi script bantu di root dan backend, sejumlah file scratch/eksperimen, backup, serta file spreadsheet. Script/file tersebut tidak didaftarkan sebagai modul runtime utama kecuali disebut di bawah.
+
+## 3. Backend Python (FastAPI)
+
+### 3.1 Entry point dan lifecycle
+
+`backend/main.py` membentuk aplikasi FastAPI:
+
+- Mendaftarkan router domain dengan prefix `/api/...`.
+- Menyediakan `/` untuk informasi nama/versi/status dan tautan dokumentasi API.
+- Menyediakan `/health` yang memeriksa konektivitas database.
+- Menyajikan file statis upload pada `/uploads` dan hasil generate pada `/generated`.
+- Menginisialisasi database saat startup.
+- Membuat akun `super_admin` bootstrap jika belum ada. Kredensial bootstrap harus segera diganti dan tidak boleh dipakai untuk deployment publik.
+- Menjalankan sinkronisasi status hutang tertentu pada startup.
+- Mengubah error koneksi SQLAlchemy menjadi respons HTTP 503 yang informatif.
+- Mengatur CORS untuk origin aplikasi yang ditentukan di source.
+
+Dokumentasi interaktif FastAPI biasanya tersedia di `/docs`, dan OpenAPI di `/openapi.json`.
+
+### 3.2 Konfigurasi dan koneksi database
+
+`backend/config.py` memuat pengaturan dari environment dan file `.env`:
+
+- `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`
+- `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`
+- `UPLOAD_DIR`, `GENERATED_DIR`
+- tarif porsi dan margin default
+- identitas perusahaan dan lokasi logo pada dokumen
+
+`DATABASE_URL` dirakit untuk MySQL melalui PyMySQL. Nilai rahasia harus diberikan melalui environment/secret manager; jangan mengandalkan nilai contoh di source atau compose.
+
+`backend/database.py` mengelola SQLAlchemy engine, connection pool, `SessionLocal`, dependency `get_db()`, dan `init_db()`. Pada startup, `init_db()` membuat tabel yang belum tersedia dan menjalankan migrasi kompatibilitas tertentu. Database tetap menjadi sumber kebenaran bersama bagi aplikasi Python dan Go. Backend Go secara eksplisit tidak melakukan migrasi schema otomatis.
+
+Migrasi kompatibilitas yang tampak dalam source mencakup kolom legacy invoice kendaraan, arah dan relasi mutasi kas, urutan detail PO/invoice, enum role, informasi pembelian PO otomatis, supplier per baris PO, serta penyesuaian tanggal hutang/estimasi PO. Perubahan skema produksi sebaiknya tetap diaudit dan dicadangkan terlebih dahulu.
+
+### 3.3 Autentikasi dan otorisasi
+
+`backend/auth.py` menyediakan:
+
+- Hash dan verifikasi password bcrypt.
+- Pembuatan dan decoding JWT.
+- Dependency untuk memperoleh pengguna aktif dari token Bearer.
+- Dependency pemeriksaan role dan aturan akses khusus beberapa role.
+- Helper role seperti admin, finance, akuntan/operator.
+
+Role yang digunakan model mencakup `super_admin`, `admin`, `admin_koperasi`, `auditor`, `finance`, `akuntan`, `operator`, dan `dapur`. Batas akses tidak hanya ditentukan menu frontend: backend menerapkan aturan akses pada request untuk role tertentu. Sidebar frontend adalah pengaturan visibilitas UX, bukan pengganti otorisasi server.
+
+Endpoint autentikasi di `/api/auth`:
+
+- `POST /login`
+- `GET /me`
+- `GET /users`
+- `POST /users`
+- `PUT /users/{user_id}`
+- `DELETE /users/{user_id}`
+
+### 3.4 Peta router dan fungsi bisnis
+
+Semua router di bawah didaftarkan oleh `backend/main.py`. Prefix endpoint ditulis lengkap:
+
+| Prefix | File router | Fungsi/modul |
+|---|---|---|
+| `/api/dapur` | `routers/dapur.py` | CRUD dapur/unit operasional. |
+| `/api/master` | `routers/master.py` | Master item dan master harga; operasi batch/bulk juga tersedia. |
+| `/api/po` | `routers/po.py` | Daftar dan detail PO, pembuatan/perubahan, approval, detail baris, rekomendasi, sinkronisasi harga, health/budget, bukti penerimaan supplier, dan PDF marketlist/rekap. |
+| `/api/realisasi` | `routers/realisasi.py` | Realisasi PO, detail realisasi, submit, approve/reject, generate invoice, dan pemindahan jadwal. |
+| `/api/invoice` | `routers/invoice.py` | Invoice dari PO, detail dan urutan item, status bayar, margin, rekap/tracking, unduhan PDF. |
+| `/api/invoice-kendaraan` | `routers/invoice_kendaraan.py` | Invoice kendaraan beserta detail, status pembayaran, dan PDF. |
+| `/api/surat-jalan` | `routers/other.py` (`sj_router`) | Pembuatan surat jalan dari PO, informasi penerimaan, dan unduhan. |
+| `/api/rab` | `routers/other.py` (`rab_router`) | Pengelolaan RAB (Rencana Anggaran Biaya). |
+| `/api/dashboard` | `routers/other.py` (`dashboard_router`) | Ringkasan dashboard, PO per dapur, dan tren bulanan. |
+| `/api/jadwal-pm` | `routers/jadwal_pm.py` | Jadwal PM, input tunggal/bulk, pemeriksaan pagu dan ringkasan mingguan. |
+| `/api/rekap` | `routers/rekap.py` | Rekap mingguan, preview, generate/download invoice, dan penghapusan rekap. |
+| `/api/supplier` | `routers/supplier.py` | Data supplier, impor Excel, dan ringkasan hutang supplier. |
+| `/api/hutang` | `routers/hutang_piutang.py` (`hutang_router`) | Hutang supplier, ringkasan, pencatatan pembayaran, bukti pembayaran, dan penghapusan. |
+| `/api/piutang` | `routers/hutang_piutang.py` (`piutang_router`) | Piutang dapur, ringkasan, dan pencatatan pembayaran. |
+| `/api/operasional` | `routers/hutang_piutang.py` (`operasional_router`) | Biaya operasional/overhead: baca, tambah, ubah, dan hapus. |
+| `/api/rekap-pembelanjaan` | `routers/rekap_pembelanjaan.py` | Rekap belanja otomatis/manual, detail, pencatatan hutang, PDF. |
+| `/api/laporan` | `routers/laporan.py` | Laporan pembelanjaan, per grup, margin, operasional, hutang-piutang, laba-rugi, ringkasan, dan RAB mingguan akuntan. |
+| `/api/tren-harga` | `routers/tren_harga.py` | Riwayat dan dashboard harga, HET, impor Excel, forecast, serta harga item tunggal/batch. |
+| `/api/config` | `routers/config.py` | Baca dan ubah konfigurasi sistem yang tersimpan di database. |
+| `/api/belanja` | `routers/belanja.py` | Transaksi pembelian, pencocokan item ke PO, alokasi ke PO, pembayaran, ringkasan harian, dan konsolidasi hutang. |
+| `/api/rekonsiliasi-kas` | `routers/rekonsiliasi_kas.py` | Impor mutasi bank/kas, auto-match, kandidat pencocokan, match/unmatch, dan ringkasan arus kas. |
+| `/api/reimbursement` | `routers/reimbursement.py` | Reimbursement dan unggah bukti. |
+| `/api` | `routers/database_backup.py` | Ekspor dan impor backup database melalui `/export` dan `/import`. |
+| `/api/analitik-dapur` | `routers/analitik_dapur.py` | Analisis dapur, overbudget, bahan baku, dan komparasi antar dapur. |
+| `/api/notifikasi` | `routers/notifikasi.py` | Daftar notifikasi, tandai satu dibaca, dan tandai semua dibaca. |
+
+Modul lain di `routers/`:
+
+- `routers/analitik_dapur.py.bak`: salinan/backup kode, bukan router yang didaftarkan.
+- `routers/database_backup.py`: fitur backup seperti dijelaskan di atas.
+- `routers/other.py`: mengelompokkan router surat jalan, RAB, dan dashboard.
+
+Daftar endpoint terperinci dan tipe request/response paling akurat dapat dilihat dari OpenAPI aplikasi di `/docs`; tabel ini merangkum cakupan domain, bukan kontrak lengkap setiap field dan aturan validasi.
+
+### 3.4.1 Purchase Order (PO) secara rinci
+
+PO adalah dokumen rencana pengadaan untuk satu dapur pada tanggal tertentu. Pemodelan utamanya berada di `PurchaseOrder` dan `PODetail` (`backend/models.py`); kontrak input/output di `POCreate`, `POUpdate`, `PODetailCreate`, `PODetailUpdate`, dan `POOut` (`backend/schemas.py`).
+
+**Data PO dan detail**
+
+- Header PO menyimpan nomor unik, dapur, tanggal PO/tanggal kirim, status, jenis PO, total, informasi jumlah penerima manfaat (PM) kecil/besar dan pagunya, catatan, pembuat, serta pihak/waktu approval.
+- Jenis PO `bahan_baku` terikat pada perhitungan pagu; `ops` adalah PO operasional yang dikecualikan dari validasi pagu mingguan pada pembuatan PO.
+- Baris PO mengacu pada item master bila sudah dipetakan, tetapi dapat mempertahankan `nama_item_raw` dan `item_id` kosong untuk item yang belum dipetakan. Baris juga menyimpan supplier (opsional), urutan tampilan, qty, satuan, harga beli (`harga_satuan`), harga jual, subtotal, dan catatan.
+- `total_nilai` PO digunakan sebagai nilai tagihan/harga jual dalam beberapa proses sinkronisasi; `subtotal` baris pada proses pembuatan awal dihitung dari qty × harga beli. Setelah sinkronisasi belanja, total PO dihitung ulang dari qty × harga jual. Karena itu nilai PO dan nilai pembelian aktual bukan konsep yang sama.
+- Nomor PO dibuat dengan helper penomoran di `routers/po.py`; aplikasi juga menolak nomor duplikat.
+
+**Siklus status dan aturan edit**
+
+Status yang didefinisikan model: `draft`, `approved`, `delivered`, `invoiced`, `cancelled`.
+
+1. PO dibuat dalam kondisi `draft`. Untuk `bahan_baku`, tanggal dan dapur harus memiliki Jadwal PM; sistem juga memeriksa limit pagu mingguan sebelum menerima total PO. Akun operator/akuntan dibatasi pada dapurnya sendiri.
+2. Baris baru hanya dapat ditambahkan saat PO draft; penghapusan baris juga mensyaratkan PO draft. Pengubahan baris dan pengurutan menolak PO cancelled, tetapi implementasi endpoint-nya tidak secara konsisten membatasi keduanya ke draft. Pengubahan detail dapat memperbarui harga master dan invoice draft terkait. Menambah item dapat membuat/mencari item manual dan menggunakan harga master aktif sebagai fallback harga jual.
+3. Approval hanya dapat dilakukan admin/super-admin dan hanya dari `draft`. Harga jual disinkronkan dari Master Harga, kemudian sistem memastikan supplier dan harga beli cukup jelas untuk seluruh qty yang belum dialokasikan. Jika belum jelas, approval ditolak dengan konflik yang menjelaskan item yang harus dibereskan.
+4. Saat approval, layanan hutang supplier membuat transaksi belanja dan hutang **estimasi** per supplier untuk sisa qty yang belum punya alokasi. Estimasi ini masih berstatus draft dan menunggu konfirmasi nota aktual.
+5. Setelah approval, header PO tidak lagi dapat diedit melalui endpoint update header. Penerimaan aktual, surat jalan, realisasi, dan invoice dikelola lewat endpoint terkait. Catatan implementasi: kebijakan endpoint detail tidak sepenuhnya seragam—tambah/hapus mensyaratkan draft, sedangkan update/reorder hanya mengecualikan PO cancelled. Karena perubahan ini berpengaruh ke harga dan dokumen terkait, operasional sebaiknya memperlakukan PO approved sebagai terkunci kecuali melalui alur koreksi yang memang diizinkan.
+6. Menghapus PO draft umumnya membatalkan (status menjadi `cancelled`); PO yang sudah cancelled dapat dihapus permanen. PO approved memerlukan parameter `permanent=true` dan hanya dapat dihapus bila belum memiliki invoice/surat jalan/realisasi, pembelian/nota aktual, pembayaran hutang, atau rekonsiliasi kas yang mengunci riwayat. Penghapusan detail PO juga dikunci setelah PO bukan draft.
+
+**Endpoint PO**
+
+| Method dan path | Fungsi |
+|---|---|
+| `GET /api/po/` | Daftar berhalaman; filter dapat mencakup dapur, status, tanggal, jenis PO, pencarian nomor. Operator/akuntan dibatasi ke dapur yang terpasang di akun. |
+| `POST /api/po/` | Buat header dan detail PO sekaligus; validasi dapur, jadwal PM (selain ops), nomor duplikat, supplier aktif, serta pagu mingguan. |
+| `GET /api/po/{po_id}` | Ambil detail PO. |
+| `PUT /api/po/{po_id}` | Ubah metadata PO draft. |
+| `POST /api/po/{po_id}/approve` | Approval; validasi supplier/harga, membuat pembelian estimasi/hutang supplier, lalu menyimpan approver dan waktu approval. |
+| `POST /api/po/{po_id}/details`, `PUT /api/po/details/{detail_id}`, `DELETE /api/po/details/{detail_id}` | Tambah/hapus mensyaratkan draft; update menolak PO cancelled tetapi tidak secara eksplisit mensyaratkan draft. Update menghitung ulang subtotal, dapat menyinkronkan Master Harga dan invoice draft. |
+| `PUT /api/po/{po_id}/details/reorder` | Simpan urutan baru untuk PO non-cancelled; ID yang dikirim harus persis seluruh detail PO, tanpa hilang/duplikat. |
+| `GET /api/po/verify-jadwal/{dapur_id}/{tanggal_po}` | Periksa ketersediaan jadwal PO. |
+| `GET /api/po/budget-breakdown/{dapur_id}` | Rincian alokasi/pagu dapur. |
+| `POST /api/po/recommendations` | Rekomendasi qty berdasarkan Jadwal PM dan histori transaksi belanja aktual hingga 365 hari; memperhitungkan porsi kecil/besar dan membatasi rekomendasi dengan sisa pagu mingguan. Output menyertakan sumber prediksi/jumlah observasi. |
+| `GET /api/po/supplier-recommendations` | Rekomendasi supplier item untuk dapur/tanggal berdasarkan layanan rekomendasi supplier. |
+| `GET /api/po/{po_id}/belanja-status` | Qty rencana, qty teralokasi, sisa dan persentase pembelian per baris. |
+| `GET /api/po/health`, `GET /api/po/{po_id}/health` | Pemeriksaan konsistensi pembelian, invoice, piutang, dan alokasi terhadap PO. |
+| `POST /api/po/{po_id}/sync-harga`, `POST /api/po/sync-all-harga` | Sinkronisasi harga jual PO dari Master Harga. |
+| `GET /api/po/{po_id}/supplier-receipts` | Lihat transaksi estimasi/nota per supplier dan item yang belum terselesaikan. |
+| `POST /api/po/{po_id}/supplier-mappings` | Petakan supplier item; PO harus draft, supplier aktif, dan item sudah dapat dikenali di master. Pemetaan disimpan per dapur-item. |
+| `POST /api/po/{po_id}/supplier-receipts` | Konfirmasi nota supplier terhadap estimasi; mengubah transaksi/hutang ke angka aktual dan memicu sinkronisasi harga. PO harus approved/delivered/invoiced. |
+| `POST /api/po/{po_id}/supplier-receipts/partial`, `POST /api/po/{po_id}/supplier-receipts/final` | Simpan nota sebagian atau final secara terpisah per supplier; tanggal belanja mengikuti tanggal nota, sedangkan jatuh tempo mengikuti terms supplier. Keputusan qty kurang dapat berupa batal, menyusul, atau pindah ke PO draft. |
+| `GET /api/po/pending-receipts` | Daftar PO approved dengan supplier yang belum final, termasuk umur nota dan nilai estimasi; filter dapur/tanggal tersedia. |
+| `POST /api/po/price-impact/apply` | Admin/super-admin menerapkan harga beli aktual ke PO berikutnya yang dipilih, hanya untuk baris yang masih terbuka; hutang estimasi dihitung ulang dan perubahan diaudit. |
+| `POST /api/po/{po_id}/sync-sales-prices` | Admin/super-admin secara eksplisit menyinkronkan harga jual item terpilih dari Master Harga; tidak dijalankan otomatis dari harga beli. |
+| `GET /api/po/marketlist/pdf`, `GET /api/po/rekap/pdf`, `POST /api/po/bulk-pdf` | Membuat/unduh marketlist atau rekap PDF PO. |
+| `DELETE /api/po/{po_id}?permanent={true\|false}` | Batalkan atau hapus permanen dengan pemeriksaan dependensi transaksi. |
+
+**Konfirmasi supplier setelah approval**
+
+- Supplier baris PO dapat berasal dari pilihan langsung pada detail, pemetaan dapur-item, atau supplier yang diketahui dari Master Harga. Baris/item/harga yang belum dapat ditentukan menghalangi approval agar estimasi pembelian dan hutang tidak dibuat dengan data yang tidak lengkap.
+- Transaksi estimasi otomatis memakai tanggal PO, qty sisa, supplier, harga beli yang tersedia, serta terms pembayaran supplier untuk tanggal jatuh tempo. Transaksi ini ditandai melalui `auto_po_id` dan belum dianggap nota aktual sebelum `receipt_confirmed_at` terisi.
+- Konfirmasi mencakup seluruh baris PO yang ditangani supplier. Baris yang tidak diterima harus tetap dikirim dengan qty nol; item tambahan di luar rencana boleh dicatat dengan nama. Sistem memisahkan qty yang masih masuk rencana ke `BelanjaPOAlokasi` dan kelebihan/item tambahan ke `BelanjaPOTambahan`.
+- Penerimaan dapat disimpan sebagian berkali-kali, dan status/waktu nota setiap supplier berdiri sendiri. Qty nota adalah tambahan penerimaan pada catatan tersebut; qty kurang dapat difinalisasi/batal, dibiarkan menyusul, atau dipindah ke PO draft. Baris alokasi lama tetap disimpan sebagai histori.
+- Konfirmasi memperbarui tanggal belanja ke tanggal nota, nomor nota, total aktual, waktu/status penerimaan, serta jumlah/sisa/status hutang berdasarkan terms supplier. Nilai nota yang lebih kecil dari pembayaran hutang yang sudah tercatat ditolak untuk mencegah kelebihan bayar tak tertangani.
+- Stepper di detail PO menunjukkan pagu, status draft/approved, progres konfirmasi supplier, dan invoice. Widget dashboard serta badge navigasi menampilkan nota tertunda.
+- Harga beli aktual dapat menghasilkan daftar PO draft/approved berikutnya pada dapur dan supplier yang sama. Hanya PO yang belum dikonfirmasi dapat dipilih untuk propagasi; `PerubahanHargaLog` menyimpan harga lama/baru, nota/transaksi sumber, PO, dan pengguna. Harga jual tidak pernah berubah otomatis. Peringatan margin memakai konfigurasi `margin_min_persen` (default 15%); sinkronisasi jual dari Master Harga adalah aksi manual admin.
+- Invoice dapat dibuat ketika ada supplier tertunda hanya melalui persetujuan eksplisit `allow_pending_receipts`; sistem memberi peringatan jumlah supplier yang belum konfirmasi. Invoice draft diselaraskan dengan penerimaan susulan, sedangkan invoice paid tidak disentuh.
+
+**Frontend PO**
+
+- `/po` menampilkan daftar/status, filter dan unduhan rekap/marketlist; `/po/[id]` menampilkan stepper, progres nota per supplier, input nota sebagian/final, keputusan qty kurang, dan dialog dampak perubahan harga.
+- `/po/create` membuat PO manual, memilih item/supplier, menampilkan data harga dan rekomendasi, serta mengirim request pembuatan PO. Pagu mingguan/Jadwal PM ditampilkan live bersama nilai sisa setelah keranjang PO; sistem memberi peringatan sebelum submit bila pagu terlampaui.
+- `/po/import` memproses input tabel menjadi PO berdasarkan tanggal/dapur dan mengecek jadwal sebelum membuat PO.
+- **Alur transaksi belanja dari PO ada di halaman detail `/po/[id]`**: buka PO approved, masuk ke **Nota & Penerimaan**, lalu masukkan nota per supplier. Nota dapat dicatat bertahap pada tanggal berbeda; input default mengikuti rencana/sisa PO, dan keputusan qty kurang serta propagasi harga ditangani dalam alur yang sama. Estimasi transaksi dan hutang dibuat saat approval PO—bukan melalui tombol create transaksi pada daftar `/po`.
+- Gunakan **`/belanja/create`** sebagai jalur sekunder untuk pembelian gabungan lintas PO. Mode **Pilih PO dulu** dapat mengisi item/supplier dan alokasi otomatis dari PO draft terpilih. Untuk satu PO approved, input nota tetap dilakukan dari halaman detail PO agar tidak membuat alokasi ganda.
+- API frontend terpusat di `poApi` pada `frontend/lib/api.js`; komponen halaman memakai endpoint di atas, bukan mengakses database langsung.
+
+### 3.4.2 Transaksi Belanja secara rinci
+
+Transaksi belanja merekam **pembelian aktual dari supplier**, tidak sekadar rencana PO. Entitas header `TransaksiBelanja` dapat memiliki banyak `TransaksiBelanjDetail`; satu baris belanja dapat dialokasikan ke lebih dari satu detail PO.
+
+**Struktur relasi pembelian**
+
+```text
+TransaksiBelanja
+  └── TransaksiBelanjDetail (item aktual, qty, harga beli, subtotal)
+        ├── BelanjaPOAlokasi (bagian qty yang memenuhi PODetail tertentu)
+        └── BelanjaPOTambahan (bagian pembelian tambahan yang tetap dikaitkan ke PO)
+```
+
+- Header menyimpan nomor/tanggal, supplier ID atau nama supplier, total transaksi, status (`draft`, `sebagian`, `lunas`), catatan, pembuat, referensi hutang, dan referensi PO otomatis/nota.
+- Detail mencatat item master (opsional), nama item, satuan, qty aktual, harga beli aktual, dan subtotal.
+- `BelanjaPOAlokasi` menghubungkan baris transaksi ke `po_id` dan `po_detail_id` serta menyimpan qty/harga/subtotal alokasi. `BelanjaPOTambahan` dipakai untuk barang tambahan yang bersumber dari PO tetapi bukan qty yang direncanakan pada satu baris PO.
+- Satu form belanja bisa berisi beberapa supplier. Backend mengelompokkan detail berdasarkan supplier efektif lalu membuat satu transaksi terpisah per supplier; respons pembuatan menyertakan daftar transaksi hasil pemecahan.
+- Penomoran transaksi menggunakan helper `BLJ/tahun/bulan/urutan`; hutang otomatis memakai pola `HT/tahun/bulan/urutan`.
+
+**Validasi alokasi**
+
+Saat membuat atau mengedit transaksi, backend mengecek bahwa qty beli positif, harga tidak negatif, qty alokasi tiap baris positif, dan **jumlah alokasi harus sama persis dengan qty beli**. Dengan demikian setiap unit pembelian harus ditautkan ke baris PO rencana atau dicatat sebagai pembelian tambahan yang terkait PO; pembelian bebas tanpa alokasi bukan jalur normal endpoint ini.
+
+Untuk alokasi baris PO, sistem juga memvalidasi bahwa:
+
+- PO dan detail PO ada, ID PO cocok dengan PO pemilik baris, serta PO tidak cancelled.
+- Item transaksi (bila memiliki `item_id`) cocok dengan item baris PO bila keduanya sudah dipetakan.
+- Detail PO tidak dialokasikan ke dua PO berbeda.
+- Total qty yang diminta tidak melebihi qty PO yang masih tersisa setelah memperhitungkan alokasi transaksi lain. Saat edit, alokasi transaksi yang sedang diedit dikecualikan dari hitungan existing.
+- Baris PO dikunci saat validasi dengan `FOR UPDATE` untuk mengurangi risiko dua request bersamaan memakai sisa qty yang sama.
+
+**Perubahan harga dan sinkronisasi**
+
+`sync_po_and_invoice_from_belanja()` adalah jalur sinkronisasi utama setelah transaksi dibuat, diedit, dihapus, atau nota estimasi dikonfirmasi. Ia menerima daftar PO terdampak dan:
+
+1. Menghitung harga beli aktual rata-rata tertimbang per baris PO dari jumlah subtotal alokasi dibagi jumlah qty alokasi.
+2. Memperbarui harga beli baris PO. Harga jual tidak diganti dengan biaya aktual; harga jual yang ada dipertahankan, dengan fallback ke Master Harga aktif atau harga beli jika belum tersedia.
+3. Menghitung ulang nilai PO dari qty × harga jual.
+4. Memperbarui harga beli aktif di Master Harga sesuai pembelian aktual, tanpa otomatis mengganti harga jual manual.
+5. Memperbarui harga beli pada detail invoice terkait. Invoice yang sudah `paid` tidak disentuh; invoice resmi non-draft hanya menerima pembaruan harga beli internal, sedangkan invoice draft dapat menerima pembaruan harga jual/subtotal bila belum memiliki harga jual yang ditetapkan.
+6. Menyelaraskan harga dan subtotal pada detail realisasi, beserta invoice draft yang terkait realisasi.
+
+Penghitungan riwayat rekomendasi PO dan health membedakan transaksi estimasi otomatis yang belum dikonfirmasi dari transaksi aktual. Progress endpoint `belanja-status` pada PO menghitung alokasi yang tersimpan; untuk membaca kualitas/konsistensi data lebih luas gunakan endpoint health.
+
+Invoice draft dapat dibuat sebelum semua nota masuk hanya setelah pengguna menyetujui peringatan `X supplier belum konfirmasi`. Nota susulan menyelaraskan draft secara otomatis; invoice paid tidak diperbarui.
+
+**Hutang dan status pembayaran**
+
+- `POST /api/belanja/` menerima tanggal, supplier umum/opsional, catatan, status lunas, dan array detail beserta alokasi. Bila `is_lunas=false` dan supplier tersedia, backend membuat `HutangSupplier` otomatis dengan jatuh tempo default tiga hari setelah tanggal belanja.
+- `POST /api/belanja/{id}/bayar` menandai transaksi lunas dan, jika terkait hutang, mencatat pelunasan sisa hutang ke `PembayaranHutang`.
+- Mengedit belanja menghitung ulang detail/total/alokasi dan menyelaraskan hutang: perubahan status ke lunas melunasi sisa hutang; tetap belum lunas memperbarui jumlah dan sisa, selama total baru tidak lebih kecil daripada jumlah yang sudah dibayar.
+- Menghapus belanja juga menghapus catatan hutang dan pembayaran turunannya bila ada, menghapus alokasi, lalu menyelaraskan ulang PO/invoice terkait. Karena penghapusan bersifat korektif dan berdampak ke rekonsiliasi serta laporan, gunakan dengan hati-hati.
+- Sinkronisasi startup menyelaraskan hutang yang terkait transaksi belanja sudah lunas.
+- `/api/belanja/konsolidasi-hutang` menyediakan operasi konsolidasi hutang supplier.
+
+**Endpoint belanja**
+
+| Method dan path | Fungsi |
+|---|---|
+| `GET /api/belanja/` | Daftar transaksi dengan parameter filter/paging yang disediakan router. |
+| `GET /api/belanja/{transaksi_id}` | Detail transaksi termasuk baris dan informasi alokasi. |
+| `POST /api/belanja/` | Buat transaksi; dapat memecah satu payload ke beberapa transaksi berdasarkan supplier. |
+| `PUT /api/belanja/{transaksi_id}` | Ganti detail/alokasi dan hitung ulang total, harga terkait, serta hutang. |
+| `DELETE /api/belanja/{transaksi_id}` | Hapus transaksi, turunan hutang/pembayaran, dan sinkronkan PO terdampak. |
+| `POST /api/belanja/{transaksi_id}/bayar` | Tandai lunas dan catat pembayaran hutang otomatis bila ada. |
+| `GET /api/belanja/summary-harian` | Ringkasan pembelanjaan per hari. |
+| `GET /api/belanja/match-po/{item_id}` | Cari baris PO berisi item dan qty tersisa, opsional berdasarkan tanggal/dapur/jenis PO. |
+| `GET /api/belanja/match-po-by-name` | Pencarian item melalui nama master maupun nama mentah baris PO. |
+| `GET /api/belanja/available-pos` | Daftar PO non-cancelled untuk dipilih saat belanja. |
+| `GET /api/belanja/invoice-items` | Ambil item invoice non-draft/non-cancelled dari PO aktif untuk fitur impor item dari invoice. |
+| `POST /api/belanja/konsolidasi-hutang` | Konsolidasi hutang supplier. |
+
+Endpoint pencarian/match dan CRUD belanja menggunakan dependency admin pada router (yang mencakup role yang diizinkan helper tersebut); batas role tambahan juga dipengaruhi middleware/dependency autentikasi backend.
+
+**Frontend belanja dan keterkaitan kas**
+
+- `/belanja/create` adalah jalur sekunder untuk transaksi gabungan lintas PO. Banner mengarahkan pembelian satu PO ke halaman PO; mode **Pilih PO dulu** mem-prefill baris, supplier, qty tersisa, dan alokasi untuk PO draft. Form gabungan tetap mendukung pencarian PO berdasarkan item/nama dan import item invoice.
+- `/belanja/[id]` menampilkan detail/alokasi transaksi dan aksi pembayaran sesuai status/role.
+- `/belanja/edit/[id]` memungkinkan koreksi baris dan pembagian qty ke PO.
+- `rekonsiliasi_kas.py` tidak berada di router belanja, tetapi menghubungkan transaksi belanja dengan mutasi kas melalui pencocokan bank; relasi ini ikut menjadi proteksi penghapusan PO tertentu.
+
+### 3.4.3 Invoice secara rinci
+
+Invoice adalah dokumen tagihan kepada dapur, dapat diturunkan dari PO atau dari realisasi PO. Invoice umum (`Invoice`/`InvoiceDetail`) **berbeda** dengan `InvoiceKendaraan`, yang merupakan modul tagihan kendaraan tersendiri.
+
+**Data dan perhitungan**
+
+- Header invoice menyimpan nomor unik, referensi opsional ke PO dan/atau realisasi, dapur, tanggal invoice, jatuh tempo, subtotal/total, status, path PDF, catatan, flag `is_draft`, pembuat, dan waktu pelunasan.
+- Detail menyimpan referensi opsional ke detail PO, urutan, nama/satuan item, qty tagihan, qty referensi PO/realisasi, harga beli, harga jual, dan subtotal.
+- Subtotal detail = qty × harga jual; total invoice adalah penjumlahan subtotal dan pada implementasi ini tidak menambahkan pajak.
+- `is_draft=true` berarti draft/penawaran harga; ini flag terpisah dari enum status (`unpaid`, `paid`, `cancelled`). Jangan menyamakan “draft invoice” dengan status transaksi belanja `draft`.
+- Margin nominal per item = (qty × harga jual) − (qty × harga beli). Persentase margin dihitung terhadap harga beli; jika harga beli nol, nilai persentase dikembalikan nol/tidak tersedia sesuai endpoint.
+
+**Pembuatan invoice dari PO**
+
+`POST /api/invoice/generate/{po_id}`:
+
+1. Membutuhkan role finance/admin/super-admin.
+2. Memastikan PO berstatus `approved` atau `delivered`; PO lain ditolak.
+3. Menolak pembuatan jika sudah ada invoice non-cancelled untuk PO yang sama.
+4. Menjalankan sinkronisasi dari alokasi belanja agar biaya aktual/harga PO yang tersedia digunakan.
+5. Membuat nomor `INV/tahun/bulan/urutan`, tanggal jatuh tempo dari payload atau default satu hari setelah tanggal invoice.
+6. Membuat satu detail invoice untuk tiap detail PO dengan qty PO, harga beli dan jual PO, lalu menghitung total.
+7. Mengubah status PO menjadi `invoiced`, menyimpan invoice, dan menghasilkan PDF.
+
+Invoice dari realisasi dibuat melalui `POST /api/realisasi/{realisasi_id}/generate-invoice` di `routers/realisasi.py`; detail invoice menggunakan data qty realisasi, bukan sekadar qty rencana PO. Invoice yang merujuk realisasi tetap memakai model `Invoice`/`InvoiceDetail`.
+
+**Perubahan, pembayaran, dan penghapusan**
+
+- Header dapat diperbarui lewat `PUT /api/invoice/{invoice_id}` untuk metadata/status yang didukung schema; invoice paid tidak dapat diedit. Perubahan tanggal, jatuh tempo, atau catatan menyebabkan PDF dibuat ulang.
+- Item dapat ditambah/ubah/hapus dan diurutkan selama invoice belum paid. Perubahan detail memperbarui total dan meregenerasi PDF. Detail ber-`po_detail_id` dapat turut menyinkronkan harga pada PO dan Master Harga.
+- `PUT /api/invoice/{invoice_id}/paid` menandai status `paid` dan mengisi `paid_at`; endpoint ini tidak menerima nominal/metode pembayaran. Pencatatan penerimaan/piutang adalah alur modul piutang yang terpisah.
+- Invoice paid tidak dapat dihapus. Invoice yang belum paid dapat dihapus tanpa menghapus PO sumber; file PDF yang terkait juga diupayakan untuk dihapus.
+- PO yang statusnya `invoiced` terkait erat dengan invoice, tetapi endpoint delete PO tetap menerapkan perlindungan terhadap record turunan.
+
+**Endpoint invoice**
+
+| Method dan path | Fungsi |
+|---|---|
+| `GET /api/invoice/` | Daftar berhalaman; filter dapur, status, rentang tanggal, jenis PO, dan nomor. Respons juga berisi ringkasan total, unpaid, nilai beli/jual, dan margin. |
+| `GET /api/invoice/{invoice_id}` | Detail invoice; operator/akuntan dibatasi ke dapur akun. |
+| `POST /api/invoice/generate/{po_id}` | Buat invoice dari PO approved/delivered dan ubah PO ke invoiced. |
+| `POST /api/realisasi/{realisasi_id}/generate-invoice` | Buat invoice dari realisasi yang disetujui (endpoint milik router realisasi). |
+| `PUT /api/invoice/{invoice_id}` | Ubah metadata invoice yang diperbolehkan; invoice paid terkunci. |
+| `PUT /api/invoice/{invoice_id}/paid` | Tandai invoice lunas. |
+| `POST /api/invoice/{invoice_id}/details` | Tambah baris invoice. |
+| `PUT /api/invoice/details/{detail_id}` | Ubah item/qty/harga; hitung ulang total dan sinkronkan harga terkait bila ada referensi PO. |
+| `DELETE /api/invoice/details/{detail_id}` | Hapus item dan hitung ulang total. |
+| `PUT /api/invoice/{invoice_id}/details/reorder` | Ubah urutan detail; daftar ID harus sama persis dengan isi invoice. |
+| `GET /api/invoice/{invoice_id}/margin` | Rincian harga beli/jual dan margin per item/total; role finance/admin/super-admin. |
+| `GET /api/invoice/{invoice_id}/download` | Generate ulang dan unduh PDF invoice standar. |
+| `GET /api/invoice/{invoice_id}/download-with-margin` | PDF internal dengan rincian harga beli/jual/margin; role admin/super-admin. |
+| `GET /api/invoice/recap` | Rekap agregat item invoice dalam rentang tanggal/dapur; tidak menyertakan draft/cancelled. |
+| `GET /api/invoice/tracking-belanja` | Membandingkan qty/nilai invoice dengan alokasi transaksi belanja dalam rentang tanggal. |
+| `DELETE /api/invoice/{invoice_id}` | Hapus invoice non-paid, tetapi tidak menghapus PO sumber. |
+
+PDF standar dihasilkan oleh `services/invoice_generator.py`, mencakup identitas perusahaan/dapur, nomor dan tanggal, status/jatuh tempo, tabel item, subtotal/total, catatan, serta elemen dokumen. Generator juga memiliki varian PDF margin dan invoice kendaraan. Endpoint download menjalankan generate ulang supaya template terbaru diterapkan.
+
+**Frontend invoice**
+
+- `/invoice` menampilkan daftar, status, ringkasan margin, unduhan PDF, serta akses ke tampilan margin sesuai role.
+- `/invoice/[id]` menampilkan dan mengedit detail invoice, menghitung ulang ringkasan harga beli/jual/margin, serta menyediakan aksi tandai lunas/hapus sesuai izin.
+- `/invoice/rekap` menampilkan rekap item dan tracking transaksi belanja dibanding invoice.
+- `invoiceApi` di `frontend/lib/api.js` membungkus operasi list/get/generate/edit/detail/reorder/paid/download/margin/rekap/tracking.
+
+### 3.5 Model data dan schema API
+
+`backend/models.py` berisi ORM SQLAlchemy dan enum status. Entitas utama:
+
+- **Akun dan struktur**: `User`, `Dapur`, `Notification`.
+- **Katalog**: `MasterItem`, `MasterHarga`, `DapurItemSupplier`.
+- **Pengadaan**: `PurchaseOrder`, `PODetail`, `JadwalPM`, `PORealisasi`, `PORealisasiDetail`.
+- **Dokumen**: `Invoice`, `InvoiceDetail`, `InvoiceKendaraan`, `InvoiceKendaraanDetail`, `SuratJalan`, `SuratJalanDetail`, `RAB`, `RABDetail`, `RekapMinggu`, `RekapMingguDetail`.
+- **Supplier dan kewajiban**: `Supplier`, `HutangSupplier`, `PembayaranHutang`, `PiutangDapur`, `Reimbursement`.
+- **Pembelian dan kas**: `TransaksiBelanja`, `TransaksiBelanjDetail`, `BelanjaPOAlokasi`, `BelanjaPOTambahan`, `MutasiKas`, `MutasiKasTransaksi`, `OperasionalCost`.
+- **Analitik dan konfigurasi**: `PriceHistory`, `HetCache`, `KonfigurasiSystem`, `RekapPembelanjaan`, `RekapPembeljanDetail`.
+
+Status dan kategori seperti status PO/invoice, jenis PO, status hutang/piutang, status belanja, kategori operasional, jenis porsi, sumber harga, dan tipe notifikasi didefinisikan sebagai enum di file model tersebut.
+
+`backend/schemas.py` berisi kontrak Pydantic untuk validasi masukan dan serialisasi keluaran: request login/user, dapur, jadwal/pagu, master item/harga, PO/detail/rekomendasi, realisasi, invoice, surat jalan, RAB, supplier, hutang/piutang, operasional, rekap, reimbursement, dashboard, dan pagination. Model schema API terpisah dari ORM agar bentuk request/response dapat dikendalikan.
+
+### 3.6 Service backend
+
+| File service | Fungsi |
+|---|---|
+| `services/excel_importer.py` | Normalisasi nama item, parsing nilai rupiah/tanggal, pemrosesan blok tanggal, pembersihan outlier IQR, impor histori harga dari Excel, dan pembacaan histori. |
+| `services/invoice_generator.py` | Format angka/tanggal serta pembuatan PDF invoice standar, invoice dengan margin, dan invoice kendaraan. |
+| `services/marketlist_generator.py` | Penyusunan PDF marketlist dari data PO/pembelian. |
+| `services/rekap_pembelanjaan_generator.py` | Pembuatan dokumen PDF rekap pembelanjaan. |
+| `services/sj_generator.py` | Pembuatan PDF surat jalan. |
+| `services/mutasi_kas.py` | Parsing data mutasi kas dari XLSX/PDF; normalisasi tanggal, waktu, nominal, deskripsi, dan kolom. |
+| `services/kepokmas_scraper.py` | Pengambilan harga komoditas/HET, pencocokan fuzzy nama komoditas, dan penggunaan cache HET. |
+| `services/price_service.py` | Logika layanan data harga. |
+| `services/tren_harga_service.py` | Pengolahan tren dan analitik harga. |
+| `services/po_recommender.py` | Logika rekomendasi item/kuantitas PO. |
+| `services/po_supplier_debt.py` | Logika terkait hutang supplier yang berhubungan dengan PO. |
+| `services/pdf_extractor.py` | Ekstraksi informasi dari dokumen PDF. |
+
+### 3.7 Script, data, dan test Python
+
+- `clean_db.py`, `fix_db.py`, `fix_empty_roles.py`, `fix_user_roles.py`: utilitas perbaikan/maintenance database; bukan endpoint aplikasi.
+- `migrate_*.py`, `scratch_migrate*.py`: script migrasi atau eksperimen migrasi terpisah. Tinjau isi dan target database sebelum menjalankannya.
+- `scratch_test*.py`: script pengujian/manual eksperimen, bukan suite test resmi.
+- `patch.py` di root: script patch lokal; tinjau source sebelum dipakai.
+- `Rekap Mei-Juni 2026.xlsx`: file data/spreadsheet, bukan modul program.
+- `tests/`: tes terarah untuk validasi belanja, penghapusan invoice/PO, mutasi kas, rekomendasi PO, histori rekomendasi, dan hutang supplier PO.
+- `generated/`: subdirektori hasil dokumen, antara lain `invoices`, `invoices_kendaraan`, `marketlist`, `rekap_pembelanjaan`, dan `surat_jalan`.
+- `uploads/`: area file masukan. Jangan menganggap file di direktori upload/generated sebagai source code.
+
+## 4. Frontend (Next.js)
+
+Frontend menggunakan Pages Router. `frontend/pages/` menentukan URL halaman, sedangkan komponen dan helper bersama berada di `components/` dan `lib/`.
+
+### 4.1 Halaman berdasarkan fitur
+
+| Area | Route UI | Kegunaan |
+|---|---|---|
+| Autentikasi dan utama | `/login`, `/` | Login, dashboard, widget nota supplier tertunda, dan badge pengingat. |
+| Master/struktur | `/dapur`, `/master-item`, `/master-harga`, `/users`, `/pengaturan` | Dapur, katalog item/harga, user, dan konfigurasi. |
+| Pengadaan | `/jadwal-pm`, `/jadwal-pm/weekly`, `/po`, `/po/create`, `/po/import`, `/po/[id]`, `/realisasi`, `/realisasi/create`, `/realisasi/[id]` | Jadwal/pagu, PO dengan panel pagu live dan stepper status, konfirmasi nota bertahap, keputusan qty kurang, propagasi harga, impor PO, dan realisasi. |
+| Pembelian | `/belanja`, `/belanja/create`, `/belanja/[id]`, `/belanja/edit/[id]`, `/rekap-pembelanjaan` | Transaksi belanja gabungan lintas PO; mode PO draft mengisi item/alokasi otomatis. Nota untuk satu PO approved dikelola di detail PO. |
+| Dokumen | `/invoice`, `/invoice/[id]`, `/invoice/rekap`, `/invoice-kendaraan`, `/surat-jalan`, `/surat-jalan/[id]`, `/rekap` | Invoice, kendaraan, surat jalan, dan rekap mingguan. |
+| Keuangan | `/hutang`, `/piutang`, `/operasional`, `/overhead`, `/pembayaran-supplier`, `/reimbursement`, `/rekonsiliasi-kas`, `/arus-kas` | Hutang-piutang, operasional, reimbursement, arus kas, rekonsiliasi. |
+| Laporan dan analitik | `/laporan`, `/laporan/laba-rugi`, `/laporan/margin`, `/laporan/rab-mingguan`, `/analitik-dapur`, `/harga-analitik`, `/harga-forecast` | Laporan keuangan, analitik dapur, tren dan forecast harga. |
+| Supplier | `/supplier` | Administrasi supplier. |
+
+Selain halaman aplikasi, terdapat route contoh bawaan `/api/hello` dan beberapa halaman/aset bawaan Next.js. Route contoh tersebut bukan API bisnis FastAPI.
+
+### Catatan migrasi dan backup produksi
+
+Perubahan penerimaan supplier, qty kurang, dan audit harga menggunakan migrasi aditif yang dijalankan melalui `init_db()`; kolom/tabel lama tidak dihapus. Sebelum deployment produksi, buat dan verifikasi backup database serta file invoice, uji pemulihan backup, lalu jalankan migrasi pada staging terlebih dahulu. Migrasi produksi dilakukan saat maintenance window dengan log dan ruang disk yang cukup. Jangan menghapus tabel histori/alokasi lama sebagai bagian dari pembaruan ini.
+
+### 4.2 Komponen dan library bersama
+
+- `components/Layout.jsx`: layout aplikasi, guard sederhana berbasis keberadaan token, header, responsivitas sidebar, notifikasi, serta helper tampilan seperti Rupiah, tanggal, badge status, dan modal konfirmasi.
+- `components/Sidebar.jsx`: navigasi fitur, menu yang disaring berdasarkan role pengguna, panduan visual alur Jadwal PM → PO → Nota → Invoice, badge nota tertunda, identitas pengguna, dan logout.
+- `components/NotificationBell.jsx`: antarmuka notifikasi.
+- `components/SupplierPicker.jsx`: pemilih supplier yang dapat digunakan ulang.
+- `components/WeekRangePicker.jsx`: pemilih rentang minggu.
+- `lib/api.js`: instance Axios; membaca `NEXT_PUBLIC_API_URL`, menambahkan token Bearer, menormalkan pesan error API, dan menghapus token serta mengarahkan ke login pada respons 401. File ini juga mengekspor helper API per domain.
+- `lib/useCurrentUser.js`: akses data pengguna yang sedang login.
+- `lib/weekRange.js`: helper perhitungan rentang minggu.
+- `pages/_app.js`, `pages/_document.js`: bootstrap aplikasi Next.js dan struktur dokumen HTML.
+- `styles/globals.css`, `styles/Home.module.css`: style global dan style halaman.
+
+Nilai default URL API frontend adalah `http://localhost:8000/api`; build deployment dapat mengisi `NEXT_PUBLIC_API_URL`. Di konfigurasi Docker, variabel tersebut diberikan pada build frontend.
+
+### 4.3 Dependensi frontend
+
+Dependensi runtime utama: Next.js, React, Axios, `date-fns`, dan Recharts. Script yang tersedia: `npm run dev`, `npm run build`, `npm start`, dan `npm run lint`.
+
+## 5. Backend Go
+
+`backend-go/` mendokumentasikan backend untuk migrasi bertahap dari FastAPI, menggunakan database MySQL yang sama tanpa migrasi schema otomatis.
+
+- `main.go`: membaca konfigurasi, membuka database, membangun handler, memasang CORS, dan memulai HTTP server.
+- `config.go`: konfigurasi dari environment (`DB_*`, `HTTP_PORT`, `SECRET_KEY`, `ACCESS_TOKEN_EXPIRE_HOURS`, `CORS_ORIGIN`).
+- `database.go`: koneksi `database/sql`, pool koneksi, ping awal, dan adaptor GORM.
+- `auth.go`: login bcrypt, penerbitan/verifikasi JWT, middleware autentikasi, lookup user, dan profil.
+- `handlers/po_handler.go`: endpoint baca PO dengan pagination dan preload detail.
+- `models/po.go`: model Go untuk `purchase_order` dan `po_detail`, beserta enum status dan jenis PO.
+- `README.md`: instruksi menjalankan layanan dan kompatibilitas JWT/password.
+
+Endpoint yang terdaftar dalam versi saat ini:
+
+- `GET /health` dan `GET /api/health`
+- `POST /api/auth/login`
+- `GET /api/auth/me` (JWT)
+- `GET /api/po` (JWT; pagination `page` dan `limit`)
+
+Port default Go adalah `8080`. Karena jalur ini masih terbatas, gunakan FastAPI untuk fitur bisnis yang belum dipindahkan.
+
+## 6. Gateway WhatsApp
+
+`wa-bot/index.js` membangun Express API pada port `3001`:
+
+- Membuat klien `whatsapp-web.js` dengan autentikasi lokal.
+- Menampilkan QR di log untuk memasangkan akun WhatsApp.
+- Menyimpan status siap/tidak siap dari event klien.
+- `POST /api/send`: menerima `number` dan `message`, menormalisasi nomor Indonesia berawalan `0` ke `62`, lalu mengirim pesan.
+- `GET /api/status`: melaporkan apakah klien siap.
+- Menangani event kegagalan autentikasi dan disconnect.
+
+`wa-bot/Dockerfile` memasang Chromium untuk Puppeteer. `package.json` menyatakan dependensi Express, CORS, QR terminal, dan `whatsapp-web.js`. Gateway ini bukan backend transaksi dan tidak memiliki akses database pada implementasi yang terlihat.
+
+## 7. Deployment dan jaringan
+
+`docker-compose.yml` mendefinisikan layanan:
+
+| Layanan | Port host | Keterangan |
+|---|---:|---|
+| `db` | internal Docker | MySQL 8, volume persisten `mysql_data`, health check. |
+| `backend` | `127.0.0.1:8000` | FastAPI, menunggu health check database, volume upload/generated. |
+| `frontend` | `127.0.0.1:3000` | Next.js production build. |
+| `wabot` | `127.0.0.1:3001` | Gateway WhatsApp. |
+
+Semua layanan berada dalam network Docker `kgrsn-network`. Volume persisten didefinisikan untuk database, upload backend, dan dokumen generated.
+
+Dockerfile:
+
+- `backend/Dockerfile`: Python 3.10, install `requirements.txt`, jalankan Uvicorn dengan worker dan proxy-header support.
+- `frontend/Dockerfile`: build multi-stage Next.js standalone dan start server di port 3000.
+- `wa-bot/Dockerfile`: Node 18 Alpine plus Chromium, start `index.js`.
+- `backend-go/Dockerfile`: build Go statis dan start binary di port 8080.
+
+`nginx.conf.example` memetakan domain frontend ke `127.0.0.1:3000` dan domain API ke `127.0.0.1:8000`; contoh API memperbesar batas body dan timeout untuk operasi impor/ekspor serta PDF.
+
+### Keamanan deployment
+
+- Jangan memakai password database, JWT secret, atau akun bootstrap default untuk publik.
+- Ganti kredensial contoh di `docker-compose.yml` dan pindahkan rahasia deployment ke environment/secret manager yang aman.
+- Batasi akses langsung ke port internal, pastikan TLS aktif pada reverse proxy, dan verifikasi CORS sesuai origin resmi.
+- Lindungi endpoint backup/import serta file upload dan generated dengan otorisasi dan kebijakan akses yang sesuai.
+- Backend Go harus menggunakan `SECRET_KEY` yang kompatibel dengan FastAPI bila kedua backend perlu memvalidasi token yang sama.
+- Jangan menaruh file `.env`, kredensial, data produksi, atau hasil dump database ke repository.
+
+## 8. Alur proses bisnis inti
+
+### Pengadaan sampai invoice
+
+1. Master item, master harga, dapur, jadwal PM, dan pagu disiapkan.
+2. PO dibuat manual, diimpor, atau dibantu rekomendasi; berisi detail item, kuantitas, harga, dapur, tanggal, dan jenis PO.
+3. PO dapat diperiksa terhadap jadwal/pagu lalu disetujui.
+4. Realisasi mencatat barang aktual dan dapat melalui proses submit/approval.
+5. Surat jalan dan invoice dapat dibuat dari PO atau realisasi; dokumen PDF disimpan di direktori generated.
+
+### Pembelian dan hutang
+
+1. Transaksi belanja dicatat dengan item, supplier, tanggal, dan bukti bila relevan.
+2. Item dapat dicocokkan terhadap PO dan dialokasikan; transaksi dapat memperbarui status pembelian PO/invoice melalui helper sinkronisasi.
+3. Pembayaran belanja dan konsolidasi hutang mencatat penyelesaian kewajiban supplier.
+4. Status hutang belanja tertentu disinkronkan saat startup aplikasi.
+
+### Kas dan pelaporan
+
+1. Mutasi kas/bank diimpor dari spreadsheet atau PDF.
+2. Sistem menyediakan kandidat pencocokan dan auto-match transaksi; pengguna dapat match/unmatch.
+3. Data transaksi, pembayaran, hutang/piutang, operasional dan PO menjadi sumber laporan keuangan, arus kas, margin, dan analitik dapur.
+
+### Harga
+
+Riwayat harga dapat diimpor dari Excel; layanan analitik mengolah histori, melakukan pencocokan item, menyajikan dashboard/forecast, dan menyediakan HET melalui scraper/cache yang tersedia.
+
+## 9. Pengujian dan pemeriksaan
+
+Tes backend yang tersedia berada di `backend/tests/` dan berfokus pada validasi pembelian, mutasi kas, penghapusan PO/invoice, rekomendasi PO, histori rekomendasi, serta hutang supplier.
+
+Jalankan tes Python dari direktori backend menggunakan interpreter/environment proyek, misalnya:
+
+```powershell
+cd backend
+python -m pytest tests
+```
+
+Periksa frontend dari direktori `frontend`:
+
+```powershell
+npm run lint
+npm run build
+```
+
+Untuk memeriksa kontrak API yang sedang berjalan, gunakan FastAPI `/docs`. Backend Go menyediakan `go.mod`; periksa paket yang diperlukan lalu jalankan `go test ./...` dari `backend-go` bila test Go ditambahkan/tersedia.
+
+## 10. Catatan pemeliharaan
+
+- Perbarui dokumentasi endpoint ketika router atau schema API berubah.
+- Perubahan database perlu kompatibel dengan data yang sudah ada; tinjau migrasi dan lakukan backup sebelum perubahan produksi.
+- Pastikan field ORM, schema Pydantic, payload frontend, dan model Go yang memetakan tabel tetap konsisten.
+- Jangan menjalankan script `fix_*`, `clean_db.py`, `migrate_*.py`, atau `scratch_*` pada database produksi tanpa meninjau isi, target koneksi, dan efeknya.
+- Direktori `backend/venv`, `frontend/node_modules`, `frontend/.next`, dan file hasil generate adalah dependency/build/output lokal, bukan source yang perlu didokumentasikan satu per satu.
