@@ -150,6 +150,15 @@ def _supplier_reference_counts(db: Session, supplier_ids: list[int]) -> dict[int
     return counts
 
 
+def _supplier_merge_integrity_detail(error: IntegrityError) -> str:
+    message = str(error.orig).lower()
+    if "uq_dapur_item_supplier_item" in message or "dapur_item_supplier.dapur_id" in message:
+        return "Pemetaan item pada dapur yang sama bentrok; pemetaan yang sudah ada dipertahankan."
+    if "uq_transaksi_auto_po_supplier" in message or "transaksi_belanja.auto_po_id" in message:
+        return "Ada transaksi otomatis ganda untuk PO dan supplier yang sama; transaksi terkait perlu diperiksa."
+    return "Database menolak penggabungan karena konflik data terkait. Penyebab teknis sudah dicatat di log server."
+
+
 def _merge_supplier_records(
     source_supplier_id: int,
     target_supplier_id: int,
@@ -202,6 +211,15 @@ def _merge_supplier_records(
                 target_transaction.catatan = "\n".join(
                     value for value in (target_transaction.catatan, note) if value
                 )
+            transaction_note = (
+                f"Transaksi {source_transaction.nomor_transaksi} digabung "
+                f"ke {target_transaction.nomor_transaksi}."
+            )
+            if source_transaction.catatan:
+                transaction_note = f"{transaction_note} {source_transaction.catatan}"
+            target_transaction.catatan = "\n".join(
+                value for value in (target_transaction.catatan, transaction_note) if value
+            )
 
             transaction_statuses = {
                 target_transaction.status,
@@ -254,6 +272,24 @@ def _merge_supplier_records(
                 {models.PerubahanHargaLog.sumber_transaksi_id: target_transaction.id},
                 synchronize_session=False,
             )
+            db.query(models.MutasiKas).filter(
+                models.MutasiKas.transaksi_belanja_id == source_transaction.id
+            ).update(
+                {models.MutasiKas.transaksi_belanja_id: target_transaction.id},
+                synchronize_session=False,
+            )
+            source_cash_links = db.query(models.MutasiKasTransaksi).filter(
+                models.MutasiKasTransaksi.transaksi_belanja_id == source_transaction.id
+            ).all()
+            for cash_link in source_cash_links:
+                target_cash_link = db.query(models.MutasiKasTransaksi).filter(
+                    models.MutasiKasTransaksi.mutasi_kas_id == cash_link.mutasi_kas_id,
+                    models.MutasiKasTransaksi.transaksi_belanja_id == target_transaction.id,
+                ).first()
+                if target_cash_link:
+                    db.delete(cash_link)
+                else:
+                    cash_link.transaksi_belanja_id = target_transaction.id
 
             debt_ids = {
                 debt_id for debt_id in (
@@ -376,7 +412,7 @@ def _merge_supplier_records(
         db.rollback()
         raise HTTPException(
             status_code=409,
-            detail="Supplier tidak dapat digabung karena ada konflik data terkait.",
+            detail=_supplier_merge_integrity_detail(exc),
         ) from exc
 
     return {
@@ -461,10 +497,11 @@ def merge_duplicate_suppliers(
         db.rollback()
         raise
     except IntegrityError as exc:
+        logger.exception("Bulk supplier merge failed during commit")
         db.rollback()
         raise HTTPException(
             status_code=409,
-            detail="Penggabungan massal dibatalkan karena ada konflik data terkait.",
+            detail=_supplier_merge_integrity_detail(exc),
         ) from exc
 
     return {

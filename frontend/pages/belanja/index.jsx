@@ -29,6 +29,14 @@ function monthDateRange(month) {
   };
 }
 
+function normalizeSupplierName(name) {
+  return (name || "")
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
 export default function BelanjaIndex() {
   const user = useCurrentUser();
   const [list, setList] = useState([]);
@@ -310,6 +318,71 @@ export default function BelanjaIndex() {
     }));
   }, [allDapurGroups, filter.dapur_id, filter.supplier_id, filter.status]);
 
+  const supplierDateGroups = useMemo(() => {
+    const groups = new Map();
+    dapurGroups.forEach(dapurGroup => {
+      dapurGroup.suppliers.forEach(supplier => {
+        supplier.transactions.forEach(transactionView => {
+          const date = transactionView.transaction.tanggal_belanja;
+          const supplierKey = normalizeSupplierName(supplier.name) || supplier.id;
+          const key = `${supplierKey}:${date}`;
+          if (!groups.has(key)) {
+            groups.set(key, {
+              id: key,
+              supplierName: supplier.name,
+              date,
+              transactions: new Map(),
+              total: 0,
+            });
+          }
+          const dateGroup = groups.get(key);
+          let transaction = dateGroup.transactions.get(transactionView.transaction.id);
+          if (!transaction) {
+            transaction = {
+              ...transactionView,
+              details: new Map(),
+              dapurNames: new Set(),
+            };
+            dateGroup.transactions.set(transactionView.transaction.id, transaction);
+          } else {
+            transaction.total += transactionView.total;
+            transaction.isPrimaryGroup = transaction.isPrimaryGroup || transactionView.isPrimaryGroup;
+          }
+          transaction.dapurNames.add(dapurGroup.name);
+          transactionView.details.forEach(detailView => {
+            const existingDetail = transaction.details.get(detailView.detail.id);
+            if (existingDetail) {
+              existingDetail.qty += detailView.qty;
+              existingDetail.subtotal += detailView.subtotal;
+              existingDetail.allocations.push(...detailView.allocations);
+            } else {
+              transaction.details.set(detailView.detail.id, { ...detailView, allocations: [...detailView.allocations] });
+            }
+          });
+        });
+      });
+    });
+
+    return Array.from(groups.values())
+      .map(group => {
+        const transactions = Array.from(group.transactions.values())
+          .map(transaction => ({
+            ...transaction,
+            details: Array.from(transaction.details.values()),
+            dapurNames: Array.from(transaction.dapurNames),
+          }))
+          .sort((a, b) => b.transaction.id - a.transaction.id);
+        return {
+          ...group,
+          transactions,
+          total: transactions.reduce((sum, transaction) => sum + transaction.total, 0),
+        };
+      })
+      .sort((a, b) => (
+        b.date.localeCompare(a.date) || a.supplierName.localeCompare(b.supplierName, "id")
+      ));
+  }, [dapurGroups]);
+
   const visibleList = useMemo(() => {
     const transactionIds = new Set();
     dapurGroups.forEach(group => {
@@ -529,124 +602,101 @@ export default function BelanjaIndex() {
               Pilih semua transaksi belum lunas ({unpaidList.length})
             </span>
           </div>}
-          {dapurGroups.map(group => (
-            <section key={group.id} style={{ marginBottom: 22 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "0 2px 10px" }}>
-                <h2 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>🏠 {group.name}</h2>
-                <strong style={{ fontSize: 13 }}>{formatRupiah(group.total)}</strong>
+          {supplierDateGroups.map(dateGroup => (
+            <section
+              key={dateGroup.id}
+              className="belanja-row"
+              style={{ marginBottom: 14, borderLeft: "4px solid var(--color-primary)" }}
+            >
+              <div className="belanja-header" style={{ cursor: "default", justifyContent: "space-between" }}>
+                <div>
+                  <strong style={{ fontSize: 13 }}>🏭 {dateGroup.supplierName} · 📅 {formatDate(dateGroup.date)}</strong>
+                  <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
+                    {dateGroup.transactions.length} transaksi
+                  </div>
+                </div>
+                <strong style={{ fontSize: 16, color: "var(--color-primary)" }}>
+                  {formatRupiah(dateGroup.total)}
+                </strong>
               </div>
-              {group.suppliers.map(supplier => {
-                const transactionsByDate = new Map();
-                supplier.transactions.forEach(transactionView => {
-                  const date = transactionView.transaction.tanggal_belanja;
-                  if (!transactionsByDate.has(date)) {
-                    transactionsByDate.set(date, { date, transactions: [], total: 0 });
-                  }
-                  const dateGroup = transactionsByDate.get(date);
-                  dateGroup.transactions.push(transactionView);
-                  dateGroup.total += transactionView.total;
-                });
-
-                return Array.from(transactionsByDate.values())
-                  .sort((a, b) => b.date.localeCompare(a.date))
-                  .map(dateGroup => (
-                    <div
-                      key={`${supplier.id}-${dateGroup.date}`}
-                      className="belanja-row"
-                      style={{ marginBottom: 14, borderLeft: "4px solid var(--color-primary)" }}
-                    >
-                      <div className="belanja-header" style={{ cursor: "default", justifyContent: "space-between" }}>
-                        <div>
-                          <strong style={{ fontSize: 13 }}>🏭 {supplier.name} · 📅 {formatDate(dateGroup.date)}</strong>
-                          <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
-                            {dateGroup.transactions.length} transaksi
-                          </div>
+              {dateGroup.transactions.map(({ transaction: t, details, total, isPrimaryGroup, dapurNames }) => {
+                const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
+                const rowKey = `${t.id}-${filter.dapur_id || "all"}`;
+                const isExpanded = expanded[rowKey];
+                const isSelected = selected.includes(t.id);
+                return (
+                  <div key={rowKey} style={{ padding: "10px 14px", borderTop: "1px solid var(--color-border)" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      {isPrimaryGroup && canPayOrConsolidate && t.status !== "lunas" && (
+                        <div
+                          className={`check-box ${isSelected ? "checked" : ""}`}
+                          onClick={() => toggleSelect(t.id)}
+                        >
+                          {isSelected && "✓"}
                         </div>
-                        <strong style={{ fontSize: 16, color: "var(--color-primary)" }}>
-                          {formatRupiah(dateGroup.total)}
-                        </strong>
+                      )}
+                      <div
+                        style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                        onClick={() => setExpanded(current => ({ ...current, [rowKey]: !current[rowKey] }))}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 800, color: "var(--color-primary)", fontSize: 14 }}>{t.nomor_transaksi}</span>
+                          <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: sc.bg, color: sc.text }}>{sc.label}</span>
+                          {t.hutang_id && <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>🔗 Hutang</span>}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
+                          🏠 {dapurNames.join(", ")} · {details.length} item
+                        </div>
                       </div>
-                      {dateGroup.transactions.map(({ transaction: t, details, total, isPrimaryGroup }) => {
-                        const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
-                        const rowKey = `${t.id}-${group.id}`;
-                        const isExpanded = expanded[rowKey];
-                        const isSelected = selected.includes(t.id);
-                        return (
-                          <div key={rowKey} style={{ padding: "10px 14px", borderTop: "1px solid var(--color-border)" }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                              {isPrimaryGroup && canPayOrConsolidate && t.status !== "lunas" && (
-                                <div
-                                  className={`check-box ${isSelected ? "checked" : ""}`}
-                                  onClick={() => toggleSelect(t.id)}
-                                >
-                                  {isSelected && "✓"}
-                                </div>
-                              )}
-                              <div
-                                style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
-                                onClick={() => setExpanded(current => ({ ...current, [rowKey]: !current[rowKey] }))}
-                              >
-                                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                  <span style={{ fontWeight: 800, color: "var(--color-primary)", fontSize: 14 }}>{t.nomor_transaksi}</span>
-                                  <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: sc.bg, color: sc.text }}>{sc.label}</span>
-                                  {t.hutang_id && <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>🔗 Hutang</span>}
-                                </div>
-                                <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
-                                  {details.length} item
-                                </div>
-                              </div>
-                              <div style={{ textAlign: "right", flexShrink: 0 }}>
-                                <div style={{ fontWeight: 900, fontSize: 16, color: "var(--color-primary)" }}>{formatRupiah(total)}</div>
-                                <div style={{ display: "flex", gap: 6, marginTop: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                                  <Link href={`/belanja/${t.id}`} className="btn btn-ghost btn-sm">Detail</Link>
-                                  {isPrimaryGroup && canPayOrConsolidate && t.status === "draft" && (
-                                    <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
-                                  )}
-                                  {isPrimaryGroup && !["auditor", "admin_koperasi"].includes(user?.role) && (
-                                    <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-
-                            {isExpanded && (
-                              <div className="belanja-detail" style={{ margin: "10px -14px -10px" }}>
-                                <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
-                                  <thead>
-                                    <tr style={{ background: "#f1f5f9" }}>
-                                      <th style={{ padding: "6px 8px", textAlign: "left" }}>Item</th>
-                                      <th style={{ padding: "6px 8px", textAlign: "right" }}>Qty Beli</th>
-                                      <th style={{ padding: "6px 8px", textAlign: "right" }}>Harga</th>
-                                      <th style={{ padding: "6px 8px", textAlign: "right" }}>Subtotal</th>
-                                      <th style={{ padding: "6px 8px" }}>Alokasi PO</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {details.map(({ detail: d, qty, subtotal, allocations }) => (
-                                      <tr key={d.id} style={{ borderTop: "1px solid #e2e8f0" }}>
-                                        <td style={{ padding: "6px 8px", fontWeight: 600 }}>{d.nama_item}</td>
-                                        <td style={{ padding: "6px 8px", textAlign: "right" }}>{qty} {d.satuan}</td>
-                                        <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(d.harga_satuan)}</td>
-                                        <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(subtotal)}</td>
-                                        <td style={{ padding: "6px 8px" }}>
-                                          {allocations.map(a => (
-                                            <Link key={a.id} href={`/po/${a.po_id}#supplier-receipts`} className="alokasi-badge" style={{ marginRight: 4, marginBottom: 2, display: "inline-flex", textDecoration: "none" }}>
-                                              {a.nomor_po}: {a.qty_alokasi} {d.satuan}
-                                            </Link>
-                                          ))}
-                                          {!allocations.length && <span style={{ color: "#94a3b8", fontSize: 11 }}>Belum dialokasikan ke PO</span>}
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      <div style={{ textAlign: "right", flexShrink: 0 }}>
+                        <div style={{ fontWeight: 900, fontSize: 16, color: "var(--color-primary)" }}>{formatRupiah(total)}</div>
+                        <div style={{ display: "flex", gap: 6, marginTop: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                          <Link href={`/belanja/${t.id}`} className="btn btn-ghost btn-sm">Detail</Link>
+                          {isPrimaryGroup && canPayOrConsolidate && t.status === "draft" && (
+                            <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
+                          )}
+                          {isPrimaryGroup && !["auditor", "admin_koperasi"].includes(user?.role) && (
+                            <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  ));
+
+                    {isExpanded && (
+                      <div className="belanja-detail" style={{ margin: "10px -14px -10px" }}>
+                        <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
+                          <thead>
+                            <tr style={{ background: "#f1f5f9" }}>
+                              <th style={{ padding: "6px 8px", textAlign: "left" }}>Item</th>
+                              <th style={{ padding: "6px 8px", textAlign: "right" }}>Qty Beli</th>
+                              <th style={{ padding: "6px 8px", textAlign: "right" }}>Harga</th>
+                              <th style={{ padding: "6px 8px", textAlign: "right" }}>Subtotal</th>
+                              <th style={{ padding: "6px 8px" }}>Alokasi PO</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {details.map(({ detail: d, qty, subtotal, allocations }) => (
+                              <tr key={d.id} style={{ borderTop: "1px solid #e2e8f0" }}>
+                                <td style={{ padding: "6px 8px", fontWeight: 600 }}>{d.nama_item}</td>
+                                <td style={{ padding: "6px 8px", textAlign: "right" }}>{qty} {d.satuan}</td>
+                                <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(d.harga_satuan)}</td>
+                                <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(subtotal)}</td>
+                                <td style={{ padding: "6px 8px" }}>
+                                  {allocations.map(a => (
+                                    <Link key={a.id} href={`/po/${a.po_id}#supplier-receipts`} className="alokasi-badge" style={{ marginRight: 4, marginBottom: 2, display: "inline-flex", textDecoration: "none" }}>
+                                      {a.nomor_po}: {a.qty_alokasi} {d.satuan}
+                                    </Link>
+                                  ))}
+                                  {!allocations.length && <span style={{ color: "#94a3b8", fontSize: 11 }}>Belum dialokasikan ke PO</span>}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
               })}
             </section>
           ))}

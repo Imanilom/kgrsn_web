@@ -170,6 +170,21 @@ class SupplierMergeTests(unittest.TestCase):
         )
         self.db.add_all([target_transaction, source_transaction])
         self.db.flush()
+        direct_cash = models.MutasiKas(
+            tanggal=date(2026, 1, 2),
+            deskripsi="Pembayaran langsung",
+            jumlah=Decimal("50"),
+            fingerprint="cash-merge-direct",
+            transaksi_belanja_id=source_transaction.id,
+        )
+        shared_cash = models.MutasiKas(
+            tanggal=date(2026, 1, 3),
+            deskripsi="Pembayaran gabungan",
+            jumlah=Decimal("75"),
+            fingerprint="cash-merge-shared",
+        )
+        self.db.add_all([direct_cash, shared_cash])
+        self.db.flush()
         self.db.add_all([
             models.TransaksiBelanjDetail(
                 transaksi_id=target_transaction.id,
@@ -197,6 +212,14 @@ class SupplierMergeTests(unittest.TestCase):
                 nomor_nota="NOTA-MERGE",
                 tanggal_nota=date(2026, 1, 2),
                 is_final=False,
+            ),
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=shared_cash.id,
+                transaksi_belanja_id=source_transaction.id,
+            ),
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=shared_cash.id,
+                transaksi_belanja_id=target_transaction.id,
             ),
         ])
         self.db.commit()
@@ -230,6 +253,12 @@ class SupplierMergeTests(unittest.TestCase):
         receipt = self.db.query(models.POSupplierReceipt).one()
         self.assertEqual(receipt.transaksi_id, transaction.id)
         self.assertEqual(receipt.supplier_id, self.target.id)
+        self.assertEqual(direct_cash.transaksi_belanja_id, transaction.id)
+        cash_links = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=shared_cash.id
+        ).all()
+        self.assertEqual(len(cash_links), 1)
+        self.assertEqual(cash_links[0].transaksi_belanja_id, transaction.id)
 
     def test_merge_rejects_same_supplier(self):
         with self.assertRaises(HTTPException) as error:
