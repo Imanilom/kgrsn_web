@@ -30,7 +30,7 @@ export default function ReimbursementPage() {
     try {
       const params = {};
       if (filter.status) params.status = filter.status;
-      const [rRes, sRes] = await Promise.all([reimbursementApi.list(params), supplierApi.list()]);
+      const [rRes, sRes] = await Promise.all([reimbursementApi.list(params), supplierApi.list({ is_active: true })]);
       setList(rRes.data);
       setSuppliers(sRes.data);
     } catch { setError("Gagal memuat data reimbursement"); }

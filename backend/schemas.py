@@ -860,6 +860,10 @@ class SupplierUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 
+class SupplierMergeRequest(BaseModel):
+    target_supplier_id: int
+
+
 class SupplierOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

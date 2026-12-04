@@ -1,0 +1,203 @@
+import unittest
+from datetime import date
+from decimal import Decimal
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import models
+import schemas
+from database import Base
+from routers.supplier import merge_supplier
+
+
+class SupplierMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(self.engine)
+        self.db = sessionmaker(bind=self.engine)()
+
+        self.dapur = models.Dapur(kode="D-MERGE", nama="Dapur Merge")
+        self.source = models.Supplier(kode="SUP-MERGE-S", nama="CV Supplier Lama")
+        self.target = models.Supplier(kode="SUP-MERGE-T", nama="Supplier Utama")
+        self.item = models.MasterItem(
+            kode_item="ITEM-MERGE",
+            nama_item="Beras",
+            satuan="kg",
+        )
+        self.db.add_all([self.dapur, self.source, self.target, self.item])
+        self.db.flush()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def test_merge_moves_references_and_keeps_canonical_mapping(self):
+        self.db.add_all([
+            models.DapurItemSupplier(
+                dapur_id=self.dapur.id,
+                item_id=self.item.id,
+                supplier_id=self.source.id,
+            ),
+        ])
+        po = models.PurchaseOrder(
+            nomor_po="PO-MERGE-1",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 1, 1),
+        )
+        self.db.add(po)
+        self.db.flush()
+        po_detail = models.PODetail(
+            po_id=po.id,
+            supplier_id=self.source.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("1"),
+            harga_satuan=Decimal("1000"),
+        )
+        self.db.add(po_detail)
+        self.db.commit()
+
+        result = merge_supplier(
+            self.source.id,
+            schemas.SupplierMergeRequest(target_supplier_id=self.target.id),
+            self.db,
+            None,
+        )
+
+        self.assertEqual(result["target_supplier_id"], self.target.id)
+        self.assertFalse(self.db.get(models.Supplier, self.source.id).is_active)
+        self.assertEqual(
+            self.db.query(models.PODetail).one().supplier_id,
+            self.target.id,
+        )
+        mappings = self.db.query(models.DapurItemSupplier).all()
+        self.assertEqual(len(mappings), 1)
+        self.assertEqual(mappings[0].supplier_id, self.target.id)
+
+    def test_merge_combines_duplicate_po_transactions_and_debts(self):
+        po = models.PurchaseOrder(
+            nomor_po="PO-MERGE-COLLISION",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 1, 1),
+        )
+        self.db.add(po)
+        self.db.flush()
+        target_debt = models.HutangSupplier(
+            nomor_hutang="HUT-MERGE-T",
+            supplier_id=self.target.id,
+            po_id=po.id,
+            tanggal=date(2026, 1, 1),
+            jumlah=Decimal("100"),
+            jumlah_terbayar=Decimal("0"),
+            sisa=Decimal("100"),
+        )
+        source_debt = models.HutangSupplier(
+            nomor_hutang="HUT-MERGE-S",
+            supplier_id=self.source.id,
+            po_id=po.id,
+            tanggal=date(2026, 1, 1),
+            jumlah=Decimal("200"),
+            jumlah_terbayar=Decimal("50"),
+            sisa=Decimal("150"),
+            status=models.HutangStatus.sebagian,
+        )
+        self.db.add_all([target_debt, source_debt])
+        self.db.flush()
+        target_transaction = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-MERGE-T",
+            tanggal_belanja=date(2026, 1, 1),
+            supplier_id=self.target.id,
+            total=Decimal("100"),
+            status=models.BelanjaStatus.draft,
+            hutang_id=target_debt.id,
+            auto_po_id=po.id,
+            receipt_status="pending",
+        )
+        source_transaction = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-MERGE-S",
+            tanggal_belanja=date(2026, 1, 2),
+            supplier_id=self.source.id,
+            total=Decimal("200"),
+            status=models.BelanjaStatus.sebagian,
+            hutang_id=source_debt.id,
+            auto_po_id=po.id,
+            receipt_status="partial",
+        )
+        self.db.add_all([target_transaction, source_transaction])
+        self.db.flush()
+        self.db.add_all([
+            models.TransaksiBelanjDetail(
+                transaksi_id=target_transaction.id,
+                nama_item="Beras",
+                qty_beli=Decimal("1"),
+                harga_satuan=Decimal("100"),
+                subtotal=Decimal("100"),
+            ),
+            models.TransaksiBelanjDetail(
+                transaksi_id=source_transaction.id,
+                nama_item="Gula",
+                qty_beli=Decimal("2"),
+                harga_satuan=Decimal("100"),
+                subtotal=Decimal("200"),
+            ),
+            models.PembayaranHutang(
+                hutang_id=source_debt.id,
+                tanggal_bayar=date(2026, 1, 3),
+                jumlah_bayar=Decimal("50"),
+            ),
+            models.POSupplierReceipt(
+                transaksi_id=source_transaction.id,
+                po_id=po.id,
+                supplier_id=self.source.id,
+                nomor_nota="NOTA-MERGE",
+                tanggal_nota=date(2026, 1, 2),
+                is_final=False,
+            ),
+        ])
+        self.db.commit()
+
+        merge_supplier(
+            self.source.id,
+            schemas.SupplierMergeRequest(target_supplier_id=self.target.id),
+            self.db,
+            None,
+        )
+
+        transactions = self.db.query(models.TransaksiBelanja).all()
+        self.assertEqual(len(transactions), 1)
+        transaction = transactions[0]
+        self.assertEqual(transaction.supplier_id, self.target.id)
+        self.assertEqual(transaction.total, Decimal("300.00"))
+        self.assertEqual(transaction.status, models.BelanjaStatus.sebagian)
+        self.assertEqual(
+            self.db.query(models.TransaksiBelanjDetail)
+            .filter(models.TransaksiBelanjDetail.transaksi_id == transaction.id)
+            .count(),
+            2,
+        )
+        debt = self.db.query(models.HutangSupplier).one()
+        self.assertEqual(debt.supplier_id, self.target.id)
+        self.assertEqual(debt.jumlah, Decimal("300.00"))
+        self.assertEqual(debt.jumlah_terbayar, Decimal("50.00"))
+        self.assertEqual(debt.sisa, Decimal("250.00"))
+        payment = self.db.query(models.PembayaranHutang).one()
+        self.assertEqual(payment.hutang_id, debt.id)
+        receipt = self.db.query(models.POSupplierReceipt).one()
+        self.assertEqual(receipt.transaksi_id, transaction.id)
+        self.assertEqual(receipt.supplier_id, self.target.id)
+
+    def test_merge_rejects_same_supplier(self):
+        with self.assertRaises(HTTPException) as error:
+            merge_supplier(
+                self.source.id,
+                schemas.SupplierMergeRequest(target_supplier_id=self.source.id),
+                self.db,
+                None,
+            )
+        self.assertEqual(error.exception.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

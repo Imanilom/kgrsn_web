@@ -304,6 +304,7 @@ export const supplierApi = {
   create: (data) => api.post("/supplier/", data),
   update: (id, data) => api.put(`/supplier/${id}`, data),
   delete: (id) => api.delete(`/supplier/${id}`),
+  merge: (sourceId, data) => api.post(`/supplier/${sourceId}/merge`, data),
   hutangSummary: (id) => api.get(`/supplier/${id}/hutang-summary`),
   importExcel: (formData) => api.post("/supplier/import-excel", formData, {
     headers: { "Content-Type": "multipart/form-data" },

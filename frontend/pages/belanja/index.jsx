@@ -56,7 +56,7 @@ export default function BelanjaIndex() {
 
   useEffect(() => {
     load();
-    supplierApi.list().then(r => setSupplierList(r.data)).catch(() => {});
+    supplierApi.list({ is_active: true }).then(r => setSupplierList(r.data)).catch(() => {});
   }, [load]);
 
   const handleDelete = async (id, nomor) => {
@@ -135,7 +135,7 @@ export default function BelanjaIndex() {
     const getGroup = (id, name) => {
       const key = id == null ? `name:${name || "unknown"}` : `dapur:${id}`;
       if (!groups.has(key)) {
-        groups.set(key, { id: key, name: name || "Dapur tidak diketahui", transactions: [], total: 0 });
+        groups.set(key, { id: key, name: name || "Dapur tidak diketahui", suppliers: new Map(), total: 0 });
       }
       return groups.get(key);
     };
@@ -206,16 +206,37 @@ export default function BelanjaIndex() {
         view.details = Array.from(view.details.values());
         view.total = view.details.reduce((sum, detail) => sum + detail.subtotal, view.total);
         const group = groups.get(groupId);
-        group.transactions.push(view);
+        const supplierName = transaction.supplier_nama || "Supplier tidak diketahui";
+        const supplierKey = transaction.supplier_id == null
+          ? `name:${supplierName}`
+          : `supplier:${transaction.supplier_id}`;
+        if (!group.suppliers.has(supplierKey)) {
+          group.suppliers.set(supplierKey, {
+            id: supplierKey,
+            name: supplierName,
+            transactions: [],
+            total: 0,
+          });
+        }
+        const supplierGroup = group.suppliers.get(supplierKey);
+        supplierGroup.transactions.push(view);
+        supplierGroup.total += view.total;
         group.total += view.total;
       });
     });
 
-    return Array.from(groups.values()).sort((a, b) => {
-      if (a.id === "dapur:unallocated") return 1;
-      if (b.id === "dapur:unallocated") return -1;
-      return a.name.localeCompare(b.name, "id");
-    });
+    return Array.from(groups.values())
+      .map(group => ({
+        ...group,
+        suppliers: Array.from(group.suppliers.values()).sort((a, b) =>
+          a.name.localeCompare(b.name, "id")
+        ),
+      }))
+      .sort((a, b) => {
+        if (a.id === "dapur:unallocated") return 1;
+        if (b.id === "dapur:unallocated") return -1;
+        return a.name.localeCompare(b.name, "id");
+      });
   }, [list]);
 
   const totalSelected = selected.reduce((s, id) => s + (list.find(t => t.id === id)?.total || 0), 0);
@@ -363,7 +384,17 @@ export default function BelanjaIndex() {
                 <h2 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>🏠 {group.name}</h2>
                 <strong style={{ fontSize: 13 }}>{formatRupiah(group.total)}</strong>
               </div>
-              {group.transactions.map(({ transaction: t, details, total, isPrimaryGroup }) => {
+              {group.suppliers.map(supplier => (
+                <div key={supplier.id} style={{ marginBottom: 14 }}>
+                  <div style={{
+                    display: "flex", justifyContent: "space-between", alignItems: "center",
+                    padding: "8px 12px", marginBottom: 8, borderRadius: 8,
+                    background: "#f1f5f9", color: "#334155",
+                  }}>
+                    <strong style={{ fontSize: 13 }}>🏭 {supplier.name} · {supplier.transactions.length} transaksi</strong>
+                    <strong style={{ fontSize: 13 }}>{formatRupiah(supplier.total)}</strong>
+                  </div>
+                  {supplier.transactions.map(({ transaction: t, details, total, isPrimaryGroup }) => {
           const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
           const rowKey = `${t.id}-${group.id}`;
           const isExpanded = expanded[rowKey];
@@ -438,7 +469,9 @@ export default function BelanjaIndex() {
               )}
             </div>
           );
-              })}
+                  })}
+                </div>
+              ))}
             </section>
           ))}
         </>

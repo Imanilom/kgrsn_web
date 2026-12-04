@@ -2,7 +2,9 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from typing import Optional
+from decimal import Decimal
 import models, schemas, auth
 from database import get_db
 import os, shutil
@@ -111,6 +113,234 @@ def delete_supplier(
     supplier.is_active = False
     db.commit()
     return {"message": "Supplier dinonaktifkan"}
+
+
+@router.post("/{source_supplier_id}/merge")
+def merge_supplier(
+    source_supplier_id: int,
+    payload: schemas.SupplierMergeRequest,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    if source_supplier_id == payload.target_supplier_id:
+        raise HTTPException(status_code=400, detail="Pilih dua supplier yang berbeda.")
+
+    source = db.query(models.Supplier).filter(
+        models.Supplier.id == source_supplier_id
+    ).with_for_update().first()
+    target = db.query(models.Supplier).filter(
+        models.Supplier.id == payload.target_supplier_id
+    ).with_for_update().first()
+    if not source or not target:
+        raise HTTPException(status_code=404, detail="Supplier tidak ditemukan.")
+    if not target.is_active:
+        raise HTTPException(status_code=400, detail="Supplier utama harus berstatus aktif.")
+
+    try:
+        source_transactions = db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.supplier_id == source.id,
+            models.TransaksiBelanja.auto_po_id.isnot(None),
+        ).all()
+        for source_transaction in source_transactions:
+            target_transaction = db.query(models.TransaksiBelanja).filter(
+                models.TransaksiBelanja.auto_po_id == source_transaction.auto_po_id,
+                models.TransaksiBelanja.supplier_id == target.id,
+            ).first()
+            if not target_transaction:
+                continue
+
+            source_total = Decimal(str(source_transaction.total or 0))
+            target_total = Decimal(str(target_transaction.total or 0))
+            target_transaction.total = target_total + source_total
+            target_transaction.supplier_nama = target.nama
+            if not target_transaction.nomor_nota_supplier:
+                target_transaction.nomor_nota_supplier = source_transaction.nomor_nota_supplier
+            elif source_transaction.nomor_nota_supplier:
+                note = (
+                    f"Nota tambahan yang digabung: "
+                    f"{source_transaction.nomor_nota_supplier}"
+                )
+                target_transaction.catatan = "\n".join(
+                    value for value in (target_transaction.catatan, note) if value
+                )
+
+            transaction_statuses = {
+                target_transaction.status,
+                source_transaction.status,
+            }
+            receipt_statuses = {
+                target_transaction.receipt_status or "pending",
+                source_transaction.receipt_status or "pending",
+            }
+            target_transaction.receipt_status = (
+                "confirmed" if receipt_statuses == {"confirmed"}
+                else "partial" if receipt_statuses != {"pending"}
+                else "pending"
+            )
+            timestamps = [
+                value for value in (
+                    target_transaction.receipt_confirmed_at,
+                    source_transaction.receipt_confirmed_at,
+                ) if value
+            ]
+            if timestamps:
+                target_transaction.receipt_confirmed_at = min(timestamps)
+            finalized_timestamps = [
+                value for value in (
+                    target_transaction.receipt_finalized_at,
+                    source_transaction.receipt_finalized_at,
+                ) if value
+            ]
+            target_transaction.receipt_finalized_at = (
+                max(finalized_timestamps)
+                if target_transaction.receipt_status == "confirmed" and finalized_timestamps
+                else None
+            )
+
+            db.query(models.TransaksiBelanjDetail).filter(
+                models.TransaksiBelanjDetail.transaksi_id == source_transaction.id
+            ).update(
+                {models.TransaksiBelanjDetail.transaksi_id: target_transaction.id},
+                synchronize_session=False,
+            )
+            db.query(models.POSupplierReceipt).filter(
+                models.POSupplierReceipt.transaksi_id == source_transaction.id
+            ).update(
+                {models.POSupplierReceipt.transaksi_id: target_transaction.id},
+                synchronize_session=False,
+            )
+            db.query(models.PerubahanHargaLog).filter(
+                models.PerubahanHargaLog.sumber_transaksi_id == source_transaction.id
+            ).update(
+                {models.PerubahanHargaLog.sumber_transaksi_id: target_transaction.id},
+                synchronize_session=False,
+            )
+
+            debt_ids = {
+                debt_id for debt_id in (
+                    target_transaction.hutang_id,
+                    source_transaction.hutang_id,
+                ) if debt_id is not None
+            }
+            if debt_ids:
+                debts = db.query(models.HutangSupplier).filter(
+                    models.HutangSupplier.id.in_(debt_ids)
+                ).all()
+                if len(debts) != len(debt_ids):
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Ada transaksi dengan data hutang yang tidak ditemukan; penggabungan dibatalkan.",
+                    )
+                keeper = next(
+                    (debt for debt in debts if debt.id == target_transaction.hutang_id),
+                    debts[0],
+                )
+                if len(debts) > 1:
+                    keeper.jumlah = sum(
+                        (Decimal(str(debt.jumlah or 0)) for debt in debts),
+                        Decimal(0),
+                    )
+                    keeper.jumlah_terbayar = sum(
+                        (Decimal(str(debt.jumlah_terbayar or 0)) for debt in debts),
+                        Decimal(0),
+                    )
+                    keeper.sisa = sum(
+                        (Decimal(str(debt.sisa or 0)) for debt in debts),
+                        Decimal(0),
+                    )
+                    for debt in debts:
+                        if debt.id == keeper.id:
+                            continue
+                        db.query(models.PembayaranHutang).filter(
+                            models.PembayaranHutang.hutang_id == debt.id
+                        ).update(
+                            {models.PembayaranHutang.hutang_id: keeper.id},
+                            synchronize_session=False,
+                        )
+                        db.query(models.TransaksiBelanja).filter(
+                            models.TransaksiBelanja.hutang_id == debt.id
+                        ).update(
+                            {models.TransaksiBelanja.hutang_id: keeper.id},
+                            synchronize_session=False,
+                        )
+                        db.delete(debt)
+                    db.flush()
+                target_transaction.hutang_id = keeper.id
+                keeper.supplier_id = target.id
+                if keeper.sisa <= 0 and keeper.jumlah > 0:
+                    keeper.status = models.HutangStatus.lunas
+                elif keeper.jumlah_terbayar > 0:
+                    keeper.status = models.HutangStatus.sebagian
+                else:
+                    keeper.status = models.HutangStatus.belum_lunas
+                target_transaction.status = (
+                    models.BelanjaStatus.lunas if keeper.status == models.HutangStatus.lunas
+                    else models.BelanjaStatus.sebagian
+                    if keeper.status == models.HutangStatus.sebagian
+                    else models.BelanjaStatus.draft
+                )
+            elif transaction_statuses == {models.BelanjaStatus.lunas}:
+                target_transaction.status = models.BelanjaStatus.lunas
+            elif models.BelanjaStatus.sebagian in transaction_statuses:
+                target_transaction.status = models.BelanjaStatus.sebagian
+            else:
+                target_transaction.status = models.BelanjaStatus.draft
+
+            db.delete(source_transaction)
+
+        source_mappings = db.query(models.DapurItemSupplier).filter(
+            models.DapurItemSupplier.supplier_id == source.id
+        ).all()
+        for mapping in source_mappings:
+            target_mapping = db.query(models.DapurItemSupplier.id).filter(
+                models.DapurItemSupplier.dapur_id == mapping.dapur_id,
+                models.DapurItemSupplier.item_id == mapping.item_id,
+                models.DapurItemSupplier.supplier_id == target.id,
+            ).first()
+            if target_mapping:
+                db.delete(mapping)
+            else:
+                mapping.supplier_id = target.id
+
+        supplier_references = (
+            models.PODetail,
+            models.InvoiceDetail,
+            models.HutangSupplier,
+            models.Reimbursement,
+            models.RekapPembeljanDetail,
+            models.TransaksiBelanja,
+            models.POSupplierReceipt,
+            models.PerubahanHargaLog,
+        )
+        for model in supplier_references:
+            db.query(model).filter(
+                model.supplier_id == source.id
+            ).update({model.supplier_id: target.id}, synchronize_session=False)
+        db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.supplier_id == target.id
+        ).update(
+            {models.TransaksiBelanja.supplier_nama: target.nama},
+            synchronize_session=False,
+        )
+
+        source.is_active = False
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Supplier tidak dapat digabung karena ada konflik data terkait.",
+        ) from exc
+
+    return {
+        "message": "Supplier berhasil digabung.",
+        "source_supplier_id": source_supplier_id,
+        "target_supplier_id": target.id,
+        "target_supplier_nama": target.nama,
+    }
 
 
 @router.get("/{supplier_id}/hutang-summary")

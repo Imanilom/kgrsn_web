@@ -140,7 +140,7 @@ export default function HutangPage() {
       if (filter.tanggal_sampai) params.tanggal_sampai = filter.tanggal_sampai;
       const [hRes, sRes, sumRes] = await Promise.all([
         hutangApi.list(params),
-        supplierApi.list(),
+        supplierApi.list({ is_active: true }),
         hutangApi.summary(params),
       ]);
       setHutangs(hRes.data);

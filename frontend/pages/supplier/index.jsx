@@ -5,11 +5,22 @@ import Link from "next/link";
 
 const formatDate = (d) => d ? new Date(d).toLocaleDateString("id-ID") : "-";
 
+const normalizeSupplierName = (name = "") => name
+  .normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .toLowerCase()
+  .replace(/\b(pt|cv|ud|tbk|firma|koperasi)\b/g, " ")
+  .replace(/[^a-z0-9]/g, "");
+
 export default function SupplierPage() {
   const [suppliers, setSuppliers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [showInactive, setShowInactive] = useState(false);
   const [showForm, setShowForm] = useState(false);
+  const [showMerge, setShowMerge] = useState(false);
+  const [mergeForm, setMergeForm] = useState({ sourceId: "", targetId: "" });
+  const [merging, setMerging] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [editId, setEditId] = useState(null);
   const [form, setForm] = useState({
@@ -35,11 +46,23 @@ export default function SupplierPage() {
 
   useEffect(() => { load(); }, []);
 
-  const filtered = suppliers.filter(s =>
+  const activeSuppliers = suppliers.filter(s => s.is_active);
+  const duplicateCandidates = (() => {
+    const groups = new Map();
+    activeSuppliers.forEach(supplier => {
+      const key = normalizeSupplierName(supplier.nama);
+      if (!key) return;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(supplier);
+    });
+    return Array.from(groups.values()).filter(group => group.length > 1);
+  })();
+
+  const filtered = suppliers.filter(s => (showInactive || s.is_active) && (
     s.nama?.toLowerCase().includes(search.toLowerCase()) ||
     s.kode?.toLowerCase().includes(search.toLowerCase()) ||
     s.kategori?.toLowerCase().includes(search.toLowerCase())
-  );
+  ));
 
   const resetForm = () => {
     setForm({ kode: "", nama: "", alamat: "", kontak: "", email: "", kategori: "", terms_pembayaran: 0, rekening: "", nama_bank: "" });
@@ -90,6 +113,38 @@ export default function SupplierPage() {
     }
   };
 
+  const openMerge = (sourceId = "", targetId = "") => {
+    setMergeForm({ sourceId: String(sourceId), targetId: String(targetId) });
+    setShowMerge(true);
+    setError("");
+  };
+
+  const handleMerge = async (e) => {
+    e.preventDefault();
+    const source = activeSuppliers.find(s => s.id === Number(mergeForm.sourceId));
+    const target = activeSuppliers.find(s => s.id === Number(mergeForm.targetId));
+    if (!source || !target || source.id === target.id) {
+      setError("Pilih supplier sumber dan supplier utama yang berbeda.");
+      return;
+    }
+    if (!confirm(
+      `Gabungkan "${source.nama}" ke "${target.nama}"? Semua transaksi, nota, hutang, dan riwayat harga akan dialihkan. Supplier sumber akan dinonaktifkan.`
+    )) return;
+
+    setMerging(true);
+    setError("");
+    try {
+      await supplierApi.merge(source.id, { target_supplier_id: target.id });
+      setShowMerge(false);
+      setSuccess(`Supplier "${source.nama}" berhasil digabung ke "${target.nama}".`);
+      await load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menggabungkan supplier.");
+    } finally {
+      setMerging(false);
+    }
+  };
+
   const handleImport = async () => {
     if (!importFile) { alert("Pilih file Excel terlebih dahulu"); return; }
     setImporting(true);
@@ -120,6 +175,9 @@ export default function SupplierPage() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          <button className="btn btn-ghost" onClick={() => openMerge()}>
+            🔗 Gabungkan Supplier
+          </button>
           <button className="btn btn-ghost" onClick={() => { setShowImport(true); setImportResult(null); setImportFile(null); }}>
             📂 Import Excel
           </button>
@@ -131,6 +189,70 @@ export default function SupplierPage() {
 
       {error && <div className="alert alert-error">{error} <button onClick={() => setError("")}>✕</button></div>}
       {success && <div className="alert alert-success">{success} <button onClick={() => setSuccess("")}>✕</button></div>}
+
+      {duplicateCandidates.length > 0 && (
+        <div className="card" style={{ padding: 18, marginBottom: 20 }}>
+          <h2 style={{ margin: "0 0 8px", fontSize: 16 }}>Kandidat nama supplier duplikat</h2>
+          <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
+            Kandidat hanya saran berdasarkan nama. Periksa datanya, pilih supplier utama, lalu konfirmasi satu per satu.
+          </p>
+          <div style={{ display: "grid", gap: 8 }}>
+            {duplicateCandidates.map(group => (
+              <div key={group.map(s => s.id).join("-")} style={{
+                display: "flex", alignItems: "center", justifyContent: "space-between",
+                gap: 12, padding: "10px 12px", background: "#f8fafc", borderRadius: 8,
+              }}>
+                <span style={{ fontSize: 13 }}>{group.map(s => `${s.nama} (${s.kode})`).join(" · ")}</span>
+                <button className="btn btn-secondary" style={{ whiteSpace: "nowrap" }}
+                  onClick={() => openMerge(group[1].id, group[0].id)}>
+                  Tinjau &amp; Gabungkan
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showMerge && (
+        <div style={{
+          position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000,
+          display: "flex", alignItems: "center", justifyContent: "center",
+        }}>
+          <div className="card" style={{ width: 520, maxWidth: "calc(100vw - 32px)", padding: 26 }}>
+            <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>Gabungkan supplier</h2>
+            <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 18px" }}>
+              Data transaksi dan riwayat sumber dipindahkan ke supplier utama. Supplier sumber disimpan sebagai nonaktif.
+            </p>
+            <form onSubmit={handleMerge}>
+              <div className="form-group">
+                <label className="form-label">Supplier sumber (akan dinonaktifkan)</label>
+                <select className="form-input" required value={mergeForm.sourceId}
+                  onChange={e => setMergeForm(p => ({ ...p, sourceId: e.target.value }))}>
+                  <option value="">Pilih supplier duplikat</option>
+                  {activeSuppliers.map(s => <option key={s.id} value={s.id}>{s.nama} ({s.kode})</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Supplier utama (dipertahankan)</label>
+                <select className="form-input" required value={mergeForm.targetId}
+                  onChange={e => setMergeForm(p => ({ ...p, targetId: e.target.value }))}>
+                  <option value="">Pilih supplier utama</option>
+                  {activeSuppliers.map(s => <option key={s.id} value={s.id}>{s.nama} ({s.kode})</option>)}
+                </select>
+              </div>
+              {error && <div className="alert alert-error" style={{ marginTop: 12 }}>{error}</div>}
+              <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowMerge(false)} disabled={merging}>
+                  Batal
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={merging}>
+                  {merging ? "Menggabungkan..." : "Gabungkan & Nonaktifkan Sumber"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Modal Import Excel */}
       {showImport && (
@@ -270,6 +392,10 @@ export default function SupplierPage() {
       <div className="card" style={{ padding: 16, marginBottom: 20 }}>
         <input className="form-input" value={search} onChange={e => setSearch(e.target.value)}
           placeholder="🔍 Cari supplier (nama, kode, kategori)..." style={{ maxWidth: 400 }} />
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: 16, fontSize: 13 }}>
+          <input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} />
+          Tampilkan supplier nonaktif
+        </label>
       </div>
 
       {/* Table */}

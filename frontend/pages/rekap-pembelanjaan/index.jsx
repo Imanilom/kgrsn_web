@@ -200,7 +200,7 @@ export default function RekapPembeljanPage() {
   };
 
   useEffect(() => { load(); }, [filter]);
-  useEffect(() => { supplierApi.list().then(r => setSuppliers(r.data)).catch(() => {}); }, []);
+  useEffect(() => { supplierApi.list({ is_active: true }).then(r => setSuppliers(r.data)).catch(() => {}); }, []);
 
   const addManualRow = () => setManualRows([...manualRows, {
     tanggal: form.tanggal_mulai || new Date().toISOString().split("T")[0],

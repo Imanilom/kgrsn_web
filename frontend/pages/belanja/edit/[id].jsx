@@ -381,7 +381,7 @@ export default function BelanjaEdit() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    supplierApi.list().then(r => setSupplierList(r.data)).catch(() => {});
+    supplierApi.list({ is_active: true }).then(r => setSupplierList(r.data)).catch(() => {});
     dapurApi.list({ is_active: true }).then(r => setDapurList(r.data)).catch(() => {});
     
     if (id) {
