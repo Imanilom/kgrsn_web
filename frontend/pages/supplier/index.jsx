@@ -6,10 +6,9 @@ import Link from "next/link";
 const formatDate = (d) => d ? new Date(d).toLocaleDateString("id-ID") : "-";
 
 const normalizeSupplierName = (name = "") => name
-  .normalize("NFD")
+  .normalize("NFKD")
   .replace(/[\u0300-\u036f]/g, "")
   .toLowerCase()
-  .replace(/\b(pt|cv|ud|tbk|firma|koperasi)\b/g, " ")
   .replace(/[^a-z0-9]/g, "");
 
 export default function SupplierPage() {
@@ -18,8 +17,6 @@ export default function SupplierPage() {
   const [search, setSearch] = useState("");
   const [showInactive, setShowInactive] = useState(false);
   const [showForm, setShowForm] = useState(false);
-  const [showMerge, setShowMerge] = useState(false);
-  const [mergeForm, setMergeForm] = useState({ sourceId: "", targetId: "" });
   const [merging, setMerging] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [editId, setEditId] = useState(null);
@@ -57,6 +54,7 @@ export default function SupplierPage() {
     });
     return Array.from(groups.values()).filter(group => group.length > 1);
   })();
+  const duplicateSupplierCount = duplicateCandidates.reduce((sum, group) => sum + group.length, 0);
 
   const filtered = suppliers.filter(s => (showInactive || s.is_active) && (
     s.nama?.toLowerCase().includes(search.toLowerCase()) ||
@@ -113,33 +111,21 @@ export default function SupplierPage() {
     }
   };
 
-  const openMerge = (sourceId = "", targetId = "") => {
-    setMergeForm({ sourceId: String(sourceId), targetId: String(targetId) });
-    setShowMerge(true);
-    setError("");
-  };
-
-  const handleMerge = async (e) => {
-    e.preventDefault();
-    const source = activeSuppliers.find(s => s.id === Number(mergeForm.sourceId));
-    const target = activeSuppliers.find(s => s.id === Number(mergeForm.targetId));
-    if (!source || !target || source.id === target.id) {
-      setError("Pilih supplier sumber dan supplier utama yang berbeda.");
-      return;
-    }
+  const handleMergeDuplicates = async () => {
+    if (!duplicateCandidates.length) return;
+    const mergeCount = duplicateCandidates.reduce((sum, group) => sum + group.length - 1, 0);
     if (!confirm(
-      `Gabungkan "${source.nama}" ke "${target.nama}"? Semua transaksi, nota, hutang, dan riwayat harga akan dialihkan. Supplier sumber akan dinonaktifkan.`
+      `Gabungkan otomatis ${mergeCount} supplier duplikat dalam ${duplicateCandidates.length} kelompok nama? Sistem mempertahankan supplier dengan riwayat terbanyak; jika sama, dipilih profil paling lengkap. Riwayat dan transaksi akan dialihkan, supplier lain dinonaktifkan.`
     )) return;
 
     setMerging(true);
     setError("");
     try {
-      await supplierApi.merge(source.id, { target_supplier_id: target.id });
-      setShowMerge(false);
-      setSuccess(`Supplier "${source.nama}" berhasil digabung ke "${target.nama}".`);
+      const response = await supplierApi.mergeDuplicates();
+      setSuccess(`${response.data.message} ${response.data.merged_count} supplier digabung.`);
       await load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal menggabungkan supplier.");
+      setError(err.response?.data?.detail || "Gagal menggabungkan supplier duplikat.");
     } finally {
       setMerging(false);
     }
@@ -175,9 +161,6 @@ export default function SupplierPage() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <button className="btn btn-ghost" onClick={() => openMerge()}>
-            🔗 Gabungkan Supplier
-          </button>
           <button className="btn btn-ghost" onClick={() => { setShowImport(true); setImportResult(null); setImportFile(null); }}>
             📂 Import Excel
           </button>
@@ -192,9 +175,16 @@ export default function SupplierPage() {
 
       {duplicateCandidates.length > 0 && (
         <div className="card" style={{ padding: 18, marginBottom: 20 }}>
-          <h2 style={{ margin: "0 0 8px", fontSize: 16 }}>Kandidat nama supplier duplikat</h2>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16, marginBottom: 8 }}>
+            <h2 style={{ margin: 0, fontSize: 16 }}>
+              Duplikat nama: {duplicateCandidates.length} kelompok · {duplicateSupplierCount} supplier
+            </h2>
+            <button className="btn btn-primary" onClick={handleMergeDuplicates} disabled={merging}>
+              {merging ? "Menggabungkan..." : `Gabungkan Otomatis (${duplicateCandidates.reduce((sum, group) => sum + group.length - 1, 0)})`}
+            </button>
+          </div>
           <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
-            Kandidat hanya saran berdasarkan nama. Periksa datanya, pilih supplier utama, lalu konfirmasi satu per satu.
+            Nama dicocokkan tanpa membedakan huruf besar-kecil, spasi, tanda baca, atau aksen. Sistem mempertahankan supplier dengan riwayat terbanyak; jika sama, memilih profil paling lengkap.
           </p>
           <div style={{ display: "grid", gap: 8 }}>
             {duplicateCandidates.map(group => (
@@ -202,54 +192,14 @@ export default function SupplierPage() {
                 display: "flex", alignItems: "center", justifyContent: "space-between",
                 gap: 12, padding: "10px 12px", background: "#f8fafc", borderRadius: 8,
               }}>
-                <span style={{ fontSize: 13 }}>{group.map(s => `${s.nama} (${s.kode})`).join(" · ")}</span>
-                <button className="btn btn-secondary" style={{ whiteSpace: "nowrap" }}
-                  onClick={() => openMerge(group[1].id, group[0].id)}>
-                  Tinjau &amp; Gabungkan
-                </button>
+                <span style={{ fontSize: 13 }}>
+                  <strong>{group[0].nama}</strong> · {group.length} supplier
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {" "}({group.slice(0, 4).map(s => s.kode).join(", ")}{group.length > 4 ? `, +${group.length - 4} lainnya` : ""})
+                  </span>
+                </span>
               </div>
             ))}
-          </div>
-        </div>
-      )}
-
-      {showMerge && (
-        <div style={{
-          position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000,
-          display: "flex", alignItems: "center", justifyContent: "center",
-        }}>
-          <div className="card" style={{ width: 520, maxWidth: "calc(100vw - 32px)", padding: 26 }}>
-            <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>Gabungkan supplier</h2>
-            <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 18px" }}>
-              Data transaksi dan riwayat sumber dipindahkan ke supplier utama. Supplier sumber disimpan sebagai nonaktif.
-            </p>
-            <form onSubmit={handleMerge}>
-              <div className="form-group">
-                <label className="form-label">Supplier sumber (akan dinonaktifkan)</label>
-                <select className="form-input" required value={mergeForm.sourceId}
-                  onChange={e => setMergeForm(p => ({ ...p, sourceId: e.target.value }))}>
-                  <option value="">Pilih supplier duplikat</option>
-                  {activeSuppliers.map(s => <option key={s.id} value={s.id}>{s.nama} ({s.kode})</option>)}
-                </select>
-              </div>
-              <div className="form-group">
-                <label className="form-label">Supplier utama (dipertahankan)</label>
-                <select className="form-input" required value={mergeForm.targetId}
-                  onChange={e => setMergeForm(p => ({ ...p, targetId: e.target.value }))}>
-                  <option value="">Pilih supplier utama</option>
-                  {activeSuppliers.map(s => <option key={s.id} value={s.id}>{s.nama} ({s.kode})</option>)}
-                </select>
-              </div>
-              {error && <div className="alert alert-error" style={{ marginTop: 12 }}>{error}</div>}
-              <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowMerge(false)} disabled={merging}>
-                  Batal
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={merging}>
-                  {merging ? "Menggabungkan..." : "Gabungkan & Nonaktifkan Sumber"}
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}

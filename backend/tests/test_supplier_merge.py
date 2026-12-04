@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 import schemas
 from database import Base
-from routers.supplier import merge_supplier
+from routers.supplier import merge_duplicate_suppliers, merge_supplier
 
 
 class SupplierMergeTests(unittest.TestCase):
@@ -197,6 +197,21 @@ class SupplierMergeTests(unittest.TestCase):
                 None,
             )
         self.assertEqual(error.exception.status_code, 400)
+
+    def test_bulk_merge_uses_normalized_names_and_leaves_different_names_alone(self):
+        first = models.Supplier(kode="SUP-AUTO-1", nama="H.Zaenal")
+        duplicate = models.Supplier(kode="SUP-AUTO-2", nama=" h zaenal ")
+        distinct = models.Supplier(kode="SUP-AUTO-3", nama="CV H Zaenal")
+        self.db.add_all([first, duplicate, distinct])
+        self.db.commit()
+
+        result = merge_duplicate_suppliers(self.db, None)
+
+        self.assertEqual(result["merged_count"], 1)
+        self.assertEqual(len(result["groups"]), 1)
+        self.assertTrue(self.db.get(models.Supplier, first.id).is_active)
+        self.assertFalse(self.db.get(models.Supplier, duplicate.id).is_active)
+        self.assertTrue(self.db.get(models.Supplier, distinct.id).is_active)
 
 
 if __name__ == "__main__":

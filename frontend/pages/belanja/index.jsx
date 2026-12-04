@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
-import { belanjaApi, supplierApi, belanjaHarianApi } from "@/lib/api";
+import { belanjaApi, belanjaHarianApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import { useCurrentUser } from "@/lib/useCurrentUser";
 
@@ -15,12 +15,29 @@ function formatDate(d) {
   return new Date(d + "T00:00").toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" });
 }
 
+function currentMonthValue() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function monthDateRange(month) {
+  const [year, monthNumber] = month.split("-").map(Number);
+  const lastDay = new Date(year, monthNumber, 0).getDate();
+  return {
+    tanggal_mulai: `${month}-01`,
+    tanggal_selesai: `${month}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
 export default function BelanjaIndex() {
   const user = useCurrentUser();
   const [list, setList] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [supplierList, setSupplierList] = useState([]);
-  const [filter, setFilter] = useState({ supplier_id: "", status: "", tanggal_mulai: "", tanggal_selesai: "" });
+  const [filter, setFilter] = useState(() => ({
+    supplier_id: "",
+    status: "",
+    bulan: currentMonthValue(),
+  }));
   const [selected, setSelected] = useState([]); // for konsolidasi
   const [showKonsolidasi, setShowKonsolidasi] = useState(false);
   const defaultJatuhTempoStr = (() => { const d = new Date(); d.setDate(d.getDate() + 3); return d.toISOString().slice(0, 10); })();
@@ -34,11 +51,8 @@ export default function BelanjaIndex() {
 
   const load = useCallback(() => {
     setLoading(true);
-    const params = {};
-    if (filter.supplier_id) params.supplier_id = filter.supplier_id;
-    if (filter.status) params.status = filter.status;
-    if (filter.tanggal_mulai) params.tanggal_mulai = filter.tanggal_mulai;
-    if (filter.tanggal_selesai) params.tanggal_selesai = filter.tanggal_selesai;
+    const dateRange = monthDateRange(filter.bulan || currentMonthValue());
+    const params = { ...dateRange };
     
     // Load belanja list
     belanjaApi.list(params)
@@ -48,15 +62,14 @@ export default function BelanjaIndex() {
 
     // Load summary harian
     setLoadingSummary(true);
-    belanjaHarianApi.summary({ dari: filter.tanggal_mulai, sampai: filter.tanggal_selesai })
+    belanjaHarianApi.summary({ dari: dateRange.tanggal_mulai, sampai: dateRange.tanggal_selesai })
       .then(r => setSummaryHarian(r.data))
       .catch(() => {})
       .finally(() => setLoadingSummary(false));
-  }, [filter]);
+  }, [filter.bulan]);
 
   useEffect(() => {
     load();
-    supplierApi.list({ is_active: true }).then(r => setSupplierList(r.data)).catch(() => {});
   }, [load]);
 
   const handleDelete = async (id, nomor) => {
@@ -123,8 +136,25 @@ export default function BelanjaIndex() {
     }
   };
 
+  const visibleList = useMemo(() => list.filter(transaction => (
+    (!filter.supplier_id || String(transaction.supplier_id) === filter.supplier_id) &&
+    (!filter.status || transaction.status === filter.status)
+  )), [list, filter.supplier_id, filter.status]);
+  const supplierOptions = useMemo(() => {
+    const options = new Map();
+    list.forEach(transaction => {
+      if (transaction.supplier_id != null) {
+        options.set(transaction.supplier_id, {
+          id: transaction.supplier_id,
+          nama: transaction.supplier_nama || "Supplier tidak diketahui",
+        });
+      }
+    });
+    return Array.from(options.values()).sort((a, b) => a.nama.localeCompare(b.nama, "id"));
+  }, [list]);
+
   const toggleSelect = (id) => setSelected(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
-  const unpaidList = list.filter(t => t.status !== "lunas");
+  const unpaidList = visibleList.filter(t => t.status !== "lunas");
   const allUnpaidSelected = unpaidList.length > 0 && unpaidList.every(t => selected.includes(t.id));
   const toggleSelectAll = () => {
     setSelected(allUnpaidSelected ? [] : unpaidList.map(t => t.id));
@@ -140,7 +170,7 @@ export default function BelanjaIndex() {
       return groups.get(key);
     };
 
-    list.forEach(transaction => {
+    visibleList.forEach(transaction => {
       const transactionGroups = new Map();
       const ensureTransactionGroup = (group, detail) => {
         if (!transactionGroups.has(group.id)) {
@@ -237,7 +267,7 @@ export default function BelanjaIndex() {
         if (b.id === "dapur:unallocated") return -1;
         return a.name.localeCompare(b.name, "id");
       });
-  }, [list]);
+  }, [visibleList]);
 
   const totalSelected = selected.reduce((s, id) => s + (list.find(t => t.id === id)?.total || 0), 0);
   const isAuditor = user?.role === "auditor";
@@ -311,42 +341,60 @@ export default function BelanjaIndex() {
 
       {/* Filter */}
       <div className="card" style={{ marginBottom: 16, padding: "14px 16px" }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr auto", gap: 10, alignItems: "end" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 10, alignItems: "end" }}>
+          <div>
+            <label className="form-label">Bulan Transaksi</label>
+            <input
+              type="month"
+              className="form-control"
+              value={filter.bulan}
+              onChange={e => {
+                setSelected([]);
+                setFilter(p => ({ ...p, bulan: e.target.value }));
+              }}
+              required
+            />
+          </div>
           <div>
             <label className="form-label">Supplier</label>
-            <select className="form-control" value={filter.supplier_id} onChange={e => setFilter(p => ({ ...p, supplier_id: e.target.value }))}>
+            <select className="form-control" value={filter.supplier_id} onChange={e => {
+              setSelected([]);
+              setFilter(p => ({ ...p, supplier_id: e.target.value }));
+            }}>
               <option value="">Semua Supplier</option>
-              {supplierList.map(s => <option key={s.id} value={s.id}>{s.nama}</option>)}
+              {supplierOptions.map(s => <option key={s.id} value={s.id}>{s.nama}</option>)}
             </select>
           </div>
           <div>
             <label className="form-label">Status</label>
-            <select className="form-control" value={filter.status} onChange={e => setFilter(p => ({ ...p, status: e.target.value }))}>
+            <select className="form-control" value={filter.status} onChange={e => {
+              setSelected([]);
+              setFilter(p => ({ ...p, status: e.target.value }));
+            }}>
               <option value="">Semua</option>
               <option value="draft">Draft</option>
               <option value="lunas">Lunas</option>
               <option value="sebagian">Sebagian</option>
             </select>
           </div>
-          <div>
-            <label className="form-label">Dari Tanggal</label>
-            <input type="date" className="form-control" value={filter.tanggal_mulai} onChange={e => setFilter(p => ({ ...p, tanggal_mulai: e.target.value }))} />
-          </div>
-          <div>
-            <label className="form-label">Sampai Tanggal</label>
-            <input type="date" className="form-control" value={filter.tanggal_selesai} onChange={e => setFilter(p => ({ ...p, tanggal_selesai: e.target.value }))} />
-          </div>
-          <button className="btn btn-ghost" onClick={() => setFilter({ supplier_id: "", status: "", tanggal_mulai: "", tanggal_selesai: "" })}>Reset</button>
+          <button className="btn btn-ghost" onClick={() => {
+            setSelected([]);
+            setFilter({
+              supplier_id: "",
+              status: "",
+              bulan: currentMonthValue(),
+            });
+          }}>Bulan ini</button>
         </div>
       </div>
 
       {/* Summary */}
-      {list.length > 0 && (
+      {visibleList.length > 0 && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 16 }}>
           {[
-            { label: "Total Transaksi", value: list.length, color: "var(--color-primary)", icon: "🛒" },
-            { label: "Total Nilai", value: formatRupiah(list.reduce((s, t) => s + t.total, 0)), color: "#374151", icon: "💰" },
-            { label: "Draft / Belum Lunas", value: list.filter(t => t.status === "draft").length, color: "#f59e0b", icon: "📝" },
+            { label: "Total Transaksi", value: visibleList.length, color: "var(--color-primary)", icon: "🛒" },
+            { label: "Total Nilai", value: formatRupiah(visibleList.reduce((s, t) => s + t.total, 0)), color: "#374151", icon: "💰" },
+            { label: "Draft / Belum Lunas", value: visibleList.filter(t => t.status === "draft").length, color: "#f59e0b", icon: "📝" },
           ].map(c => (
             <div key={c.label} className="card" style={{ padding: "12px 16px" }}>
               <div style={{ fontSize: 11, color: "var(--color-muted)", fontWeight: 600 }}>{c.icon} {c.label}</div>
@@ -359,7 +407,7 @@ export default function BelanjaIndex() {
       {/* List */}
       {loading ? (
         <div className="card" style={{ textAlign: "center", padding: 40 }}><div className="spinner" style={{ width: 32, height: 32, margin: "auto" }} /></div>
-      ) : list.length === 0 ? (
+      ) : visibleList.length === 0 ? (
         <div className="card" style={{ textAlign: "center", padding: 40, color: "var(--color-muted)" }}>
           Belum ada transaksi belanja.<br />
           <Link href="/belanja/create" className="btn btn-primary" style={{ marginTop: 16 }}>+ Catat Pertama</Link>

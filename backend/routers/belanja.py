@@ -38,6 +38,13 @@ def _nomor_hutang(db: Session) -> str:
     return f"HT/{today.year}/{today.month:02d}/{(max_id + 1):04d}"
 
 
+def _current_month_date_range(today: Optional[date] = None) -> tuple[date, date]:
+    today = today or date.today()
+    start = today.replace(day=1)
+    next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return start, next_month - timedelta(days=1)
+
+
 def _qty_terbeli(db: Session, po_detail_id: int) -> Decimal:
     """Hitung total qty yang sudah dialokasikan ke po_detail ini dari semua belanja."""
     result = db.query(func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)).filter(
@@ -546,6 +553,8 @@ def belanja_summary_harian(
     from datetime import datetime
     dari_date = datetime.strptime(dari, "%Y-%m-%d").date() if dari else None
     sampai_date = datetime.strptime(sampai, "%Y-%m-%d").date() if sampai else None
+    if not dari_date and not sampai_date:
+        dari_date, sampai_date = _current_month_date_range()
 
     q = db.query(models.TransaksiBelanja).options(joinedload(models.TransaksiBelanja.supplier))
     if dari_date:
@@ -769,6 +778,8 @@ def list_belanja(
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_admin),
 ):
+    if not tanggal_mulai and not tanggal_selesai:
+        tanggal_mulai, tanggal_selesai = _current_month_date_range()
     q = (
         db.query(models.TransaksiBelanja)
         .options(

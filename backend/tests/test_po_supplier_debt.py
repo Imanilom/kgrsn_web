@@ -157,6 +157,8 @@ class POSupplierDebtTests(unittest.TestCase):
         estimate_health = _po_purchase_health(self.db, self.po)
         self.assertEqual(estimate_health["items"][0]["qty_terbeli"], 0)
         self.assertTrue(estimate_health["transactions"][0]["estimasi"])
+        self.assertEqual(estimate_health["transactions"][0]["supplier_id"], self.supplier.id)
+        self.assertEqual(estimate_health["transactions"][0]["receipt_status"], "pending")
 
         result = confirm_po_supplier_receipt(
             self.db,

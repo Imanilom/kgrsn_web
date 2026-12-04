@@ -942,11 +942,13 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
             "id": transaction.id,
             "nomor_transaksi": transaction.nomor_transaksi,
             "tanggal_belanja": transaction.tanggal_belanja.isoformat(),
+            "supplier_id": transaction.supplier_id,
             "supplier_nama": (
                 transaction.supplier.nama
                 if transaction.supplier else transaction.supplier_nama
             ),
             "status": transaction.status.value if transaction.status else "draft",
+            "receipt_status": transaction.receipt_status or "pending",
             "estimasi": is_estimate,
             "total_transaksi": float(transaction.total or 0),
             "total_dialokasikan_ke_po": Decimal(0),

@@ -175,9 +175,9 @@ export default function PODetail() {
       nomor_nota: "",
       details: supplier.details.map(detail => ({
         ...detail,
-        qty_diterima: String(detail.qty_sisa ?? detail.qty),
+        qty_diterima: "",
         qty_diterima_sebelumnya: detail.qty_diterima,
-        harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan),
+        harga_satuan: "",
       })),
     });
   };
@@ -226,6 +226,13 @@ export default function PODetail() {
   const handleSubmitSupplierReceipt = async (final) => {
     if (!receiptForm.nomor_nota.trim()) {
       setError("Nomor nota supplier wajib diisi");
+      return;
+    }
+    const missingActualPrice = receiptForm.details.find(detail => (
+      Number(detail.qty_diterima) > 0 && String(detail.harga_satuan).trim() === ""
+    ));
+    if (missingActualPrice) {
+      setError(`Isi harga aktual pada nota untuk ${missingActualPrice.nama_item}.`);
       return;
     }
     if (final) {
@@ -559,8 +566,27 @@ export default function PODetail() {
   const terpakaiMingguan = paguInfo ? Number(paguInfo.terpakai_mingguan) : null;
   const overMingguan = limitMingguan > 0 && po.total_nilai > (sisaMingguan + po.total_nilai - 0); // simplified: total_nilai vs limit
   const supplierReceiptRows = supplierReceiptStatus?.suppliers || [];
-  const supplierReceiptTotal = supplierReceiptRows.length;
-  const supplierReceiptFinal = supplierReceiptRows.filter(supplier => supplier.receipt_status === "confirmed").length;
+  const receiptStatusBySupplier = new Map(
+    supplierReceiptRows.map(supplier => [
+      String(supplier.supplier_id),
+      supplier.receipt_status || "pending",
+    ])
+  );
+  (purchaseHealth?.transactions || []).forEach(transaction => {
+    if (
+      transaction.supplier_id != null
+      && (transaction.estimasi || transaction.receipt_status !== "pending")
+      && !receiptStatusBySupplier.has(String(transaction.supplier_id))
+    ) {
+      receiptStatusBySupplier.set(
+        String(transaction.supplier_id),
+        transaction.receipt_status || "pending",
+      );
+    }
+  });
+  const supplierReceiptTotal = receiptStatusBySupplier.size;
+  const supplierReceiptFinal = Array.from(receiptStatusBySupplier.values())
+    .filter(status => status === "confirmed").length;
   const invoiceExists = (purchaseHealth?.invoices || []).length > 0;
   const workflowSteps = [
     { label: "Pagu OK", done: !paguInfo || (!paguInfo.over_harian && !paguInfo.over_mingguan) },
@@ -701,7 +727,7 @@ export default function PODetail() {
           {["approved", "delivered", "invoiced"].includes(po.status) && supplierReceiptFinal < supplierReceiptTotal && (
             <button className="btn btn-primary btn-sm" onClick={() => {
               document.getElementById("supplier-receipts")?.scrollIntoView({ behavior: "smooth" });
-            }}>Input nota</button>
+            }}>Catat nota belanja</button>
           )}
           {["approved", "delivered"].includes(po.status) && !invoiceExists && (
             <button className="btn btn-warning btn-sm" onClick={() => setShowInvoiceModal(true)}>Generate invoice</button>
@@ -752,7 +778,7 @@ export default function PODetail() {
         <section id="supplier-receipts" className="card" style={{ marginBottom: 16 }}>
           <div className="card-title" style={{ marginBottom: 8 }}>🧾 Nota & Penerimaan</div>
           <div style={{ color: "var(--color-muted)", fontSize: 12, marginBottom: 12 }}>
-            Saat PO disetujui, sistem membuat transaksi dan hutang estimasi. Konfirmasikan nota supplier untuk mengganti estimasi dengan qty dan harga beli aktual.
+            Transaksi berlabel ESTIMASI hanya rencana PO, bukan bukti barang sudah dibeli. Catat nota supplier aktual di sini; qty dan harga baru dihitung sebagai pembelian setelah nota disimpan.
           </div>
           {supplierReceiptStatus.unresolved?.length > 0 && (
             <div className="alert alert-warning" style={{ marginBottom: 12, display: "block" }}>
@@ -814,12 +840,12 @@ export default function PODetail() {
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {canManageSupplierReceipts && supplier.receipt_status !== "confirmed" && (
                       <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
-                        {supplier.receipt_status === "partial" ? "Lanjutkan input nota" : "Input nota supplier"}
+                        {supplier.receipt_status === "partial" ? "Lanjutkan catat nota" : "Catat nota belanja aktual"}
                       </button>
                     )}
-                    {isAdmin && (
+                    {isAdmin && supplier.receipt_status !== "pending" && (
                       <Link className="btn btn-ghost btn-sm" href={`/belanja/${supplier.transaksi_id}`}>
-                        Buka transaksi belanja
+                        Lihat transaksi aktual
                       </Link>
                     )}
                   </div>
@@ -827,6 +853,10 @@ export default function PODetail() {
               </div>
               {receiptSupplierId === supplier.supplier_id && (
                 <div style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
+                  <div className="alert alert-info" style={{ marginBottom: 10 }}>
+                    Isi qty dan harga sesuai nota yang diterima. Nilai estimasi PO tidak otomatis dianggap pembelian.
+                    Gunakan “Sesuai rencana semua” hanya jika qty dan harga pada nota memang sama dengan rencana.
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
                     <label className="form-group">
                       <span className="form-label">Tanggal nota</span>
@@ -855,15 +885,15 @@ export default function PODetail() {
                             <td>{detail.po_detail_id ? formatRupiah(detail.harga_rencana ?? detail.harga_satuan) : "—"}</td>
                             <td>{detail.qty_diterima_sebelumnya ?? "—"}</td>
                             <td>{detail.qty_sisa ?? "—"} {detail.satuan || ""}</td>
-                            <td><input className="form-control" type="number" min="0" step="0.001" value={detail.qty_diterima}
+                            <td><input className="form-control" type="number" min="0" step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
                               onChange={event => updateReceiptDetail(index, {
                                 qty_diterima: event.target.value,
                                 shortage_action: "",
                                 target_po_id: "",
                               })} /></td>
-                            <td><input className="form-control" type="number" min="0" step="0.01" value={detail.harga_satuan}
+                            <td><input className="form-control" type="number" min="0" step="0.01" placeholder="Harga aktual" value={detail.harga_satuan}
                               onChange={event => updateReceiptDetail(index, { harga_satuan: event.target.value })} /></td>
-                            <td>{detail.po_detail_id
+                            <td>{detail.po_detail_id && detail.harga_satuan !== ""
                               ? formatRupiah((Number(detail.harga_satuan) || 0) - (Number(detail.harga_rencana ?? detail.harga_satuan) || 0))
                               : "—"}</td>
                             <td>{!detail.po_detail_id
@@ -934,6 +964,11 @@ export default function PODetail() {
       {canViewPurchaseHealth && purchaseHealth && (
         <section className="card" style={{ marginBottom: 16, borderLeft: `4px solid ${purchaseHealth.checks.some(check => check.jenis === "error") ? "#ef4444" : purchaseHealth.checks.length ? "#f59e0b" : "#22c55e"}` }}>
           <div className="card-title" style={{ marginBottom: 12 }}>🔎 Pemeriksaan PO, Invoice & Belanja</div>
+          {purchaseHealth.transactions.some(transaction => transaction.estimasi) && (
+            <div className="alert alert-info" style={{ marginBottom: 12 }}>
+              ID BLJ berlabel ESTIMASI adalah catatan rencana, belum pembelian aktual. Klik “Catat nota aktual” pada baris supplier untuk memasukkan qty dan harga dari nota.
+            </div>
+          )}
           {purchaseHealth.checks.length > 0 && (
             <div style={{ display: "grid", gap: 6, marginBottom: 14 }}>
               {purchaseHealth.checks.map((check, index) => (
@@ -990,17 +1025,25 @@ export default function PODetail() {
                 <thead>
                   <tr>
                     <th>Tanggal / Transaksi</th><th>Supplier</th><th>Item / Qty</th>
-                    <th style={{ textAlign: "right" }}>Nilai</th>
-                    {isAdmin && <th style={{ textAlign: "center" }}>Aksi</th>}
+                    <th style={{ textAlign: "right" }}>Nilai estimasi / aktual</th>
+                    {(isAdmin || canManageSupplierReceipts) && <th style={{ textAlign: "center" }}>Aksi</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {purchaseHealth.transactions.map(transaction => (
+                  {purchaseHealth.transactions.map(transaction => {
+                    const receiptSupplier = supplierReceiptRows.find(
+                      supplier => Number(supplier.supplier_id) === Number(transaction.supplier_id)
+                    );
+                    return (
                     <Fragment key={transaction.id}>
                       <tr>
                         <td>
-                          {isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}
-                          {transaction.estimasi && <span style={{ marginLeft: 6, color: "#b45309", fontSize: 10, fontWeight: 700 }}>ESTIMASI</span>}
+                          {transaction.estimasi
+                            ? transaction.nomor_transaksi
+                            : isAdmin
+                              ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link>
+                              : transaction.nomor_transaksi}
+                          {transaction.estimasi && <span style={{ marginLeft: 6, color: "#b45309", fontSize: 10, fontWeight: 700 }}>ESTIMASI · BELUM DIBELI</span>}
                           <div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div>
                         </td>
                         <td>{transaction.supplier_nama || "—"}</td>
@@ -1010,17 +1053,27 @@ export default function PODetail() {
                           </div>
                         ))}</td>
                         <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(transaction.total_dialokasikan_ke_po)}</td>
-                        {isAdmin && (
+                        {(isAdmin || canManageSupplierReceipts) && (
                           <td style={{ textAlign: "center" }}>
-                            <button className="btn btn-ghost btn-sm" onClick={() => openTransactionEdit(transaction.id)}>
-                              ✏️ Edit
-                            </button>
+                            {transaction.estimasi && canManageSupplierReceipts && receiptSupplier ? (
+                              <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
+                                Catat nota aktual
+                              </button>
+                            ) : isAdmin && !transaction.estimasi ? (
+                              <button className="btn btn-ghost btn-sm" onClick={() => openTransactionEdit(transaction.id)}>
+                                ✏️ Edit
+                              </button>
+                            ) : transaction.estimasi ? (
+                              <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
+                                {receiptSupplier ? "Tidak ada akses input nota" : "Supplier belum tersedia"}
+                              </span>
+                            ) : null}
                           </td>
                         )}
                       </tr>
                       {editingTransaction?.id === transaction.id && (
                         <tr>
-                          <td colSpan={isAdmin ? 5 : 4} style={{ background: "#f8fafc", padding: 16 }}>
+                          <td colSpan={isAdmin || canManageSupplierReceipts ? 5 : 4} style={{ background: "#f8fafc", padding: 16 }}>
                             <div style={{ display: "grid", gap: 12 }}>
                               <label style={{ display: "grid", gap: 5, maxWidth: 420 }}>
                                 <span className="form-label">Supplier transaksi</span>
@@ -1068,7 +1121,8 @@ export default function PODetail() {
                         </tr>
                       )}
                     </Fragment>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -5,6 +5,8 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from typing import Optional
 from decimal import Decimal
+import re
+import unicodedata
 import models, schemas, auth
 from database import get_db
 import os, shutil
@@ -115,28 +117,61 @@ def delete_supplier(
     return {"message": "Supplier dinonaktifkan"}
 
 
-@router.post("/{source_supplier_id}/merge")
-def merge_supplier(
+def _normalize_supplier_name(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name or "")
+    ascii_name = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]", "", ascii_name)
+
+
+def _supplier_reference_counts(db: Session, supplier_ids: list[int]) -> dict[int, int]:
+    counts = {supplier_id: 0 for supplier_id in supplier_ids}
+    reference_models = (
+        models.DapurItemSupplier,
+        models.PODetail,
+        models.InvoiceDetail,
+        models.HutangSupplier,
+        models.Reimbursement,
+        models.RekapPembeljanDetail,
+        models.TransaksiBelanja,
+        models.POSupplierReceipt,
+        models.PerubahanHargaLog,
+    )
+    for model in reference_models:
+        rows = (
+            db.query(model.supplier_id, func.count(model.id))
+            .filter(model.supplier_id.in_(supplier_ids))
+            .group_by(model.supplier_id)
+            .all()
+        )
+        for supplier_id, count in rows:
+            counts[supplier_id] += count
+    return counts
+
+
+def _merge_supplier_records(
     source_supplier_id: int,
-    payload: schemas.SupplierMergeRequest,
-    db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin
-    )),
-):
-    if source_supplier_id == payload.target_supplier_id:
+    target_supplier_id: int,
+    db: Session,
+) -> dict:
+    if source_supplier_id == target_supplier_id:
         raise HTTPException(status_code=400, detail="Pilih dua supplier yang berbeda.")
 
     source = db.query(models.Supplier).filter(
         models.Supplier.id == source_supplier_id
     ).with_for_update().first()
     target = db.query(models.Supplier).filter(
-        models.Supplier.id == payload.target_supplier_id
+        models.Supplier.id == target_supplier_id
     ).with_for_update().first()
     if not source or not target:
         raise HTTPException(status_code=404, detail="Supplier tidak ditemukan.")
     if not target.is_active:
         raise HTTPException(status_code=400, detail="Supplier utama harus berstatus aktif.")
+
+    for field in ("alamat", "kontak", "email", "kategori", "rekening", "nama_bank"):
+        if not getattr(target, field) and getattr(source, field):
+            setattr(target, field, getattr(source, field))
+    if not target.terms_pembayaran and source.terms_pembayaran:
+        target.terms_pembayaran = source.terms_pembayaran
 
     try:
         source_transactions = db.query(models.TransaksiBelanja).filter(
@@ -327,7 +362,6 @@ def merge_supplier(
         )
 
         source.is_active = False
-        db.commit()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
@@ -337,9 +371,96 @@ def merge_supplier(
 
     return {
         "message": "Supplier berhasil digabung.",
-        "source_supplier_id": source_supplier_id,
+        "source_supplier_id": source.id,
         "target_supplier_id": target.id,
         "target_supplier_nama": target.nama,
+    }
+
+
+@router.post("/{source_supplier_id}/merge")
+def merge_supplier(
+    source_supplier_id: int,
+    payload: schemas.SupplierMergeRequest,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    try:
+        result = _merge_supplier_records(
+            source_supplier_id, payload.target_supplier_id, db
+        )
+        db.commit()
+        return result
+    except HTTPException:
+        db.rollback()
+        raise
+
+
+@router.post("/merge-duplicates")
+def merge_duplicate_suppliers(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    suppliers = (
+        db.query(models.Supplier)
+        .filter(models.Supplier.is_active.is_(True))
+        .order_by(models.Supplier.id)
+        .with_for_update()
+        .all()
+    )
+    grouped = {}
+    for supplier in suppliers:
+        normalized_name = _normalize_supplier_name(supplier.nama)
+        if normalized_name:
+            grouped.setdefault(normalized_name, []).append(supplier)
+    duplicate_groups = [group for group in grouped.values() if len(group) > 1]
+    if not duplicate_groups:
+        return {"message": "Tidak ada supplier dengan nama duplikat.", "merged_count": 0, "groups": []}
+
+    all_supplier_ids = [supplier.id for group in duplicate_groups for supplier in group]
+    reference_counts = _supplier_reference_counts(db, all_supplier_ids)
+    merged_groups = []
+    try:
+        for group in duplicate_groups:
+            target = max(
+                group,
+                key=lambda supplier: (
+                    reference_counts[supplier.id],
+                    sum(bool(getattr(supplier, field)) for field in (
+                        "alamat", "kontak", "email", "kategori", "rekening", "nama_bank",
+                    )),
+                    -supplier.id,
+                ),
+            )
+            sources = sorted(
+                (supplier for supplier in group if supplier.id != target.id),
+                key=lambda supplier: (-reference_counts[supplier.id], supplier.id),
+            )
+            for source in sources:
+                _merge_supplier_records(source.id, target.id, db)
+            merged_groups.append({
+                "nama": target.nama,
+                "kode_supplier_utama": target.kode,
+                "supplier_digabung": [source.kode for source in sources],
+            })
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Penggabungan massal dibatalkan karena ada konflik data terkait.",
+        ) from exc
+
+    return {
+        "message": "Supplier duplikat berhasil digabung.",
+        "merged_count": sum(len(group["supplier_digabung"]) for group in merged_groups),
+        "groups": merged_groups,
     }
 
 
