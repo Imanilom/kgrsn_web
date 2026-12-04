@@ -136,6 +136,17 @@ export default function PODetail() {
       .catch(err => setError(err.response?.data?.detail || "Gagal memuat daftar supplier"));
   }, [canManageSupplierReceipts]);
 
+  useEffect(() => {
+    if (receiptSupplierId == null) return undefined;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("supplier-receipt-form")?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [receiptSupplierId]);
+
   const showSuccess = (msg) => {
     setSuccess(msg);
     setTimeout(() => setSuccess(""), 3000);
@@ -839,7 +850,7 @@ export default function PODetail() {
                 {(canManageSupplierReceipts && supplier.receipt_status !== "confirmed" || isAdmin) && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {canManageSupplierReceipts && supplier.receipt_status !== "confirmed" && (
-                      <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
                         {supplier.receipt_status === "partial" ? "Lanjutkan catat nota" : "Catat nota belanja aktual"}
                       </button>
                     )}
@@ -852,7 +863,7 @@ export default function PODetail() {
                 )}
               </div>
               {receiptSupplierId === supplier.supplier_id && (
-                <div style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
+                <div id="supplier-receipt-form" style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
                   <div className="alert alert-info" style={{ marginBottom: 10 }}>
                     Isi qty dan harga sesuai nota yang diterima. Nilai estimasi PO tidak otomatis dianggap pembelian.
                     Gunakan “Sesuai rencana semua” hanya jika qty dan harga pada nota memang sama dengan rencana.
