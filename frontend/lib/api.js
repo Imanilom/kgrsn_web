@@ -122,6 +122,7 @@ export const poApi = {
   approve: (id) => api.post(`/po/${id}/approve`),
   supplierRecommendations: (params) => api.get("/po/supplier-recommendations", { params }),
   supplierReceipts: (id) => api.get(`/po/${id}/supplier-receipts`),
+  syncSupplierReceiptEstimates: (id) => api.post(`/po/${id}/supplier-receipts/sync`),
   saveSupplierMapping: (id, data) => api.post(`/po/${id}/supplier-mappings`, data),
   confirmSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts`, data),
   savePartialSupplierReceipt: (id, data) => api.post(`/po/${id}/supplier-receipts/partial`, data),

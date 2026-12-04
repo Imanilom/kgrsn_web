@@ -401,14 +401,14 @@ class POSupplierReceiptDetail(BaseModel):
 class POSupplierReceiptConfirm(BaseModel):
     supplier_id: int
     tanggal_terima: date
-    nomor_nota: str = Field(min_length=1, max_length=100)
+    nomor_nota: Optional[str] = Field(default=None, max_length=100)
     details: List[POSupplierReceiptDetail] = Field(min_length=1)
 
 
 class POSupplierReceiptSubmit(BaseModel):
     supplier_id: int
     tanggal_nota: date
-    nomor_nota: str = Field(min_length=1, max_length=100)
+    nomor_nota: Optional[str] = Field(default=None, max_length=100)
     details: List[POSupplierReceiptDetail] = Field(default_factory=list)
 
 

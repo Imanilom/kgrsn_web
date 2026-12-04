@@ -210,6 +210,196 @@ class POSupplierDebtTests(unittest.TestCase):
         actual_progress = get_po_belanja_status(self.po.id, self.db, None)
         self.assertEqual(actual_progress[0]["qty_terbeli"], 4)
 
+    def test_same_name_suppliers_share_one_po_estimate_and_receipt(self):
+        alias = models.Supplier(
+            kode="SUP-PO-ALIAS",
+            nama="supplier-beras",
+            terms_pembayaran=7,
+        )
+        self.db.add(alias)
+        self.db.flush()
+        self.po_detail.supplier_id = self.supplier.id
+        alias_detail = models.PODetail(
+            po_id=self.po.id,
+            supplier_id=alias.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+        )
+        self.db.add(alias_detail)
+        self.db.commit()
+
+        self.assertEqual(
+            create_provisional_supplier_purchases(self.db, self.po, user_id=1),
+            [],
+        )
+        transactions = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).all()
+        self.assertEqual(len(transactions), 1)
+        transaction = transactions[0]
+        self.assertEqual(transaction.supplier_id, self.supplier.id)
+        self.assertEqual(transaction.total, Decimal("7000"))
+        self.assertEqual(len(transaction.details), 2)
+
+        record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-ALIAS",
+                details=[
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("5"),
+                        harga_satuan=Decimal("1000"),
+                    ),
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=alias_detail.id,
+                        qty_diterima=Decimal("2"),
+                        harga_satuan=Decimal("1000"),
+                    ),
+                ],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        receipt = self.db.query(models.POSupplierReceipt).one()
+        self.assertEqual(receipt.supplier_id, self.supplier.id)
+        self.assertEqual(receipt.transaksi_id, transaction.id)
+        self.assertEqual(transaction.receipt_status, "confirmed")
+
+    def test_existing_duplicate_estimates_for_same_name_are_reconciled(self):
+        alias = models.Supplier(
+            kode="SUP-PO-ALIAS",
+            nama="supplier-beras",
+            terms_pembayaran=7,
+        )
+        self.db.add(alias)
+        self.db.flush()
+        self.po_detail.supplier_id = self.supplier.id
+        alias_detail = models.PODetail(
+            po_id=self.po.id,
+            supplier_id=alias.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+        )
+        self.db.add(alias_detail)
+        self.db.flush()
+
+        for index, supplier, po_detail, qty in (
+            (1, self.supplier, self.po_detail, Decimal("5")),
+            (2, alias, alias_detail, Decimal("2")),
+        ):
+            total = qty * Decimal("1000")
+            debt = models.HutangSupplier(
+                nomor_hutang=f"HUT-ALIAS-{index}",
+                supplier_id=supplier.id,
+                po_id=self.po.id,
+                tanggal=self.po.tanggal_po,
+                jumlah=total,
+                jumlah_terbayar=Decimal(0),
+                sisa=total,
+                created_by=1,
+            )
+            transaction = models.TransaksiBelanja(
+                nomor_transaksi=f"BLJ-ALIAS-{index}",
+                tanggal_belanja=self.po.tanggal_po,
+                supplier_id=supplier.id,
+                supplier_nama=supplier.nama,
+                total=total,
+                status=models.BelanjaStatus.draft,
+                auto_po_id=self.po.id,
+                created_by=1,
+            )
+            self.db.add_all([debt, transaction])
+            self.db.flush()
+            transaction.hutang_id = debt.id
+            transaction_detail = models.TransaksiBelanjDetail(
+                transaksi_id=transaction.id,
+                item_id=self.item.id,
+                nama_item="Beras",
+                satuan="kg",
+                qty_beli=qty,
+                harga_satuan=Decimal("1000"),
+                subtotal=total,
+            )
+            self.db.add(transaction_detail)
+            self.db.flush()
+            self.db.add(models.BelanjaPOAlokasi(
+                detail_id=transaction_detail.id,
+                po_id=self.po.id,
+                po_detail_id=po_detail.id,
+                qty_alokasi=qty,
+                harga_satuan=Decimal("1000"),
+                subtotal=total,
+            ))
+        self.db.commit()
+
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transactions = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).all()
+        debts = self.db.query(models.HutangSupplier).filter_by(po_id=self.po.id).all()
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(transactions[0].supplier_id, self.supplier.id)
+        self.assertEqual(transactions[0].total, Decimal("7000"))
+        self.assertEqual(len(transactions[0].details), 2)
+        self.assertEqual(len(debts), 1)
+        self.assertEqual(debts[0].supplier_id, self.supplier.id)
+        self.assertEqual(debts[0].jumlah, Decimal("7000"))
+
+    def test_same_name_supplier_estimates_remain_separate_across_pos(self):
+        alias = models.Supplier(
+            kode="SUP-PO-ALIAS",
+            nama="supplier-beras",
+            terms_pembayaran=7,
+        )
+        self.db.add(alias)
+        self.db.flush()
+        self.po_detail.supplier_id = self.supplier.id
+        other_po = models.PurchaseOrder(
+            nomor_po="PO-SUPPLIER-OTHER",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=self.po.tanggal_po,
+            status=models.POStatus.approved,
+        )
+        self.db.add(other_po)
+        self.db.flush()
+        other_detail = models.PODetail(
+            po_id=other_po.id,
+            supplier_id=alias.id,
+            item_id=self.item.id,
+            nama_item_raw="Beras",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+        )
+        self.db.add(other_detail)
+        self.db.commit()
+
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        create_provisional_supplier_purchases(self.db, other_po, user_id=1)
+
+        transactions = self.db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.auto_po_id.in_([self.po.id, other_po.id])
+        ).all()
+        self.assertEqual(len(transactions), 2)
+        self.assertEqual(
+            {transaction.auto_po_id for transaction in transactions},
+            {self.po.id, other_po.id},
+        )
+
     def test_unmatched_supplier_prevents_automatic_debt_creation(self):
         self.db.query(models.DapurItemSupplier).delete()
         self.db.commit()
@@ -221,6 +411,53 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(unresolved[0]["nama_item"], "Beras")
         self.assertEqual(self.db.query(models.TransaksiBelanja).count(), 0)
         self.assertEqual(self.db.query(models.HutangSupplier).count(), 0)
+
+    def test_receipt_without_note_number_generates_reference(self):
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        receipt = self.db.query(models.POSupplierReceipt).one()
+        self.assertTrue(receipt.nomor_nota.startswith("AUTO-NOTA/"))
+        self.assertEqual(transaction.nomor_nota_supplier, receipt.nomor_nota)
+
+    def test_legacy_receipt_confirmation_allows_missing_note_number(self):
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transaction = confirm_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptConfirm(
+                supplier_id=self.supplier.id,
+                tanggal_terima=date(2026, 12, 2),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+        )
+        self.db.commit()
+
+        self.assertTrue(transaction.nomor_nota_supplier.startswith("AUTO-NOTA/"))
 
     def test_raw_po_item_supplier_mapping_updates_existing_estimate_and_debt(self):
         self.po_detail.supplier_id = self.supplier.id

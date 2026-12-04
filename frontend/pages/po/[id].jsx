@@ -99,27 +99,36 @@ export default function PODetail() {
             })
             .catch(() => {}));
         }
+        let supplierReceiptsRequest = null;
         if (canViewPurchaseHealth) {
-          promises.push(poApi.belanjaHealth(id)
-            .then(r => setPurchaseHealth(r.data))
-            .catch(err => {
-              setPurchaseHealth(null);
-              setError(err.response?.data?.detail || "Gagal memuat pemeriksaan kesehatan PO");
-            }));
-        }
-        if (canViewPurchaseHealth) {
-          promises.push(poApi.supplierReceipts(id)
+          const canSyncSupplierReceipts = canManageSupplierReceipts
+            && ["approved", "delivered", "invoiced"].includes(r.data.status);
+          supplierReceiptsRequest = canSyncSupplierReceipts
+            ? poApi.syncSupplierReceiptEstimates(id)
+            : poApi.supplierReceipts(id);
+          promises.push(supplierReceiptsRequest
             .then(r => setSupplierReceiptStatus(r.data))
             .catch(err => {
               setSupplierReceiptStatus(null);
               setError(err.response?.data?.detail || "Gagal memuat status nota supplier");
             }));
         }
+        if (canViewPurchaseHealth) {
+          const purchaseHealthRequest = supplierReceiptsRequest
+            ? supplierReceiptsRequest.then(() => poApi.belanjaHealth(id))
+            : poApi.belanjaHealth(id);
+          promises.push(purchaseHealthRequest
+            .then(health => setPurchaseHealth(health.data))
+            .catch(err => {
+              setPurchaseHealth(null);
+              setError(err.response?.data?.detail || "Gagal memuat pemeriksaan kesehatan PO");
+            }));
+        }
           
         Promise.all(promises).finally(() => setLoading(false));
       })
       .catch(() => { setError("PO tidak ditemukan"); setLoading(false); });
-  }, [id, canViewPurchaseHealth, isAdmin]);
+  }, [id, canViewPurchaseHealth, canManageSupplierReceipts, isAdmin]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -235,10 +244,6 @@ export default function PODetail() {
   };
 
   const handleSubmitSupplierReceipt = async (final) => {
-    if (!receiptForm.nomor_nota.trim()) {
-      setError("Nomor nota supplier wajib diisi");
-      return;
-    }
     const missingActualPrice = receiptForm.details.find(detail => (
       Number(detail.qty_diterima) > 0 && String(detail.harga_satuan).trim() === ""
     ));
@@ -263,7 +268,7 @@ export default function PODetail() {
       const payload = {
         supplier_id: receiptSupplierId,
         tanggal_nota: receiptForm.tanggal_nota,
-        nomor_nota: receiptForm.nomor_nota.trim(),
+        nomor_nota: receiptForm.nomor_nota.trim() || null,
         details: receiptForm.details.map(detail => ({
           po_detail_id: detail.po_detail_id,
           item_id: detail.item_id,
@@ -875,8 +880,8 @@ export default function PODetail() {
                         onChange={event => setReceiptForm(current => ({ ...current, tanggal_nota: event.target.value }))} />
                     </label>
                     <label className="form-group">
-                      <span className="form-label">Nomor nota supplier</span>
-                      <input className="form-control" value={receiptForm.nomor_nota}
+                      <span className="form-label">Nomor nota supplier (opsional)</span>
+                      <input className="form-control" placeholder="Kosongkan untuk dibuat otomatis" value={receiptForm.nomor_nota}
                         onChange={event => setReceiptForm(current => ({ ...current, nomor_nota: event.target.value }))} />
                     </label>
                   </div>

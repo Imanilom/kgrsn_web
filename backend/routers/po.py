@@ -1877,6 +1877,33 @@ def get_supplier_receipt_status(
     return get_po_supplier_receipt_status(db, po)
 
 
+@router.post("/{po_id}/supplier-receipts/sync")
+def sync_supplier_receipt_estimates(
+    po_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+    ).filter(models.PurchaseOrder.id == po_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+    if po.status not in (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        raise HTTPException(status_code=400, detail="PO harus disetujui sebelum estimasi supplier disinkronkan")
+    create_provisional_supplier_purchases(db, po, current_user.id)
+    db.commit()
+    return get_po_supplier_receipt_status(db, po)
+
+
 @router.post("/{po_id}/supplier-mappings")
 def save_po_supplier_mapping(
     po_id: int,

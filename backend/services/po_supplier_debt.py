@@ -10,6 +10,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 import models
+from services.supplier_purchase_merge import merge_automatic_purchase
 
 
 def _supplier_key(value):
@@ -213,6 +214,65 @@ def _po_detail_supplier_map(db: Session, po: models.PurchaseOrder, required_deta
     return supplier_by_detail, unresolved
 
 
+def _po_supplier_group_data(db: Session, po: models.PurchaseOrder):
+    supplier_by_detail, unresolved = _po_detail_supplier_map(db, po)
+    suppliers_by_key = defaultdict(dict)
+    for supplier in supplier_by_detail.values():
+        key = _supplier_key(supplier.nama)
+        if key:
+            suppliers_by_key[key][supplier.id] = supplier
+    canonical_by_key = {
+        key: suppliers[min(suppliers)]
+        for key, suppliers in suppliers_by_key.items()
+    }
+    return supplier_by_detail, canonical_by_key, unresolved
+
+
+def reconcile_po_supplier_transactions(db: Session, po: models.PurchaseOrder):
+    supplier_by_detail, canonical_by_key, unresolved = _po_supplier_group_data(db, po)
+    for key, target_supplier in canonical_by_key.items():
+        supplier_ids = {
+            supplier.id
+            for supplier in supplier_by_detail.values()
+            if _supplier_key(supplier.nama) == key
+        }
+        if len(supplier_ids) < 2:
+            continue
+        transactions = db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.auto_po_id == po.id,
+            models.TransaksiBelanja.supplier_id.in_(supplier_ids),
+        ).order_by(models.TransaksiBelanja.id).with_for_update().all()
+        if not transactions:
+            continue
+        keeper = next(
+            (
+                transaction for transaction in transactions
+                if transaction.supplier_id == target_supplier.id
+            ),
+            transactions[0],
+        )
+        for transaction in transactions:
+            if transaction.id == keeper.id:
+                continue
+            merge_automatic_purchase(db, transaction, keeper, target_supplier)
+        keeper.supplier_id = target_supplier.id
+        keeper.supplier_nama = target_supplier.nama
+        if keeper.hutang_id:
+            db.query(models.HutangSupplier).filter(
+                models.HutangSupplier.id == keeper.hutang_id
+            ).update(
+                {models.HutangSupplier.supplier_id: target_supplier.id},
+                synchronize_session=False,
+            )
+        db.query(models.POSupplierReceipt).filter(
+            models.POSupplierReceipt.transaksi_id == keeper.id
+        ).update(
+            {models.POSupplierReceipt.supplier_id: target_supplier.id},
+            synchronize_session=False,
+        )
+    return supplier_by_detail, canonical_by_key, unresolved
+
+
 def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id: int, supplier_id: int, user_id: int):
     detail = db.query(models.PODetail).filter(
         models.PODetail.id == po_detail_id,
@@ -258,6 +318,8 @@ def create_provisional_supplier_purchases(
     po: models.PurchaseOrder,
     user_id: int,
 ):
+    reconcile_po_supplier_transactions(db, po)
+    supplier_by_detail, canonical_by_key, unresolved = _po_supplier_group_data(db, po)
     remaining_by_detail = {}
     for detail in po.details:
         allocated = db.query(
@@ -269,16 +331,14 @@ def create_provisional_supplier_purchases(
         remaining_by_detail[detail.id] = (
             Decimal(str(detail.qty or 0)) - Decimal(str(allocated or 0))
         )
-    required_detail_ids = {
-        detail_id for detail_id, remaining in remaining_by_detail.items()
-        if remaining > 0
-    }
-    supplier_by_detail, unresolved = _po_detail_supplier_map(db, po, required_detail_ids)
-
     grouped_details = defaultdict(list)
     for detail in po.details:
         remaining_qty = remaining_by_detail[detail.id]
-        supplier = supplier_by_detail.get(detail.id)
+        resolved_supplier = supplier_by_detail.get(detail.id)
+        supplier = (
+            canonical_by_key.get(_supplier_key(resolved_supplier.nama))
+            if resolved_supplier else None
+        )
         if remaining_qty <= 0 or not supplier:
             continue
         item_id = _resolve_item_id(db, detail)
@@ -449,10 +509,13 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
     for transaction in transactions:
         details = []
         estimated_remaining = Decimal(0)
+        transaction_supplier_key = _supplier_key(
+            transaction.supplier.nama if transaction.supplier else transaction.supplier_nama
+        )
         supplier_po_details = [
             detail for detail in po.details
             if (supplier := resolve_supplier_for_po_detail(db, detail, po.dapur_id))
-            and supplier.id == transaction.supplier_id
+            and _supplier_key(supplier.nama) == transaction_supplier_key
         ]
         for po_detail in supplier_po_details:
             received = db.query(
@@ -867,6 +930,21 @@ def apply_po_price_impacts(
     return {"updated_details": updated_details, "po_ids": po_ids}
 
 
+def _resolve_supplier_receipt_number(
+    db: Session,
+    transaction: models.TransaksiBelanja,
+    po: models.PurchaseOrder,
+    supplied_number: Optional[str],
+) -> str:
+    supplied_number = (supplied_number or "").strip()
+    if supplied_number:
+        return supplied_number
+    receipt_count = db.query(func.count(models.POSupplierReceipt.id)).filter(
+        models.POSupplierReceipt.transaksi_id == transaction.id
+    ).scalar() or 0
+    return f"AUTO-NOTA/{po.id}/{transaction.supplier_id}/{receipt_count + 1:03d}"
+
+
 def record_po_supplier_receipt(
     db: Session,
     po: models.PurchaseOrder,
@@ -881,9 +959,17 @@ def record_po_supplier_receipt(
     ).with_for_update().first()
     if not locked_po:
         raise ValueError("PO tidak ditemukan.")
+    reconcile_po_supplier_transactions(db, locked_po)
+    selected_supplier = db.get(models.Supplier, payload.supplier_id)
+    if not selected_supplier:
+        raise ValueError("Supplier tidak ditemukan.")
+    selected_key = _supplier_key(selected_supplier.nama)
+    _, canonical_by_key, _ = _po_supplier_group_data(db, locked_po)
+    supplier = canonical_by_key.get(selected_key, selected_supplier)
+    supplier_id = supplier.id
     transaction = db.query(models.TransaksiBelanja).filter(
         models.TransaksiBelanja.auto_po_id == locked_po.id,
-        models.TransaksiBelanja.supplier_id == payload.supplier_id,
+        models.TransaksiBelanja.supplier_id == supplier_id,
     ).with_for_update().first()
     if not transaction:
         raise ValueError("Transaksi estimasi untuk supplier ini tidak ditemukan.")
@@ -891,13 +977,23 @@ def record_po_supplier_receipt(
         raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi final.")
     if not transaction.hutang_id:
         raise ValueError("Hutang supplier otomatis tidak ditemukan.")
+    nomor_nota = _resolve_supplier_receipt_number(
+        db,
+        transaction,
+        locked_po,
+        payload.nomor_nota,
+    )
 
     details_by_id = {detail.id: detail for detail in locked_po.details}
     supplier_detail_ids = {
         detail.id
         for detail in locked_po.details
-        if (supplier := resolve_supplier_for_po_detail(db, detail, locked_po.dapur_id))
-        and supplier.id == payload.supplier_id
+        if (
+            detail_supplier := resolve_supplier_for_po_detail(
+                db, detail, locked_po.dapur_id
+            )
+        )
+        and _supplier_key(detail_supplier.nama) == selected_key
     }
     if not supplier_detail_ids:
         raise ValueError("Tidak ada detail PO yang terhubung ke supplier ini.")
@@ -1010,8 +1106,8 @@ def record_po_supplier_receipt(
     receipt = models.POSupplierReceipt(
         transaksi_id=transaction.id,
         po_id=locked_po.id,
-        supplier_id=payload.supplier_id,
-        nomor_nota=payload.nomor_nota.strip(),
+        supplier_id=supplier_id,
+        nomor_nota=nomor_nota,
         tanggal_nota=payload.tanggal_nota,
         is_final=effective_final,
         created_by=user_id,
@@ -1128,7 +1224,12 @@ def record_po_supplier_receipt(
                 target_detail = next(
                     (
                         detail for detail in target_po.details
-                        if detail.supplier_id == payload.supplier_id
+                        if (
+                            detail_supplier := resolve_supplier_for_po_detail(
+                                db, detail, target_po.dapur_id
+                            )
+                        )
+                        and _supplier_key(detail_supplier.nama) == selected_key
                         and (
                             detail.item_id == po_detail.item_id
                             if po_detail.item_id is not None
@@ -1143,7 +1244,7 @@ def record_po_supplier_receipt(
                 else:
                     target_detail = models.PODetail(
                         po_id=target_po.id,
-                        supplier_id=payload.supplier_id,
+                        supplier_id=supplier_id,
                         item_id=po_detail.item_id,
                         nama_item_raw=po_detail.nama_item_raw,
                         qty=shortage,
@@ -1162,7 +1263,7 @@ def record_po_supplier_receipt(
         if action in {"cancel", "transfer", "stock"}:
             if action == "cancel":
                 resolution_note = (
-                    f"Sisa qty {shortage} dibatalkan dari nota {payload.nomor_nota.strip()}."
+                    f"Sisa qty {shortage} dibatalkan dari nota {nomor_nota}."
                 )
             elif action == "transfer":
                 resolution_note = (
@@ -1200,14 +1301,14 @@ def record_po_supplier_receipt(
         or 0
     ))
     transaction.tanggal_belanja = payload.tanggal_nota
-    transaction.nomor_nota_supplier = payload.nomor_nota.strip()
+    transaction.nomor_nota_supplier = nomor_nota
     transaction.receipt_status = "confirmed" if effective_final else "partial"
     if transaction.receipt_confirmed_at is None:
         transaction.receipt_confirmed_at = datetime.now()
     if effective_final:
         transaction.receipt_finalized_at = datetime.now()
     transaction.catatan = (
-        f"Nota supplier {payload.nomor_nota.strip()} "
+        f"Nota supplier {nomor_nota} "
         f"{'dikonfirmasi final' if effective_final else 'dicatat sebagian'} dari PO {locked_po.nomor_po}."
     )
 
@@ -1222,9 +1323,6 @@ def record_po_supplier_receipt(
         else models.BelanjaStatus.sebagian if paid > 0
         else models.BelanjaStatus.draft
     )
-    supplier = db.query(models.Supplier).filter(
-        models.Supplier.id == payload.supplier_id
-    ).first()
     terms = max(int(supplier.terms_pembayaran or 0), 0) if supplier else 0
     debt.tanggal = payload.tanggal_nota
     debt.jatuh_tempo = payload.tanggal_nota + timedelta(days=terms)
@@ -1247,16 +1345,30 @@ def confirm_po_supplier_receipt(
     payload,
     user_id: int,
 ):
+    reconcile_po_supplier_transactions(db, po)
+    selected_supplier = db.get(models.Supplier, payload.supplier_id)
+    if not selected_supplier:
+        raise ValueError("Supplier tidak ditemukan.")
+    selected_key = _supplier_key(selected_supplier.nama)
+    _, canonical_by_key, _ = _po_supplier_group_data(db, po)
+    supplier = canonical_by_key.get(selected_key, selected_supplier)
+    supplier_id = supplier.id
     transaction = db.query(models.TransaksiBelanja).filter(
         models.TransaksiBelanja.auto_po_id == po.id,
-        models.TransaksiBelanja.supplier_id == payload.supplier_id,
-    ).first()
+        models.TransaksiBelanja.supplier_id == supplier_id,
+    ).with_for_update().first()
     if not transaction:
         raise ValueError("Transaksi estimasi untuk supplier ini tidak ditemukan.")
     if transaction.receipt_confirmed_at:
         raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi.")
     if not transaction.hutang_id:
         raise ValueError("Hutang supplier otomatis tidak ditemukan.")
+    nomor_nota = _resolve_supplier_receipt_number(
+        db,
+        transaction,
+        po,
+        payload.nomor_nota,
+    )
 
     expected_detail_ids = {
         allocation.po_detail_id
@@ -1280,7 +1392,10 @@ def confirm_po_supplier_receipt(
     for row in payload.details:
         if row.po_detail_id is not None:
             detail = po_details.get(row.po_detail_id)
-            if not detail or supplier_by_detail[detail.id].id != payload.supplier_id:
+            if (
+                not detail
+                or _supplier_key(supplier_by_detail[detail.id].nama) != selected_key
+            ):
                 raise ValueError("Item PO tidak sesuai dengan supplier yang dipilih.")
         elif row.qty_diterima > 0 and not (row.nama_item or "").strip():
             raise ValueError("Nama item tambahan pada nota wajib diisi.")
@@ -1399,14 +1514,13 @@ def confirm_po_supplier_receipt(
         allocation.qty_alokasi = Decimal(0)
         allocation.subtotal = Decimal(0)
 
-    supplier = db.query(models.Supplier).filter(models.Supplier.id == payload.supplier_id).first()
     transaction.total = new_total
     transaction.tanggal_belanja = payload.tanggal_terima
-    transaction.nomor_nota_supplier = payload.nomor_nota.strip()
+    transaction.nomor_nota_supplier = nomor_nota
     transaction.receipt_confirmed_at = func.now()
     transaction.receipt_status = "confirmed"
     transaction.receipt_finalized_at = func.now()
-    transaction.catatan = f"Nota supplier {payload.nomor_nota.strip()} dikonfirmasi dari PO {po.nomor_po}."
+    transaction.catatan = f"Nota supplier {nomor_nota} dikonfirmasi dari PO {po.nomor_po}."
     transaction.status = (
         models.BelanjaStatus.lunas if new_total == paid else models.BelanjaStatus.draft
     )
