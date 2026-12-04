@@ -5,6 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from typing import Optional
 from decimal import Decimal
+import logging
 import re
 import unicodedata
 import models, schemas, auth
@@ -12,6 +13,7 @@ from database import get_db
 import os, shutil
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def generate_kode_supplier(db: Session) -> str:
@@ -330,12 +332,14 @@ def _merge_supplier_records(
             models.DapurItemSupplier.supplier_id == source.id
         ).all()
         for mapping in source_mappings:
-            target_mapping = db.query(models.DapurItemSupplier.id).filter(
+            conflicting_mapping = db.query(models.DapurItemSupplier.id).filter(
                 models.DapurItemSupplier.dapur_id == mapping.dapur_id,
                 models.DapurItemSupplier.item_id == mapping.item_id,
-                models.DapurItemSupplier.supplier_id == target.id,
+                models.DapurItemSupplier.id != mapping.id,
             ).first()
-            if target_mapping:
+            if conflicting_mapping:
+                # Preserve the existing assignment when legacy data has duplicate
+                # mappings for the same dapur/item pair.
                 db.delete(mapping)
             else:
                 mapping.supplier_id = target.id
@@ -363,6 +367,12 @@ def _merge_supplier_records(
 
         source.is_active = False
     except IntegrityError as exc:
+        logger.exception(
+            "Supplier merge hit a related-data integrity conflict "
+            "(source_id=%s, target_id=%s)",
+            source_supplier_id,
+            target_supplier_id,
+        )
         db.rollback()
         raise HTTPException(
             status_code=409,

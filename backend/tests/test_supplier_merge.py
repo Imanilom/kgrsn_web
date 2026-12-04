@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 import models
@@ -75,6 +75,49 @@ class SupplierMergeTests(unittest.TestCase):
         mappings = self.db.query(models.DapurItemSupplier).all()
         self.assertEqual(len(mappings), 1)
         self.assertEqual(mappings[0].supplier_id, self.target.id)
+
+    def test_merge_preserves_existing_mapping_when_legacy_duplicate_exists(self):
+        self.db.commit()
+        self.db.execute(text("DROP TABLE dapur_item_supplier"))
+        self.db.execute(text(
+            "CREATE TABLE dapur_item_supplier ("
+            "id INTEGER PRIMARY KEY, "
+            "dapur_id INTEGER NOT NULL REFERENCES dapur(id), "
+            "item_id INTEGER NOT NULL REFERENCES master_item(id), "
+            "supplier_id INTEGER NOT NULL REFERENCES supplier(id), "
+            "updated_by INTEGER NULL, updated_at DATETIME NULL)"
+        ))
+        other_supplier = models.Supplier(
+            kode="SUP-MERGE-OTHER",
+            nama="Supplier lain",
+        )
+        self.db.add(other_supplier)
+        self.db.flush()
+        self.db.add_all([
+            models.DapurItemSupplier(
+                dapur_id=self.dapur.id,
+                item_id=self.item.id,
+                supplier_id=self.source.id,
+            ),
+            models.DapurItemSupplier(
+                dapur_id=self.dapur.id,
+                item_id=self.item.id,
+                supplier_id=other_supplier.id,
+            ),
+        ])
+        self.db.commit()
+
+        result = merge_supplier(
+            self.source.id,
+            schemas.SupplierMergeRequest(target_supplier_id=self.target.id),
+            self.db,
+            None,
+        )
+
+        self.assertEqual(result["target_supplier_id"], self.target.id)
+        mappings = self.db.query(models.DapurItemSupplier).all()
+        self.assertEqual(len(mappings), 1)
+        self.assertEqual(mappings[0].supplier_id, other_supplier.id)
 
     def test_merge_combines_duplicate_po_transactions_and_debts(self):
         po = models.PurchaseOrder(
