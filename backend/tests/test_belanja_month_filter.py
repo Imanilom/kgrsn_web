@@ -20,6 +20,7 @@ class BelanjaMonthFilterTests(unittest.TestCase):
             models.TransaksiBelanja(
                 nomor_transaksi="BLJ-MONTH-CURRENT",
                 tanggal_belanja=today,
+                total=100,
             ),
             models.TransaksiBelanja(
                 nomor_transaksi="BLJ-MONTH-OLD",
@@ -52,6 +53,35 @@ class BelanjaMonthFilterTests(unittest.TestCase):
             ["BLJ-MONTH-OLD"],
         )
         self.assertEqual(len(current_month_summary), 1)
+
+    def test_estimates_are_listed_but_not_counted_as_actual_daily_purchases(self):
+        dapur = models.Dapur(kode="D-ESTIMATE", nama="Dapur Estimasi")
+        self.db.add(dapur)
+        self.db.flush()
+        po = models.PurchaseOrder(
+            nomor_po="PO-ESTIMATE",
+            dapur_id=dapur.id,
+            tanggal_po=date.today(),
+        )
+        self.db.add(po)
+        self.db.flush()
+        estimate = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-ESTIMATE",
+            tanggal_belanja=date.today(),
+            total=500,
+            auto_po_id=po.id,
+        )
+        self.db.add(estimate)
+        self.db.commit()
+
+        rows = list_belanja(db=self.db, _=None)
+        summary = belanja_summary_harian(db=self.db, _=None)
+        estimate_row = next(row for row in rows if row["nomor_transaksi"] == "BLJ-ESTIMATE")
+
+        self.assertTrue(estimate_row["is_estimasi"])
+        self.assertEqual(estimate_row["auto_po_id"], po.id)
+        self.assertEqual(summary[0]["total"], 100)
+        self.assertEqual(summary[0]["jumlah_transaksi"], 1)
 
 
 if __name__ == "__main__":

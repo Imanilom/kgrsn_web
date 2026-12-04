@@ -5,7 +5,7 @@ dan mengalokasikan qty ke masing-masing PO detail.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload, selectinload
-from sqlalchemy import func, and_
+from sqlalchemy import func, and_, or_
 from typing import Optional, List
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -561,6 +561,10 @@ def belanja_summary_harian(
         q = q.filter(models.TransaksiBelanja.tanggal_belanja >= dari_date)
     if sampai_date:
         q = q.filter(models.TransaksiBelanja.tanggal_belanja <= sampai_date)
+    q = q.filter(or_(
+        models.TransaksiBelanja.auto_po_id.is_(None),
+        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+    ))
     transaksi_list = q.order_by(models.TransaksiBelanja.tanggal_belanja.desc()).all()
 
     # Group by tanggal
@@ -1521,6 +1525,10 @@ def _serialize_transaksi(t: models.TransaksiBelanja, detail: bool = False) -> di
         "supplier_nama": t.supplier.nama if t.supplier else t.supplier_nama,
         "total": float(t.total or 0),
         "status": t.status.value if t.status else "draft",
+        "auto_po_id": t.auto_po_id,
+        "receipt_confirmed_at": t.receipt_confirmed_at.isoformat() if t.receipt_confirmed_at else None,
+        "receipt_status": t.receipt_status or "pending",
+        "is_estimasi": t.auto_po_id is not None and t.receipt_confirmed_at is None,
         "catatan": t.catatan,
         "hutang_id": t.hutang_id,
         "created_at": str(t.created_at) if t.created_at else None,

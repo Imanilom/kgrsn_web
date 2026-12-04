@@ -21,6 +21,7 @@ from routers.jadwal_pm import _terpakai_mingguan
 from routers.invoice import add_invoice_detail, generate_invoice, update_invoice_detail
 from routers.po import (
     _po_purchase_health,
+    get_po_belanja_status,
     list_pending_supplier_receipts,
     recommend_po_suppliers,
     save_po_supplier_mapping,
@@ -159,6 +160,8 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertTrue(estimate_health["transactions"][0]["estimasi"])
         self.assertEqual(estimate_health["transactions"][0]["supplier_id"], self.supplier.id)
         self.assertEqual(estimate_health["transactions"][0]["receipt_status"], "pending")
+        estimate_progress = get_po_belanja_status(self.po.id, self.db, None)
+        self.assertEqual(estimate_progress[0]["qty_terbeli"], 0)
 
         result = confirm_po_supplier_receipt(
             self.db,
@@ -204,6 +207,8 @@ class POSupplierDebtTests(unittest.TestCase):
         actual_health = _po_purchase_health(self.db, self.po)
         self.assertEqual(actual_health["items"][0]["qty_terbeli"], 4)
         self.assertEqual(actual_health["nilai_belanja_tambahan"], 500)
+        actual_progress = get_po_belanja_status(self.po.id, self.db, None)
+        self.assertEqual(actual_progress[0]["qty_terbeli"], 4)
 
     def test_unmatched_supplier_prevents_automatic_debt_creation(self):
         self.db.query(models.DapurItemSupplier).delete()

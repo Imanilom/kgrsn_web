@@ -1587,9 +1587,19 @@ def get_po_belanja_status(
     for d in details:
         qty_terbeli = db.query(
             sqlfunc.coalesce(sqlfunc.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+        ).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
         ).filter(
             models.BelanjaPOAlokasi.po_detail_id == d.id,
             models.BelanjaPOAlokasi.status != "superseded",
+            or_(
+                models.TransaksiBelanja.auto_po_id.is_(None),
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
         ).scalar()
         qty_sisa = float(d.qty) - float(qty_terbeli)
         result.append({

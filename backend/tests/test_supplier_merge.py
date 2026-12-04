@@ -4,12 +4,17 @@ from decimal import Decimal
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 import models
 import schemas
 from database import Base
-from routers.supplier import merge_duplicate_suppliers, merge_supplier
+from routers.supplier import (
+    _supplier_merge_integrity_detail,
+    merge_duplicate_suppliers,
+    merge_supplier,
+)
 
 
 class SupplierMergeTests(unittest.TestCase):
@@ -269,6 +274,40 @@ class SupplierMergeTests(unittest.TestCase):
                 None,
             )
         self.assertEqual(error.exception.status_code, 400)
+
+    def test_auto_po_conflict_error_identifies_po_and_transaction_numbers(self):
+        po = models.PurchaseOrder(
+            nomor_po="PO-MERGE-DIAGNOSTIC",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 1, 1),
+        )
+        self.db.add(po)
+        self.db.flush()
+        self.db.add_all([
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-MERGE-DIAG-S",
+                tanggal_belanja=date(2026, 1, 1),
+                supplier_id=self.source.id,
+                auto_po_id=po.id,
+            ),
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-MERGE-DIAG-T",
+                tanggal_belanja=date(2026, 1, 1),
+                supplier_id=self.target.id,
+                auto_po_id=po.id,
+            ),
+        ])
+        self.db.commit()
+
+        detail = _supplier_merge_integrity_detail(
+            IntegrityError("statement", None, Exception("uq_transaksi_auto_po_supplier")),
+            self.db,
+            [self.source.id, self.target.id],
+        )
+
+        self.assertIn("PO-MERGE-DIAGNOSTIC", detail)
+        self.assertIn("BLJ-MERGE-DIAG-S", detail)
+        self.assertIn("BLJ-MERGE-DIAG-T", detail)
 
     def test_bulk_merge_uses_normalized_names_and_leaves_different_names_alone(self):
         first = models.Supplier(kode="SUP-AUTO-1", nama="H.Zaenal")

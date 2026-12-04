@@ -376,6 +376,14 @@ export default function BelanjaIndex() {
           ...group,
           transactions,
           total: transactions.reduce((sum, transaction) => sum + transaction.total, 0),
+          totalActual: transactions.reduce(
+            (sum, transaction) => sum + (!transaction.transaction.is_estimasi ? transaction.total : 0),
+            0,
+          ),
+          totalEstimate: transactions.reduce(
+            (sum, transaction) => sum + (transaction.transaction.is_estimasi ? transaction.total : 0),
+            0,
+          ),
         };
       })
       .sort((a, b) => (
@@ -392,14 +400,23 @@ export default function BelanjaIndex() {
     });
     return list.filter(transaction => transactionIds.has(transaction.id));
   }, [list, dapurGroups]);
-  const unpaidList = visibleList.filter(transaction => transaction.status !== "lunas");
+  const visibleActualList = visibleList.filter(transaction => !transaction.is_estimasi);
+  const visibleEstimateList = visibleList.filter(transaction => transaction.is_estimasi);
+  const unpaidList = visibleActualList.filter(transaction => transaction.status !== "lunas");
   const allUnpaidSelected = unpaidList.length > 0 && unpaidList.every(transaction => selected.includes(transaction.id));
   const toggleSelectAll = () => {
     setSelected(allUnpaidSelected ? [] : unpaidList.map(transaction => transaction.id));
   };
   const totalVisibleValue = filter.dapur_id
-    ? dapurGroups.reduce((sum, group) => sum + group.total, 0)
-    : visibleList.reduce((sum, transaction) => sum + transaction.total, 0);
+    ? dapurGroups.reduce((sum, group) => sum + group.suppliers.reduce(
+      (supplierTotal, supplier) => supplierTotal + supplier.transactions.reduce(
+        (transactionTotal, { transaction, total }) =>
+          transactionTotal + (!transaction.is_estimasi ? total : 0),
+        0,
+      ),
+      0,
+    ), 0)
+    : visibleActualList.reduce((sum, transaction) => sum + transaction.total, 0);
 
   const visibleSummaryHarian = useMemo(() => {
     if (!filter.dapur_id) return summaryHarian;
@@ -408,6 +425,7 @@ export default function BelanjaIndex() {
     const perDay = new Map();
     selectedGroup.suppliers.forEach(supplier => {
       supplier.transactions.forEach(({ transaction, total }) => {
+        if (transaction.is_estimasi) return;
         const date = transaction.tanggal_belanja;
         if (!perDay.has(date)) {
           perDay.set(date, {
@@ -566,15 +584,19 @@ export default function BelanjaIndex() {
 
       {/* Summary */}
       {visibleList.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginBottom: 16 }}>
           {[
-            { label: "Total Transaksi", value: visibleList.length, color: "var(--color-primary)", icon: "🛒" },
-            { label: "Total Nilai", value: formatRupiah(totalVisibleValue), color: "#374151", icon: "💰" },
-            { label: "Draft / Belum Lunas", value: visibleList.filter(t => t.status === "draft").length, color: "#f59e0b", icon: "📝" },
+            { label: "Transaksi Aktual", value: visibleActualList.length, color: "var(--color-primary)", icon: "🛒" },
+            { label: "Nilai Belanja Aktual", value: formatRupiah(totalVisibleValue), color: "#374151", icon: "💰" },
+            { label: "Draft / Belum Lunas (Aktual)", value: visibleActualList.filter(t => t.status === "draft").length, color: "#f59e0b", icon: "📝" },
+            { label: "Estimasi PO · Belum Dibeli", value: visibleEstimateList.length, color: "#b45309", icon: "📋" },
           ].map(c => (
             <div key={c.label} className="card" style={{ padding: "12px 16px" }}>
               <div style={{ fontSize: 11, color: "var(--color-muted)", fontWeight: 600 }}>{c.icon} {c.label}</div>
               <div style={{ fontSize: 20, fontWeight: 800, color: c.color, marginTop: 4 }}>{c.value}</div>
+              {c.label.startsWith("Estimasi PO") && (
+                <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>Menunggu nota aktual di halaman PO</div>
+              )}
             </div>
           ))}
         </div>
@@ -615,9 +637,18 @@ export default function BelanjaIndex() {
                     {dateGroup.transactions.length} transaksi
                   </div>
                 </div>
-                <strong style={{ fontSize: 16, color: "var(--color-primary)" }}>
-                  {formatRupiah(dateGroup.total)}
-                </strong>
+                <div style={{ textAlign: "right" }}>
+                  {dateGroup.totalActual > 0 && (
+                    <strong style={{ display: "block", fontSize: 16, color: "var(--color-primary)" }}>
+                      Aktual {formatRupiah(dateGroup.totalActual)}
+                    </strong>
+                  )}
+                  {dateGroup.totalEstimate > 0 && (
+                    <span style={{ display: "block", fontSize: 12, color: "#b45309" }}>
+                      Estimasi belum dibeli {formatRupiah(dateGroup.totalEstimate)}
+                    </span>
+                  )}
+                </div>
               </div>
               {dateGroup.transactions.map(({ transaction: t, details, total, isPrimaryGroup, dapurNames }) => {
                 const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
@@ -627,7 +658,7 @@ export default function BelanjaIndex() {
                 return (
                   <div key={rowKey} style={{ padding: "10px 14px", borderTop: "1px solid var(--color-border)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                      {isPrimaryGroup && canPayOrConsolidate && t.status !== "lunas" && (
+                      {isPrimaryGroup && canPayOrConsolidate && !t.is_estimasi && t.status !== "lunas" && (
                         <div
                           className={`check-box ${isSelected ? "checked" : ""}`}
                           onClick={() => toggleSelect(t.id)}
@@ -642,6 +673,11 @@ export default function BelanjaIndex() {
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <span style={{ fontWeight: 800, color: "var(--color-primary)", fontSize: 14 }}>{t.nomor_transaksi}</span>
                           <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: sc.bg, color: sc.text }}>{sc.label}</span>
+                          {t.is_estimasi && (
+                            <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: "#fff7ed", color: "#b45309" }}>
+                              ESTIMASI · BELUM DIBELI
+                            </span>
+                          )}
                           {t.hutang_id && <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>🔗 Hutang</span>}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
@@ -652,10 +688,13 @@ export default function BelanjaIndex() {
                         <div style={{ fontWeight: 900, fontSize: 16, color: "var(--color-primary)" }}>{formatRupiah(total)}</div>
                         <div style={{ display: "flex", gap: 6, marginTop: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
                           <Link href={`/belanja/${t.id}`} className="btn btn-ghost btn-sm">Detail</Link>
-                          {isPrimaryGroup && canPayOrConsolidate && t.status === "draft" && (
+                          {t.is_estimasi && t.auto_po_id && (
+                            <Link href={`/po/${t.auto_po_id}#supplier-receipts`} className="btn btn-primary btn-sm">Catat nota di PO</Link>
+                          )}
+                          {isPrimaryGroup && canPayOrConsolidate && !t.is_estimasi && t.status === "draft" && (
                             <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
                           )}
-                          {isPrimaryGroup && !["auditor", "admin_koperasi"].includes(user?.role) && (
+                          {isPrimaryGroup && !t.is_estimasi && !["auditor", "admin_koperasi"].includes(user?.role) && (
                             <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
                           )}
                         </div>
@@ -668,7 +707,7 @@ export default function BelanjaIndex() {
                           <thead>
                             <tr style={{ background: "#f1f5f9" }}>
                               <th style={{ padding: "6px 8px", textAlign: "left" }}>Item</th>
-                              <th style={{ padding: "6px 8px", textAlign: "right" }}>Qty Beli</th>
+                              <th style={{ padding: "6px 8px", textAlign: "right" }}>{t.is_estimasi ? "Qty Rencana" : "Qty Beli"}</th>
                               <th style={{ padding: "6px 8px", textAlign: "right" }}>Harga</th>
                               <th style={{ padding: "6px 8px", textAlign: "right" }}>Subtotal</th>
                               <th style={{ padding: "6px 8px" }}>Alokasi PO</th>

@@ -58,6 +58,7 @@ export default function BelanjaDetail() {
   if (!data) return null;
 
   const sc = STATUS_COLOR[data.status] || STATUS_COLOR.draft;
+  const isEstimate = data.is_estimasi;
 
   return (
     <div>
@@ -66,26 +67,40 @@ export default function BelanjaDetail() {
           <h1 className="page-title">🛒 {data.nomor_transaksi}</h1>
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 4 }}>
             <span style={{ padding: "3px 10px", borderRadius: 99, fontSize: 12, fontWeight: 700, background: sc.bg, color: sc.text }}>{sc.label}</span>
+            {isEstimate && (
+              <span style={{ padding: "3px 10px", borderRadius: 99, fontSize: 12, fontWeight: 700, background: "#fff7ed", color: "#b45309" }}>
+                ESTIMASI · BELUM DIBELI
+              </span>
+            )}
             <span style={{ color: "var(--color-muted)", fontSize: 13 }}>📅 {formatDate(data.tanggal_belanja)}</span>
             {data.supplier_nama && <span style={{ color: "var(--color-muted)", fontSize: 13 }}>🏭 {data.supplier_nama}</span>}
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          {user?.role !== "auditor" && <Link href={`/belanja/edit/${id}`} className="btn btn-ghost" style={{ color: "#4f46e5", border: "1px solid #e0e7ff" }}>✏️ Edit</Link>}
-          {data.status === "draft" && !["auditor", "admin_koperasi"].includes(user?.role) && (
+          {isEstimate && data.auto_po_id && (
+            <Link href={`/po/${data.auto_po_id}#supplier-receipts`} className="btn btn-primary">Catat nota aktual di PO</Link>
+          )}
+          {!isEstimate && user?.role !== "auditor" && <Link href={`/belanja/edit/${id}`} className="btn btn-ghost" style={{ color: "#4f46e5", border: "1px solid #e0e7ff" }}>✏️ Edit</Link>}
+          {!isEstimate && data.status === "draft" && !["auditor", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-success" onClick={handleBayar}>✓ Tandai Lunas</button>
           )}
-          {!["auditor", "admin_koperasi"].includes(user?.role) && (
+          {!isEstimate && !["auditor", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-ghost" style={{ color: "#ef4444" }} onClick={handleDelete}>🗑️ Hapus</button>
           )}
           <Link href="/belanja" className="btn btn-ghost">← Daftar Belanja</Link>
         </div>
       </div>
 
+      {isEstimate && (
+        <div className="alert alert-warning" style={{ marginBottom: 16 }}>
+          Ini adalah nilai rencana dari PO, bukan pembelian aktual. Qty dan harga baru dihitung sebagai belanja setelah nota supplier dicatat dan dikonfirmasi.
+        </div>
+      )}
+
       {/* Summary Cards */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginBottom: 20 }}>
         {[
-          { label: "Total Belanja", value: formatRupiah(data.total), color: "var(--color-primary)", icon: "💰" },
+          { label: isEstimate ? "Estimasi Belanja (Rencana)" : "Total Belanja Aktual", value: formatRupiah(data.total), color: "var(--color-primary)", icon: "💰" },
           { label: "Jumlah Item", value: `${data.details?.length || 0} item`, color: "#374151", icon: "📦" },
           { label: "Supplier", value: data.supplier_nama || "—", color: "#374151", icon: "🏭" },
           { label: "Status Hutang", value: data.hutang_id ? "Terkonsolidasi" : "Belum", color: data.hutang_id ? "#059669" : "#f59e0b", icon: "🔗" },
@@ -99,7 +114,9 @@ export default function BelanjaDetail() {
 
       {/* Detail Items */}
       <div className="card">
-        <div className="card-title" style={{ marginBottom: 16 }}>📦 Detail Item & Alokasi PO</div>
+        <div className="card-title" style={{ marginBottom: 16 }}>
+          📦 {isEstimate ? "Item Rencana & Alokasi PO" : "Detail Item & Alokasi PO"}
+        </div>
         {data.details?.map((d, idx) => {
           const totalAlokasiQty = d.alokasi?.reduce((s, a) => s + a.qty_alokasi, 0) || 0;
           const sisaQty = d.qty_beli - totalAlokasiQty;
@@ -116,14 +133,16 @@ export default function BelanjaDetail() {
                 <div>
                   <span style={{ fontWeight: 700, fontSize: 14 }}>{d.nama_item}</span>
                   <span style={{ color: "var(--color-muted)", fontSize: 12, marginLeft: 8 }}>
-                    {d.qty_beli} {d.satuan} × {formatRupiah(d.harga_satuan)}
+                    {isEstimate ? "Rencana: " : ""}{d.qty_beli} {d.satuan} × {formatRupiah(d.harga_satuan)}
                   </span>
                 </div>
                 <div style={{ textAlign: "right" }}>
                   <div style={{ fontWeight: 800, fontSize: 16 }} className="rupiah">{formatRupiah(d.subtotal)}</div>
                   {d.alokasi?.length > 0 && (
                     <div style={{ fontSize: 11, color: sisaQty > 0 ? "#f59e0b" : "#22c55e", marginTop: 2 }}>
-                      {sisaQty > 0 ? `⚠️ ${sisaQty} ${d.satuan} belum dialokasi` : `✓ Semua dialokasi ke ${d.alokasi.length} PO`}
+                      {sisaQty > 0
+                        ? `⚠️ ${sisaQty} ${d.satuan} belum dialokasi`
+                        : `✓ Semua ${isEstimate ? "rencana " : ""}dialokasi ke ${d.alokasi.length} PO`}
                     </div>
                   )}
                 </div>
@@ -137,7 +156,7 @@ export default function BelanjaDetail() {
                       <th style={{ padding: "6px 16px", textAlign: "left", color: "#6366f1" }}>Nomor PO</th>
                       <th style={{ padding: "6px 16px", textAlign: "left", color: "#6366f1" }}>Tanggal PO</th>
                       <th style={{ padding: "6px 16px", textAlign: "left", color: "#6366f1" }}>Dapur</th>
-                      <th style={{ padding: "6px 16px", textAlign: "right", color: "#6366f1" }}>Qty Alokasi</th>
+                      <th style={{ padding: "6px 16px", textAlign: "right", color: "#6366f1" }}>{isEstimate ? "Qty Rencana" : "Qty Alokasi"}</th>
                       <th style={{ padding: "6px 16px", textAlign: "right", color: "#6366f1" }}>Subtotal</th>
                       <th style={{ padding: "6px 16px", textAlign: "center", color: "#6366f1" }}>Aksi</th>
                     </tr>
@@ -188,7 +207,9 @@ export default function BelanjaDetail() {
         {/* Total */}
         <div style={{ borderTop: "2px solid var(--color-border)", paddingTop: 12, display: "flex", justifyContent: "flex-end" }}>
           <div style={{ textAlign: "right" }}>
-            <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Total Belanja</div>
+            <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
+              {isEstimate ? "Total Estimasi (Belum Dibeli)" : "Total Belanja Aktual"}
+            </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: "var(--color-primary)" }} className="rupiah">{formatRupiah(data.total)}</div>
           </div>
         </div>

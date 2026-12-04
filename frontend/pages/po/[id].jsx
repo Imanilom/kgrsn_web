@@ -1158,7 +1158,7 @@ export default function PODetail() {
           <div className="card-title" style={{ marginBottom: 16 }}>💰 Ringkasan Nilai</div>
           {isAdmin && (
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 0", borderBottom: "1px solid var(--color-border)" }}>
-              <span style={{ color: "var(--color-muted)", fontSize: 13 }}>Total Harga Beli</span>
+              <span style={{ color: "var(--color-muted)", fontSize: 13 }}>Total Estimasi Belanja (Rencana)</span>
               <span style={{ fontWeight: 700, fontSize: 18 }} className="rupiah">{formatRupiah(totalHargaBeli)}</span>
             </div>
           )}
@@ -1202,8 +1202,8 @@ export default function PODetail() {
                 <th>Satuan</th>
                 {isAdmin ? (
                   <>
-                    <th style={{ textAlign: "right" }}>Harga Beli</th>
-                    <th style={{ textAlign: "right" }}>Subtotal Beli</th>
+                    <th style={{ textAlign: "right" }}>Harga Beli Rencana</th>
+                    <th style={{ textAlign: "right" }}>Subtotal Rencana</th>
                     <th style={{ textAlign: "right" }}>Harga Jual</th>
                     <th style={{ textAlign: "right" }}>Subtotal Jual</th>
                   </>
@@ -1323,7 +1323,7 @@ export default function PODetail() {
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: isAdmin ? "1fr 1fr" : "1fr", gap: 12 }}>
                     <div>
-                      <label className="form-label" style={{ fontSize: 12 }}>Harga Beli (Rp) *</label>
+                      <label className="form-label" style={{ fontSize: 12 }}>Harga Beli Rencana (Rp) *</label>
                       <input className="form-control" type="number" min="0" step="1" placeholder="Rp"
                         value={addManual.harga_satuan} onChange={e => setAddManual({ ...addManual, harga_satuan: e.target.value })} />
                     </div>
