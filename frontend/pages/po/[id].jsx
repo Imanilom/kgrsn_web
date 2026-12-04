@@ -1,8 +1,9 @@
-import { useEffect, useState, useCallback, useMemo, memo } from "react";
+import { Fragment, useEffect, useState, useCallback, useMemo, memo } from "react";
 import { useRouter } from "next/router";
-import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi } from "@/lib/api";
+import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi, belanjaApi } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
+import SupplierPicker from "@/components/SupplierPicker";
 
 export default function PODetail() {
   const router = useRouter();
@@ -19,6 +20,8 @@ export default function PODetail() {
   const [purchaseHealth, setPurchaseHealth] = useState(null);
   const [supplierReceiptStatus, setSupplierReceiptStatus] = useState(null);
   const [supplierList, setSupplierList] = useState([]);
+  const [editingTransaction, setEditingTransaction] = useState(null);
+  const [savingTransaction, setSavingTransaction] = useState(false);
   const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
@@ -325,6 +328,54 @@ export default function PODetail() {
       load();
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal menghapus item");
+    }
+  };
+
+  const openTransactionEdit = async (transactionId) => {
+    try {
+      setError("");
+      const { data } = await belanjaApi.get(transactionId);
+      setEditingTransaction({
+        id: data.id,
+        supplier_id: String(data.supplier_id || ""),
+        supplier_nama: data.supplier_nama || "",
+        details: (data.details || []).map(detail => ({
+          ...detail,
+          harga_satuan: String(detail.harga_satuan ?? 0),
+        })),
+      });
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal memuat detail transaksi belanja");
+    }
+  };
+
+  const handleSaveTransactionEdit = async () => {
+    if (!editingTransaction?.supplier_id) {
+      setError("Pilih supplier transaksi");
+      return;
+    }
+    const details = editingTransaction.details.map(detail => ({
+      detail_id: detail.id,
+      harga_satuan: Number(detail.harga_satuan),
+    }));
+    if (details.some(detail => !Number.isFinite(detail.harga_satuan) || detail.harga_satuan < 0)) {
+      setError("Harga item harus berupa angka nol atau lebih");
+      return;
+    }
+
+    setSavingTransaction(true);
+    try {
+      await belanjaApi.updatePoTransaction(editingTransaction.id, id, {
+        supplier_id: Number(editingTransaction.supplier_id),
+        details,
+      });
+      setEditingTransaction(null);
+      showSuccess("Harga dan supplier transaksi berhasil diperbarui");
+      load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal memperbarui transaksi belanja");
+    } finally {
+      setSavingTransaction(false);
     }
   };
 
@@ -712,25 +763,29 @@ export default function PODetail() {
                 {supplierReceiptStatus.unresolved.map(item => (
                   <div key={item.po_detail_id} className="supplier-mapping-card">
                     <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
-                    {canManageSupplierReceipts && po.status === "draft" && item.item_id ? (
+                    {canManageSupplierReceipts && po.status !== "cancelled" ? (
                       <>
-                        <select className="form-control"
+                        {!item.item_id && (
+                          <span style={{ fontSize: 12, color: "var(--color-muted)" }}>
+                            Item ini belum terhubung ke Master Item; supplier tetap disimpan khusus untuk baris PO ini.
+                          </span>
+                        )}
+                        <SupplierPicker
+                          compact
+                          suppliers={supplierList}
                           value={selectedSupplierByDetail[item.po_detail_id] || ""}
-                          onChange={event => setSelectedSupplierByDetail(current => ({
+                          allowCreate={canManageSupplierReceipts}
+                          placeholder="Pilih atau tambah supplier..."
+                          onChange={supplierId => setSelectedSupplierByDetail(current => ({
                             ...current,
-                            [item.po_detail_id]: event.target.value,
-                          }))}>
-                          <option value="">Pilih supplier</option>
-                          {supplierList.map(supplier => (
-                            <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
-                          ))}
-                        </select>
-                        <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan pemetaan supplier</button>
+                            [item.po_detail_id]: supplierId || "",
+                          }))}
+                          onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
+                        />
+                        <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan supplier</button>
                       </>
-                    ) : !item.item_id ? (
-                      <span style={{ fontSize: 12 }}>Item belum cocok dengan Master Item; <Link href="/master-item">petakan item terlebih dahulu</Link>.</span>
                     ) : canManageSupplierReceipts ? (
-                      <span style={{ fontSize: 12, color: "var(--color-muted)" }}>Pemetaan hanya dapat diubah saat PO masih draft.</span>
+                      <span style={{ fontSize: 12, color: "var(--color-muted)" }}>PO dibatalkan; supplier tidak dapat dipetakan.</span>
                     ) : null}
                   </div>
                 ))}
@@ -755,10 +810,19 @@ export default function PODetail() {
                         : " · Nota belum masuk"}
                   </div>
                 </div>
-                {canManageSupplierReceipts && supplier.receipt_status !== "confirmed" && (
-                  <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
-                    {supplier.receipt_status === "partial" ? "Lanjutkan input nota" : "Input nota supplier"}
-                  </button>
+                {(canManageSupplierReceipts && supplier.receipt_status !== "confirmed" || isAdmin) && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {canManageSupplierReceipts && supplier.receipt_status !== "confirmed" && (
+                      <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
+                        {supplier.receipt_status === "partial" ? "Lanjutkan input nota" : "Input nota supplier"}
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <Link className="btn btn-ghost btn-sm" href={`/belanja/${supplier.transaksi_id}`}>
+                        Buka transaksi belanja
+                      </Link>
+                    )}
+                  </div>
                 )}
               </div>
               {receiptSupplierId === supplier.supplier_id && (
@@ -924,24 +988,86 @@ export default function PODetail() {
             <div className="table-wrapper">
               <table>
                 <thead>
-                  <tr><th>Tanggal / Transaksi</th><th>Supplier</th><th>Item / Qty</th><th style={{ textAlign: "right" }}>Nilai</th></tr>
+                  <tr>
+                    <th>Tanggal / Transaksi</th><th>Supplier</th><th>Item / Qty</th>
+                    <th style={{ textAlign: "right" }}>Nilai</th>
+                    {isAdmin && <th style={{ textAlign: "center" }}>Aksi</th>}
+                  </tr>
                 </thead>
                 <tbody>
                   {purchaseHealth.transactions.map(transaction => (
-                    <tr key={transaction.id}>
-                      <td>
-                        {isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}
-                        {transaction.estimasi && <span style={{ marginLeft: 6, color: "#b45309", fontSize: 10, fontWeight: 700 }}>ESTIMASI</span>}
-                        <div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div>
-                      </td>
-                      <td>{transaction.supplier_nama || "—"}</td>
-                      <td>{transaction.details.map((detail, index) => (
-                        <div key={`${detail.nama_item}-${index}`} style={{ fontSize: 12, marginBottom: 3 }}>
-                          {detail.nama_item} · {detail.qty_ke_po} {detail.tambahan_di_luar_rencana ? "(tambahan)" : ""}
-                        </div>
-                      ))}</td>
-                      <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(transaction.total_dialokasikan_ke_po)}</td>
-                    </tr>
+                    <Fragment key={transaction.id}>
+                      <tr>
+                        <td>
+                          {isAdmin ? <Link href={`/belanja/${transaction.id}`}>{transaction.nomor_transaksi}</Link> : transaction.nomor_transaksi}
+                          {transaction.estimasi && <span style={{ marginLeft: 6, color: "#b45309", fontSize: 10, fontWeight: 700 }}>ESTIMASI</span>}
+                          <div style={{ color: "var(--color-muted)", fontSize: 11 }}>{formatDate(transaction.tanggal_belanja)}</div>
+                        </td>
+                        <td>{transaction.supplier_nama || "—"}</td>
+                        <td>{transaction.details.map((detail, index) => (
+                          <div key={`${detail.nama_item}-${index}`} style={{ fontSize: 12, marginBottom: 3 }}>
+                            {detail.nama_item} · {detail.qty_ke_po} {detail.tambahan_di_luar_rencana ? "(tambahan)" : ""}
+                          </div>
+                        ))}</td>
+                        <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(transaction.total_dialokasikan_ke_po)}</td>
+                        {isAdmin && (
+                          <td style={{ textAlign: "center" }}>
+                            <button className="btn btn-ghost btn-sm" onClick={() => openTransactionEdit(transaction.id)}>
+                              ✏️ Edit
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                      {editingTransaction?.id === transaction.id && (
+                        <tr>
+                          <td colSpan={isAdmin ? 5 : 4} style={{ background: "#f8fafc", padding: 16 }}>
+                            <div style={{ display: "grid", gap: 12 }}>
+                              <label style={{ display: "grid", gap: 5, maxWidth: 420 }}>
+                                <span className="form-label">Supplier transaksi</span>
+                                <select className="form-control" value={editingTransaction.supplier_id}
+                                  onChange={event => setEditingTransaction(current => ({ ...current, supplier_id: event.target.value }))}>
+                                  <option value="">Pilih supplier</option>
+                                  {editingTransaction.supplier_id && !supplierList.some(supplier => String(supplier.id) === editingTransaction.supplier_id) && (
+                                    <option value={editingTransaction.supplier_id}>{editingTransaction.supplier_nama} (saat ini)</option>
+                                  )}
+                                  {supplierList.map(supplier => (
+                                    <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <div>
+                                <div className="form-label" style={{ marginBottom: 8 }}>Harga beli aktual</div>
+                                {editingTransaction.details.map(detail => (
+                                  <label key={detail.id} style={{ display: "grid", gridTemplateColumns: "minmax(160px, 1fr) 150px", alignItems: "center", gap: 12, marginBottom: 8 }}>
+                                    <span>{detail.nama_item} · {detail.qty_beli} {detail.satuan || ""}</span>
+                                    <input className="form-control" type="number" min="0" step="0.01"
+                                      aria-label={`Harga ${detail.nama_item}`}
+                                      value={detail.harga_satuan}
+                                      onChange={event => setEditingTransaction(current => ({
+                                        ...current,
+                                        details: current.details.map(item => item.id === detail.id
+                                          ? { ...item, harga_satuan: event.target.value }
+                                          : item),
+                                      }))} />
+                                  </label>
+                                ))}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
+                                Perubahan berlaku untuk seluruh transaksi. Total hutang akan disesuaikan dengan pembayaran yang sudah tercatat; harga baru di bawah jumlah terbayar akan ditolak.
+                              </div>
+                              <div style={{ display: "flex", gap: 8 }}>
+                                <button className="btn btn-primary btn-sm" onClick={handleSaveTransactionEdit} disabled={savingTransaction}>
+                                  {savingTransaction ? "Menyimpan..." : "Simpan perubahan"}
+                                </button>
+                                <button className="btn btn-ghost btn-sm" onClick={() => setEditingTransaction(null)} disabled={savingTransaction}>
+                                  Batal
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>

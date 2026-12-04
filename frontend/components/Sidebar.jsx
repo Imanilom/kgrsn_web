@@ -202,7 +202,7 @@ export default function Sidebar({ isOpen, onClose }) {
                       </div>
                     )}
                     <Link
-                      href="/po"
+                      href={pendingReceiptCount > 0 ? "/#pending-receipt-queue" : "/po"}
                       onClick={handleNavClick}
                       style={{
                         display: "inline-block",
@@ -212,7 +212,7 @@ export default function Sidebar({ isOpen, onClose }) {
                         textDecoration: "none",
                       }}
                     >
-                      Buka daftar PO →
+                      {pendingReceiptCount > 0 ? "Lihat antrean nota →" : "Buka daftar PO →"}
                     </Link>
                   </div>
                 )}

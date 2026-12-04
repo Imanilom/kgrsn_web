@@ -343,6 +343,7 @@ class InvoiceDetail(Base):
     invoice_id = Column(Integer, ForeignKey("invoice.id"), nullable=False)
     urutan = Column(Integer, nullable=False, default=0, server_default="0")
     po_detail_id = Column(Integer, ForeignKey("po_detail.id"), nullable=True)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=True)
     nama_item = Column(String(200), nullable=False)
     qty = Column(Numeric(10, 3), default=0)
     qty_po = Column(Numeric(10, 3), nullable=True)         # Qty dari PO asli
@@ -355,6 +356,11 @@ class InvoiceDetail(Base):
     # Relationships
     invoice = relationship("Invoice", back_populates="details")
     po_detail = relationship("PODetail")
+    supplier = relationship("Supplier", lazy="joined")
+
+    @property
+    def supplier_nama(self):
+        return self.supplier.nama if self.supplier else None
 
 
 class SuratJalan(Base):

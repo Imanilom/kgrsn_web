@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { belanjaApi, supplierApi, belanjaHarianApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
@@ -123,13 +123,100 @@ export default function BelanjaIndex() {
     }
   };
 
-  const toggleExpand = (id) => setExpanded(p => ({ ...p, [id]: !p[id] }));
   const toggleSelect = (id) => setSelected(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
   const unpaidList = list.filter(t => t.status !== "lunas");
   const allUnpaidSelected = unpaidList.length > 0 && unpaidList.every(t => selected.includes(t.id));
   const toggleSelectAll = () => {
     setSelected(allUnpaidSelected ? [] : unpaidList.map(t => t.id));
   };
+
+  const dapurGroups = useMemo(() => {
+    const groups = new Map();
+    const getGroup = (id, name) => {
+      const key = id == null ? `name:${name || "unknown"}` : `dapur:${id}`;
+      if (!groups.has(key)) {
+        groups.set(key, { id: key, name: name || "Dapur tidak diketahui", transactions: [], total: 0 });
+      }
+      return groups.get(key);
+    };
+
+    list.forEach(transaction => {
+      const transactionGroups = new Map();
+      const ensureTransactionGroup = (group, detail) => {
+        if (!transactionGroups.has(group.id)) {
+          transactionGroups.set(group.id, {
+            transaction,
+            details: new Map(),
+            total: 0,
+            isPrimaryGroup: transactionGroups.size === 0,
+          });
+        }
+        const view = transactionGroups.get(group.id);
+        if (!view.details.has(detail.id)) {
+          view.details.set(detail.id, {
+            detail,
+            qty: 0,
+            subtotal: 0,
+            allocations: [],
+          });
+        }
+        return view.details.get(detail.id);
+      };
+
+      (transaction.details || []).forEach(detail => {
+        let allocatedQty = 0;
+        let allocatedSubtotal = 0;
+        (detail.alokasi || [])
+          .filter(allocation => allocation.status !== "superseded")
+          .forEach(allocation => {
+            const qty = Number(allocation.qty_alokasi) || 0;
+            const subtotal = allocation.subtotal != null
+              ? Number(allocation.subtotal)
+              : qty * (Number(allocation.harga_satuan) || Number(detail.harga_satuan) || 0);
+            const group = getGroup(allocation.dapur_id, allocation.dapur);
+            const detailView = ensureTransactionGroup(group, detail);
+            detailView.qty += qty;
+            detailView.subtotal += subtotal;
+            detailView.allocations.push(allocation);
+            allocatedQty += qty;
+            allocatedSubtotal += subtotal;
+          });
+
+        const unallocatedQty = Math.max(0, (Number(detail.qty_beli) || 0) - allocatedQty);
+        const unallocatedSubtotal = Math.max(0, (Number(detail.subtotal) || 0) - allocatedSubtotal);
+        if (unallocatedQty > 0.000001 || unallocatedSubtotal > 0.01) {
+          const group = getGroup("unallocated", "Belum dialokasikan");
+          const detailView = ensureTransactionGroup(group, detail);
+          detailView.qty += unallocatedQty;
+          detailView.subtotal += unallocatedSubtotal;
+        }
+      });
+
+      if (transactionGroups.size === 0) {
+        const group = getGroup("unallocated", "Belum dialokasikan");
+        transactionGroups.set(group.id, {
+          transaction,
+          details: new Map(),
+          total: Number(transaction.total) || 0,
+          isPrimaryGroup: true,
+        });
+      }
+
+      transactionGroups.forEach((view, groupId) => {
+        view.details = Array.from(view.details.values());
+        view.total = view.details.reduce((sum, detail) => sum + detail.subtotal, view.total);
+        const group = groups.get(groupId);
+        group.transactions.push(view);
+        group.total += view.total;
+      });
+    });
+
+    return Array.from(groups.values()).sort((a, b) => {
+      if (a.id === "dapur:unallocated") return 1;
+      if (b.id === "dapur:unallocated") return -1;
+      return a.name.localeCompare(b.name, "id");
+    });
+  }, [list]);
 
   const totalSelected = selected.reduce((s, id) => s + (list.find(t => t.id === id)?.total || 0), 0);
   const isAuditor = user?.role === "auditor";
@@ -270,14 +357,21 @@ export default function BelanjaIndex() {
               Pilih semua transaksi belum lunas ({unpaidList.length})
             </span>
           </div>}
-          {list.map(t => {
+          {dapurGroups.map(group => (
+            <section key={group.id} style={{ marginBottom: 22 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "0 2px 10px" }}>
+                <h2 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>🏠 {group.name}</h2>
+                <strong style={{ fontSize: 13 }}>{formatRupiah(group.total)}</strong>
+              </div>
+              {group.transactions.map(({ transaction: t, details, total, isPrimaryGroup }) => {
           const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
-          const isExpanded = expanded[t.id];
+          const rowKey = `${t.id}-${group.id}`;
+          const isExpanded = expanded[rowKey];
           const isSelected = selected.includes(t.id);
           return (
-            <div key={t.id} className="belanja-row" style={{ borderLeft: `4px solid ${t.status === "lunas" ? "#10b981" : t.status === "sebagian" ? "#f59e0b" : "#e2e8f0"}` }}>
+            <div key={rowKey} className="belanja-row" style={{ borderLeft: `4px solid ${t.status === "lunas" ? "#10b981" : t.status === "sebagian" ? "#f59e0b" : "#e2e8f0"}` }}>
               <div className="belanja-header">
-                {canPayOrConsolidate && t.status !== "lunas" && (
+                {isPrimaryGroup && canPayOrConsolidate && t.status !== "lunas" && (
                   <div
                     className={`check-box ${isSelected ? "checked" : ""}`}
                     onClick={(e) => { e.stopPropagation(); toggleSelect(t.id); }}
@@ -285,24 +379,24 @@ export default function BelanjaIndex() {
                     {isSelected && "✓"}
                   </div>
                 )}
-                <div style={{ flex: 1 }} onClick={() => toggleExpand(t.id)}>
+                <div style={{ flex: 1 }} onClick={() => setExpanded(current => ({ ...current, [rowKey]: !current[rowKey] }))}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 800, color: "var(--color-primary)", fontSize: 14 }}>{t.nomor_transaksi}</span>
                     <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: sc.bg, color: sc.text }}>{sc.label}</span>
                     {t.hutang_id && <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>🔗 Hutang</span>}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
-                    📅 {formatDate(t.tanggal_belanja)} &nbsp;•&nbsp; 🏭 {t.supplier_nama || "—"} &nbsp;•&nbsp; {t.details?.length || 0} item
+                    📅 {formatDate(t.tanggal_belanja)} &nbsp;•&nbsp; 🏭 {t.supplier_nama || "—"} &nbsp;•&nbsp; {details.length} item
                   </div>
                 </div>
                 <div style={{ textAlign: "right", flexShrink: 0 }}>
-                  <div style={{ fontWeight: 900, fontSize: 18, color: "var(--color-primary)" }}>{formatRupiah(t.total)}</div>
+                  <div style={{ fontWeight: 900, fontSize: 18, color: "var(--color-primary)" }}>{formatRupiah(total)}</div>
                   <div style={{ display: "flex", gap: 6, marginTop: 6, justifyContent: "flex-end" }}>
                     <Link href={`/belanja/${t.id}`} className="btn btn-ghost btn-sm">Detail</Link>
-                    {canPayOrConsolidate && t.status === "draft" && (
+                    {isPrimaryGroup && canPayOrConsolidate && t.status === "draft" && (
                       <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
                     )}
-                    {!["auditor", "admin_koperasi"].includes(user?.role) && (
+                    {isPrimaryGroup && !["auditor", "admin_koperasi"].includes(user?.role) && (
                       <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
                     )}
                   </div>
@@ -322,19 +416,19 @@ export default function BelanjaIndex() {
                       </tr>
                     </thead>
                     <tbody>
-                      {t.details?.map(d => (
+                      {details.map(({ detail: d, qty, subtotal, allocations }) => (
                         <tr key={d.id} style={{ borderTop: "1px solid #e2e8f0" }}>
                           <td style={{ padding: "6px 8px", fontWeight: 600 }}>{d.nama_item}</td>
-                          <td style={{ padding: "6px 8px", textAlign: "right" }}>{d.qty_beli} {d.satuan}</td>
+                          <td style={{ padding: "6px 8px", textAlign: "right" }}>{qty} {d.satuan}</td>
                           <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(d.harga_satuan)}</td>
-                          <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(d.subtotal)}</td>
+                          <td style={{ padding: "6px 8px", textAlign: "right" }} className="rupiah">{formatRupiah(subtotal)}</td>
                           <td style={{ padding: "6px 8px" }}>
-                            {d.alokasi?.map(a => (
-                              <span key={a.id} className="alokasi-badge" style={{ marginRight: 4, marginBottom: 2, display: "inline-flex" }}>
+                            {allocations.map(a => (
+                              <Link key={a.id} href={`/po/${a.po_id}#supplier-receipts`} className="alokasi-badge" style={{ marginRight: 4, marginBottom: 2, display: "inline-flex", textDecoration: "none" }}>
                                 {a.nomor_po}: {a.qty_alokasi} {d.satuan}
-                              </span>
+                              </Link>
                             ))}
-                            {!d.alokasi?.length && <span style={{ color: "#94a3b8", fontSize: 11 }}>—</span>}
+                            {!allocations.length && <span style={{ color: "#94a3b8", fontSize: 11 }}>Belum dialokasikan ke PO</span>}
                           </td>
                         </tr>
                       ))}
@@ -344,7 +438,9 @@ export default function BelanjaIndex() {
               )}
             </div>
           );
-        })}
+              })}
+            </section>
+          ))}
         </>
       )}
 

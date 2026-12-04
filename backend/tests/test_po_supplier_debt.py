@@ -12,16 +12,18 @@ import models
 import schemas
 from database import (
     Base,
+    migrate_invoice_detail_supplier_id,
     migrate_po_detail_supplier_id,
     migrate_po_supplier_debt_dates,
     migrate_po_supplier_shortage_tracking,
 )
 from routers.jadwal_pm import _terpakai_mingguan
-from routers.invoice import generate_invoice
+from routers.invoice import add_invoice_detail, generate_invoice, update_invoice_detail
 from routers.po import (
     _po_purchase_health,
     list_pending_supplier_receipts,
     recommend_po_suppliers,
+    save_po_supplier_mapping,
 )
 from services.po_supplier_debt import (
     apply_po_price_impacts,
@@ -32,6 +34,7 @@ from services.po_supplier_debt import (
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
+    set_dapur_item_supplier,
 )
 
 
@@ -211,6 +214,116 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(unresolved[0]["nama_item"], "Beras")
         self.assertEqual(self.db.query(models.TransaksiBelanja).count(), 0)
         self.assertEqual(self.db.query(models.HutangSupplier).count(), 0)
+
+    def test_raw_po_item_supplier_mapping_updates_existing_estimate_and_debt(self):
+        self.po_detail.supplier_id = self.supplier.id
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        transaction = self.db.query(models.TransaksiBelanja).one()
+        debt = self.db.query(models.HutangSupplier).one()
+
+        raw_detail = models.PODetail(
+            po_id=self.po.id,
+            nama_item_raw="Item Baru",
+            qty=Decimal("3"),
+            satuan="pcs",
+            harga_satuan=Decimal("50"),
+        )
+        self.db.add(raw_detail)
+        self.db.flush()
+        set_dapur_item_supplier(
+            self.db, self.po, raw_detail.id, self.supplier.id, user_id=1
+        )
+        self.db.expire(self.po, ["details"])
+
+        self.assertIsNone(raw_detail.item_id)
+        self.assertEqual(raw_detail.supplier_id, self.supplier.id)
+        self.assertEqual(
+            create_provisional_supplier_purchases(self.db, self.po, user_id=1),
+            [],
+        )
+        self.assertEqual(transaction.total, Decimal("5150"))
+        self.assertEqual(debt.jumlah, Decimal("5150"))
+        self.assertEqual(debt.sisa, Decimal("5150"))
+        self.db.expire(transaction, ["details"])
+        self.assertEqual(len(transaction.details), 2)
+
+    def test_approved_po_can_map_raw_item_to_supplier(self):
+        self.po.status = models.POStatus.approved
+        raw_detail = models.PODetail(
+            po_id=self.po.id,
+            nama_item_raw="Item Baru",
+            qty=Decimal("3"),
+            satuan="pcs",
+            harga_satuan=Decimal("50"),
+        )
+        self.db.add(raw_detail)
+        self.db.flush()
+        self.db.expire(self.po, ["details"])
+
+        result = save_po_supplier_mapping(
+            self.po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=raw_detail.id,
+                supplier_id=self.supplier.id,
+            ),
+            self.db,
+            SimpleNamespace(
+                id=1,
+                role=models.UserRole.admin,
+                dapur_id=self.po.dapur_id,
+            ),
+        )
+
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id,
+            supplier_id=self.supplier.id,
+        ).one()
+        self.assertEqual(result["suppliers"][0]["supplier_id"], self.supplier.id)
+        self.assertEqual(self.db.get(models.PODetail, raw_detail.id).supplier_id, self.supplier.id)
+        self.assertEqual(transaction.total, Decimal("5150"))
+
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.assertEqual(transaction.total, Decimal("5150"))
+        self.db.expire(transaction, ["details"])
+        self.assertEqual(len(transaction.details), 2)
+
+    def test_invoice_line_can_store_and_clear_supplier(self):
+        invoice = models.Invoice(
+            nomor_invoice="INV-SUPPLIER-LINE",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=date(2026, 12, 1),
+            subtotal=Decimal(0),
+            total=Decimal(0),
+        )
+        self.db.add(invoice)
+        self.db.commit()
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            add_invoice_detail(
+                invoice.id,
+                schemas.InvoiceDetailCreate(
+                    nama_item="Item Nota",
+                    qty=Decimal("2"),
+                    harga_beli=Decimal("100"),
+                    harga_jual=Decimal("120"),
+                    supplier_id=self.supplier.id,
+                ),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+        detail = self.db.query(models.InvoiceDetail).filter_by(invoice_id=invoice.id).one()
+        self.assertEqual(detail.supplier_id, self.supplier.id)
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            result = update_invoice_detail(
+                detail.id,
+                schemas.InvoiceDetailUpdate(supplier_id=None),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+        self.assertIsNone(self.db.get(models.InvoiceDetail, detail.id).supplier_id)
+        self.assertIsNone(result.details[0].supplier_id)
 
     def test_partial_receipts_accumulate_and_finalize_per_supplier(self):
         second_supplier = models.Supplier(
@@ -894,6 +1007,38 @@ class POSupplierDebtTests(unittest.TestCase):
         legacy_engine.dispose()
 
         self.assertIn("supplier_id", columns)
+
+    def test_migration_adds_supplier_to_existing_invoice_details(self):
+        legacy_engine = create_engine("sqlite:///:memory:")
+        with legacy_engine.begin() as connection:
+            connection.execute(text("CREATE TABLE supplier (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("CREATE TABLE invoice_detail (id INTEGER PRIMARY KEY)"))
+            migrate_invoice_detail_supplier_id(connection)
+            migrate_invoice_detail_supplier_id(connection)
+            columns = {
+                column["name"]: column
+                for column in inspect(connection).get_columns("invoice_detail")
+            }
+        legacy_engine.dispose()
+
+        self.assertIn("supplier_id", columns)
+        self.assertTrue(columns["supplier_id"]["nullable"])
+
+    def test_migration_adds_supplier_to_existing_invoice_details(self):
+        legacy_engine = create_engine("sqlite:///:memory:")
+        with legacy_engine.begin() as connection:
+            connection.execute(text("CREATE TABLE supplier (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("CREATE TABLE invoice_detail (id INTEGER PRIMARY KEY)"))
+            migrate_invoice_detail_supplier_id(connection)
+            migrate_invoice_detail_supplier_id(connection)
+            columns = {
+                column["name"]: column
+                for column in inspect(connection).get_columns("invoice_detail")
+            }
+        legacy_engine.dispose()
+
+        self.assertIn("supplier_id", columns)
+        self.assertTrue(columns["supplier_id"]["nullable"])
 
     def test_shortage_migration_adds_compatible_history_columns(self):
         legacy_engine = create_engine("sqlite:///:memory:")

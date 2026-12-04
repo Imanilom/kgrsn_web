@@ -264,6 +264,29 @@ def migrate_po_detail_supplier_id(connection):
         ))
 
 
+def migrate_invoice_detail_supplier_id(connection):
+    """Store the supplier selected for each invoice line."""
+    tables = set(inspect(connection).get_table_names())
+    if not {"invoice_detail", "supplier"} <= tables:
+        return
+    columns = {
+        column["name"] for column in inspect(connection).get_columns("invoice_detail")
+    }
+    if "supplier_id" in columns:
+        return
+    connection.execute(text(
+        "ALTER TABLE invoice_detail ADD COLUMN supplier_id INTEGER NULL"
+    ))
+    if connection.dialect.name == "mysql":
+        connection.execute(text(
+            "ALTER TABLE invoice_detail ADD INDEX ix_invoice_detail_supplier_id (supplier_id)"
+        ))
+        connection.execute(text(
+            "ALTER TABLE invoice_detail ADD CONSTRAINT fk_invoice_detail_supplier "
+            "FOREIGN KEY (supplier_id) REFERENCES supplier(id)"
+        ))
+
+
 def migrate_po_supplier_debt_dates(connection):
     """Align PO-linked debt dates and unconfirmed estimate dates with their PO."""
     tables = set(inspect(connection).get_table_names())
@@ -368,6 +391,7 @@ def init_db():
                 migrate_po_supplier_receipt_status(conn)
                 migrate_po_supplier_shortage_tracking(conn)
                 migrate_po_detail_supplier_id(conn)
+                migrate_invoice_detail_supplier_id(conn)
                 migrate_po_supplier_debt_dates(conn)
             try:
                 with engine.connect() as conn:

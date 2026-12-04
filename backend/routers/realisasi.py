@@ -617,6 +617,7 @@ def generate_invoice_from_realisasi(
             invoice_id=invoice.id,
             urutan=order,
             po_detail_id=d.po_detail_id,
+            supplier_id=d.po_detail.supplier_id if d.po_detail else None,
             nama_item=d.nama_item_raw or (d.item.nama_item if d.item else ""),
             qty=qty,
             qty_po=Decimal(str(d.qty_po)) if d.qty_po is not None else None,

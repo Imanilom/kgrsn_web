@@ -10,6 +10,7 @@ import {
 
 const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#3b82f6", "#8b5cf6"];
 const receiptRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan", "operator", "auditor"];
+const receiptManagementRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"];
 
 export default function Dashboard() {
   const user = useCurrentUser();
@@ -20,6 +21,9 @@ export default function Dashboard() {
   const [perDapur, setPerDapur] = useState([]);
   const [pendingReceipts, setPendingReceipts] = useState([]);
   const [pendingReceiptError, setPendingReceiptError] = useState("");
+  const [pendingReceiptsLoaded, setPendingReceiptsLoaded] = useState(false);
+  const [pendingReceiptSearch, setPendingReceiptSearch] = useState("");
+  const [pendingReceiptStatus, setPendingReceiptStatus] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -35,9 +39,13 @@ export default function Dashboard() {
       .finally(() => setLoading(false));
     if (!userRole || !receiptRoles.includes(userRole)) return;
     dashboardApi.pendingReceipts()
-      .then(result => setPendingReceipts(result.data.data || []))
+      .then(result => {
+        setPendingReceipts(result.data.data || []);
+        setPendingReceiptsLoaded(true);
+      })
       .catch(error => {
         setPendingReceiptError(error.response?.data?.detail || "Gagal memuat daftar nota supplier yang belum masuk.");
+        setPendingReceiptsLoaded(true);
       });
   }, [userRole, userDapurId]);
 
@@ -58,6 +66,22 @@ export default function Dashboard() {
     { label: "Total Nilai PO (Beli)", value: formatRupiah(summary.total_po_value), icon: "📦", color: "info" },
     { label: "Jumlah Dapur Aktif", value: summary.total_dapur, icon: "🍳", color: "primary" },
   ] : [];
+  const pendingReceiptRows = pendingReceipts.flatMap(po =>
+    (po.suppliers || []).map(supplier => ({ ...supplier, ...po, key: `${po.po_id}-${supplier.supplier_id}` }))
+  );
+  const searchTerm = pendingReceiptSearch.trim().toLowerCase();
+  const visiblePendingReceiptRows = pendingReceiptRows.filter(row => {
+    if (pendingReceiptStatus && row.receipt_status !== pendingReceiptStatus) return false;
+    if (!searchTerm) return true;
+    return [
+      row.nomor_po,
+      row.dapur,
+      row.supplier_nama,
+      ...(row.details || []).map(detail => detail.nama_item),
+    ].filter(Boolean).some(value => String(value).toLowerCase().includes(searchTerm));
+  });
+  const canOpenPurchaseTransactions = ["admin", "super_admin"].includes(userRole);
+  const canManageSupplierReceipts = receiptManagementRoles.includes(userRole);
 
   return (
     <div>
@@ -84,10 +108,40 @@ export default function Dashboard() {
       {pendingReceiptError && (
         <div className="alert alert-error" style={{ marginBottom: 16 }}>{pendingReceiptError}</div>
       )}
-      {pendingReceipts.length > 0 && (
-        <section className="card" style={{ marginBottom: 24 }}>
-          <div className="card-header">
-            <div className="card-title">🧾 Nota supplier belum masuk ({pendingReceipts.length} PO)</div>
+      {userRole && receiptRoles.includes(userRole) && pendingReceiptsLoaded
+        && !pendingReceiptError && pendingReceiptRows.length === 0 && (
+        <div className="alert alert-success" style={{ marginBottom: 16 }}>
+          ✓ Tidak ada nota supplier tertunda. Semua nota pada PO yang disetujui sudah dikonfirmasi.
+        </div>
+      )}
+      {pendingReceiptRows.length > 0 && (
+        <section id="pending-receipt-queue" className="card" style={{ marginBottom: 24 }}>
+          <div className="card-header" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 10 }}>
+            <div>
+              <div className="card-title">🧾 Antrean pencocokan nota ({pendingReceiptRows.length} supplier)</div>
+              <div style={{ color: "var(--color-muted)", fontSize: 12, marginTop: 4 }}>
+                Antrean untuk PO yang sudah disetujui. Buka PO untuk input nota, atau transaksi belanja untuk membandingkan estimasinya.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, minWidth: 280 }}>
+              <input
+                className="form-control"
+                placeholder="Cari PO, dapur, supplier, item..."
+                value={pendingReceiptSearch}
+                onChange={event => setPendingReceiptSearch(event.target.value)}
+              />
+              <select
+                className="form-control"
+                style={{ maxWidth: 170 }}
+                aria-label="Filter status nota"
+                value={pendingReceiptStatus}
+                onChange={event => setPendingReceiptStatus(event.target.value)}
+              >
+                <option value="">Semua status</option>
+                <option value="pending">Belum diinput</option>
+                <option value="partial">Sudah sebagian</option>
+              </select>
+            </div>
           </div>
           <div className="table-wrapper">
             <table>
@@ -95,23 +149,65 @@ export default function Dashboard() {
                 <tr>
                   <th>PO / Tanggal</th>
                   <th>Dapur</th>
-                  <th>Supplier belum konfirmasi</th>
+                  <th>Supplier</th>
+                  <th>Item dan qty tersisa</th>
+                  <th>Status nota</th>
                   <th>Umur</th>
                   <th style={{ textAlign: "right" }}>Estimasi sisa</th>
-                  <th></th>
+                  <th>Aksi</th>
                 </tr>
               </thead>
               <tbody>
-                {pendingReceipts.map(item => (
-                  <tr key={item.po_id}>
+                {visiblePendingReceiptRows.map(item => {
+                  const remainingItems = (item.details || []).filter(detail => Number(detail.qty_sisa) > 0);
+                  return (
+                  <tr key={item.key}>
                     <td><strong>{item.nomor_po}</strong><div style={{ color: "var(--color-muted)", fontSize: 11 }}>{item.tanggal_po}</div></td>
                     <td>{item.dapur || "—"}</td>
-                    <td>{item.suppliers.map(supplier => supplier.supplier_nama).join(", ")}</td>
+                    <td>{item.supplier_nama || "—"}</td>
+                    <td style={{ minWidth: 180 }}>
+                      {remainingItems.length ? remainingItems.slice(0, 4).map(detail => (
+                        <div key={detail.po_detail_id} style={{ fontSize: 12 }}>
+                          {detail.nama_item}: <strong>{detail.qty_sisa} {detail.satuan || ""}</strong>
+                        </div>
+                      )) : <span style={{ color: "var(--color-muted)" }}>Tidak ada rincian sisa</span>}
+                      {remainingItems.length > 4 && <div style={{ fontSize: 11, color: "var(--color-muted)" }}>+{remainingItems.length - 4} item lainnya</div>}
+                    </td>
+                    <td>
+                      <span style={{
+                        padding: "3px 8px",
+                        borderRadius: 99,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        background: item.receipt_status === "partial" ? "#fffbeb" : "#fef2f2",
+                        color: item.receipt_status === "partial" ? "#b45309" : "#b91c1c",
+                      }}>
+                        {item.receipt_status === "partial" ? "Sudah sebagian" : "Belum diinput"}
+                      </span>
+                      {item.nomor_nota && <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 3 }}>{item.nomor_nota}</div>}
+                    </td>
                     <td>{item.umur_hari} hari</td>
-                    <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(item.nilai_estimasi)}</td>
-                    <td><Link className="btn btn-primary btn-sm" href={`/po/${item.po_id}`}>Buka PO</Link></td>
+                    <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(item.estimasi_sisa)}</td>
+                    <td>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        <Link className="btn btn-primary btn-sm" href={`/po/${item.po_id}#supplier-receipts`}>
+                          {canManageSupplierReceipts
+                            ? item.receipt_status === "partial" ? "Lanjut nota" : "Input nota"
+                            : "Buka PO"}
+                        </Link>
+                        {canOpenPurchaseTransactions && item.transaksi_id && (
+                          <Link className="btn btn-ghost btn-sm" href={`/belanja/${item.transaksi_id}`}>
+                            Transaksi belanja
+                          </Link>
+                        )}
+                      </div>
+                    </td>
                   </tr>
-                ))}
+                  );
+                })}
+                {visiblePendingReceiptRows.length === 0 && (
+                  <tr><td colSpan={8} style={{ textAlign: "center", color: "var(--color-muted)", padding: 20 }}>Tidak ada nota yang cocok dengan pencarian/filter ini.</td></tr>
+                )}
               </tbody>
             </table>
           </div>

@@ -1,8 +1,9 @@
 import { useEffect, useState, useMemo, memo } from "react";
-import { invoiceApi, jadwalPMApi } from "@/lib/api";
+import { invoiceApi, jadwalPMApi, supplierApi } from "@/lib/api";
 import { formatRupiah, formatDate } from "@/components/Layout";
 import { useRouter } from "next/router";
 import Link from "next/link";
+import SupplierPicker from "@/components/SupplierPicker";
 
 export default function InvoiceDetail() {
   const router = useRouter();
@@ -13,6 +14,7 @@ export default function InvoiceDetail() {
   const [error, setError] = useState("");
   const [marking, setMarking] = useState(false);
   const [user, setUser] = useState(null);
+  const [supplierList, setSupplierList] = useState([]);
   const [editingDate, setEditingDate] = useState(false);
   const [editTanggalInvoice, setEditTanggalInvoice] = useState("");
   const [editJatuhTempo, setEditJatuhTempo] = useState("");
@@ -24,6 +26,13 @@ export default function InvoiceDetail() {
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
   const canEditInvoice = ["super_admin", "admin", "finance", "admin_koperasi"].includes(user?.role) && invoice?.status !== "paid";
   const canDeleteInvoice = ["super_admin", "admin", "finance"].includes(user?.role);
+
+  useEffect(() => {
+    if (!["super_admin", "admin", "finance", "admin_koperasi"].includes(user?.role)) return;
+    supplierApi.list({ is_active: true })
+      .then(res => setSupplierList(res.data))
+      .catch(err => setError(err.response?.data?.detail || "Gagal memuat daftar supplier"));
+  }, [user?.role]);
 
   const fetchPagu = (inv) => {
     if (inv?.dapur_id && inv?.tanggal_invoice) {
@@ -112,12 +121,13 @@ export default function InvoiceDetail() {
   const [editHargaBeli, setEditHargaBeli] = useState("");
   const [editQty, setEditQty] = useState("");
   const [editSatuan, setEditSatuan] = useState("");
+  const [editSupplierId, setEditSupplierId] = useState("");
   const [savingDetail, setSavingDetail] = useState(false);
   const [reorderingItems, setReorderingItems] = useState(false);
 
   // Add Item State
   const [showAddItemModal, setShowAddItemModal] = useState(false);
-  const [addManual, setAddManual] = useState({ nama_item: "", satuan: "pcs", qty: "", harga_beli: "", harga_jual: "" });
+  const [addManual, setAddManual] = useState({ nama_item: "", satuan: "pcs", qty: "", harga_beli: "", harga_jual: "", supplier_id: "" });
   const [addSaving, setAddSaving] = useState(false);
 
   const startEditDetail = (d) => {
@@ -127,6 +137,7 @@ export default function InvoiceDetail() {
     setEditHargaBeli(d.harga_beli);
     setEditQty(d.qty_realisasi != null ? d.qty_realisasi : d.qty);
     setEditSatuan(d.satuan || "");
+    setEditSupplierId(d.supplier_id || "");
   };
 
   const cancelEditDetail = () => {
@@ -136,6 +147,7 @@ export default function InvoiceDetail() {
     setEditHargaBeli("");
     setEditQty("");
     setEditSatuan("");
+    setEditSupplierId("");
   };
 
   const handleSaveDetail = async (detailId) => {
@@ -148,7 +160,14 @@ export default function InvoiceDetail() {
     }
     setSavingDetail(true);
     try {
-      const res = await invoiceApi.updateDetail(detailId, { nama_item: editNamaItem.trim(), harga_jual: hjual, harga_beli: hbeli, qty: qtyVal, satuan: editSatuan });
+      const res = await invoiceApi.updateDetail(detailId, {
+        nama_item: editNamaItem.trim(),
+        harga_jual: hjual,
+        harga_beli: hbeli,
+        qty: qtyVal,
+        satuan: editSatuan,
+        supplier_id: editSupplierId ? Number(editSupplierId) : null,
+      });
       setInvoice(res.data);
       fetchPagu(res.data);
       cancelEditDetail();
@@ -202,11 +221,12 @@ export default function InvoiceDetail() {
         satuan: addManual.satuan,
         harga_beli: parseFloat(addManual.harga_beli),
         harga_jual: parseFloat(addManual.harga_jual),
+        supplier_id: addManual.supplier_id ? Number(addManual.supplier_id) : null,
       };
       const res = await invoiceApi.addDetail(id, payload);
       setInvoice(res.data);
       fetchPagu(res.data);
-      setAddManual({ nama_item: "", satuan: "pcs", qty: "", harga_beli: "", harga_jual: "" });
+      setAddManual({ nama_item: "", satuan: "pcs", qty: "", harga_beli: "", harga_jual: "", supplier_id: "" });
       setShowAddItemModal(false);
     } catch (err) {
       alert(err.response?.data?.detail || "Gagal menambah item ke invoice");
@@ -476,7 +496,12 @@ export default function InvoiceDetail() {
       {/* Items */}
       <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <div className="card-title" style={{ margin: 0 }}>Detail Item</div>
+          <div>
+            <div className="card-title" style={{ margin: 0 }}>Detail Item</div>
+            <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 3 }}>
+              Supplier sumber hanya untuk catatan internal dan tidak mengubah pihak atau total tagihan.
+            </div>
+          </div>
           {canEditInvoice && (
             <button className="btn btn-primary btn-sm" onClick={() => setShowAddItemModal(true)}>
               + Tambah Item Dadakan
@@ -488,6 +513,7 @@ export default function InvoiceDetail() {
             <thead>
               <tr>
                 <th>Item</th>
+                <th>Supplier Sumber</th>
                 <th style={{ textAlign: "right" }}>Qty PO</th>
                 <th style={{ textAlign: "right" }}>Qty Realisasi</th>
                 {isAdmin && <th style={{ textAlign: "right" }}>H. Beli</th>}
@@ -502,6 +528,8 @@ export default function InvoiceDetail() {
                 <InvoiceRow
                   key={d.id} d={d} index={index} itemCount={invoice.details.length} isAdmin={isAdmin} canEditInvoice={canEditInvoice} getMarginColor={getMarginColor}
                   canEdit={canEditInvoice} isEditing={editingDetailId === d.id} editNamaItem={editNamaItem} editQty={editQty} editSatuan={editSatuan} editHargaBeli={editHargaBeli} editHargaJual={editHargaJual}
+                  supplierList={supplierList} editSupplierId={editSupplierId} setEditSupplierId={setEditSupplierId}
+                  onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
                   setEditNamaItem={setEditNamaItem}
                   setEditQty={setEditQty} setEditSatuan={setEditSatuan} setEditHargaBeli={setEditHargaBeli} setEditHargaJual={setEditHargaJual}
                   onSaveDetail={handleSaveDetail} onCancelDetail={cancelEditDetail} onStartDetail={startEditDetail} onDeleteDetail={handleDeleteDetail}
@@ -511,7 +539,7 @@ export default function InvoiceDetail() {
             </tbody>
             <tfoot>
               <tr style={{ borderTop: "2px solid var(--color-border)" }}>
-                <td colSpan={canEditInvoice ? (isAdmin ? "7" : "5") : (isAdmin ? "6" : "4")} style={{ textAlign: "right", fontWeight: 600 }}>Total</td>
+                <td colSpan={canEditInvoice ? (isAdmin ? "8" : "6") : (isAdmin ? "7" : "5")} style={{ textAlign: "right", fontWeight: 600 }}>Total</td>
                 <td style={{ textAlign: "right", fontWeight: 700, fontSize: 16 }}>{formatRupiah(invoice.total)}</td>
               </tr>
             </tfoot>
@@ -539,6 +567,16 @@ export default function InvoiceDetail() {
             </div>
             <div className="modal-body">
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div>
+                <label className="form-label" style={{ fontSize: 12 }}>Supplier sumber (internal)</label>
+                <SupplierPicker
+                  suppliers={supplierList}
+                  value={addManual.supplier_id}
+                  onChange={supplierId => setAddManual(current => ({ ...current, supplier_id: supplierId || "" }))}
+                  onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
+                  placeholder="Pilih supplier untuk item ini..."
+                />
+              </div>
                 <input className="form-control" placeholder="Nama Item *"
                   value={addManual.nama_item} onChange={e => setAddManual({ ...addManual, nama_item: e.target.value })} />
                 <div style={{ display: "flex", gap: 10 }}>
@@ -579,6 +617,7 @@ const InvoiceRow = memo(function InvoiceRow({
   d, index, itemCount, isAdmin, canEditInvoice, canEdit, getMarginColor,
   editNamaItem, setEditNamaItem, onMoveItem, reorderingItems,
   isEditing, editQty, editSatuan, editHargaBeli, editHargaJual,
+  supplierList, editSupplierId, setEditSupplierId, onSupplierCreated,
   setEditQty, setEditSatuan, setEditHargaBeli, setEditHargaJual,
   onSaveDetail, onCancelDetail, onStartDetail, onDeleteDetail, savingDetail
 }) {
@@ -600,6 +639,19 @@ const InvoiceRow = memo(function InvoiceRow({
             aria-label="Nama item"
           />
         ) : d.nama_item}
+      </td>
+      <td>
+        {isEditing && canEdit ? (
+          <SupplierPicker
+            compact
+            suppliers={supplierList}
+            value={editSupplierId}
+            disabled={savingDetail}
+            onChange={supplierId => setEditSupplierId(supplierId || "")}
+            onSupplierCreated={onSupplierCreated}
+            placeholder="Pilih supplier..."
+          />
+        ) : d.supplier_nama || (d.supplier_id ? `Supplier #${d.supplier_id}` : "—")}
       </td>
       <td style={{ textAlign: "right", color: "var(--color-muted)" }}>
         {d.qty_po != null ? `${parseFloat(d.qty_po)} ${d.satuan || ""}` : `${parseFloat(d.qty)} ${d.satuan || ""}`}

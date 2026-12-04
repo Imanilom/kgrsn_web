@@ -1544,7 +1544,7 @@ export default function CreatePO() {
                           suppliers={supplierList}
                           value={item.supplier_id}
                           fallbackName={item.supplier_name}
-                          disabled={!canManageSupplierMapping || loadingSupplierRecommendations}
+                          disabled={!canManageSupplierMapping}
                           allowCreate={canManageSupplierMapping}
                           placeholder="Pilih atau tambah supplier baru..."
                           onChange={(supplierId, supplierObj) => handleSupplierChange(k, supplierId, supplierObj)}

@@ -155,8 +155,8 @@ export default function BelanjaDetail() {
                         <td style={{ padding: "8px 16px", textAlign: "right", fontWeight: 700 }}>{a.qty_alokasi} {d.satuan}</td>
                         <td style={{ padding: "8px 16px", textAlign: "right" }} className="rupiah">{formatRupiah(a.subtotal)}</td>
                         <td style={{ padding: "8px 16px", textAlign: "center" }}>
-                          <Link href={`/po/${a.po_id}`} className="btn btn-ghost btn-sm" style={{ fontSize: 11 }}>
-                            Buka PO →
+                          <Link href={`/po/${a.po_id}#supplier-receipts`} className="btn btn-ghost btn-sm" style={{ fontSize: 11 }}>
+                            Cocokkan nota →
                           </Link>
                         </td>
                       </tr>

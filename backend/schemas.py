@@ -355,6 +355,16 @@ class POUpdate(BaseModel):
     budget_besar: Optional[Decimal] = None
 
 
+class BelanjaTransactionPriceUpdate(BaseModel):
+    detail_id: int
+    harga_satuan: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+class BelanjaPOTransactionUpdate(BaseModel):
+    supplier_id: int
+    details: List[BelanjaTransactionPriceUpdate] = Field(default_factory=list)
+
+
 class POOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -577,6 +587,7 @@ class InvoiceUpdate(BaseModel):
 
 class InvoiceDetailCreate(BaseModel):
     po_detail_id: Optional[int] = None
+    supplier_id: Optional[int] = None
     nama_item: str
     qty: Decimal
     qty_po: Optional[Decimal] = None
@@ -587,6 +598,7 @@ class InvoiceDetailCreate(BaseModel):
 
 
 class InvoiceDetailUpdate(BaseModel):
+    supplier_id: Optional[int] = None
     nama_item: Optional[str] = Field(default=None, min_length=1, max_length=200)
     harga_jual: Optional[Decimal] = None
     harga_beli: Optional[Decimal] = None
@@ -599,6 +611,8 @@ class InvoiceDetailOut(BaseModel):
     id: int
     invoice_id: int
     urutan: int
+    supplier_id: Optional[int] = None
+    supplier_nama: Optional[str] = None
     nama_item: str
     qty: Decimal
     qty_po: Optional[Decimal] = None

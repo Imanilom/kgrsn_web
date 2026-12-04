@@ -614,6 +614,7 @@ def generate_invoice(
             invoice_id=invoice.id,
             urutan=order,
             po_detail_id=po_detail.id,
+            supplier_id=po_detail.supplier_id,
             nama_item=po_detail.nama_item_raw or (po_detail.item.nama_item if po_detail.item else ""),
             qty=qty,
             qty_po=qty,         # Dari PO langsung, qty_po = qty
@@ -884,7 +885,8 @@ def add_invoice_detail(
     payload: schemas.InvoiceDetailCreate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance,
     )),
 ):
     invoice = (
@@ -898,12 +900,18 @@ def add_invoice_detail(
         raise HTTPException(status_code=404, detail="Invoice tidak ditemukan")
     if invoice.status == models.InvoiceStatus.paid:
         raise HTTPException(status_code=400, detail="Tidak dapat menambah item pada invoice yang sudah lunas")
+    if payload.supplier_id is not None and not db.query(models.Supplier.id).filter(
+        models.Supplier.id == payload.supplier_id,
+        models.Supplier.is_active.is_(True),
+    ).first():
+        raise HTTPException(status_code=400, detail="Supplier tidak ditemukan atau tidak aktif")
 
     subtotal = payload.qty * payload.harga_jual
     new_detail = models.InvoiceDetail(
         invoice_id=invoice.id,
         urutan=max((detail.urutan for detail in invoice.details), default=-1) + 1,
         po_detail_id=payload.po_detail_id,
+        supplier_id=payload.supplier_id,
         nama_item=payload.nama_item,
         qty=payload.qty,
         qty_po=payload.qty_po,
@@ -935,7 +943,8 @@ def update_invoice_detail(
     payload: schemas.InvoiceDetailUpdate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance,
     )),
 ):
     """
@@ -957,6 +966,13 @@ def update_invoice_detail(
         raise HTTPException(status_code=404, detail="Invoice tidak ditemukan")
     if invoice.status == models.InvoiceStatus.paid:
         raise HTTPException(status_code=400, detail="Item pada invoice yang sudah lunas tidak dapat diedit")
+    if "supplier_id" in payload.model_fields_set:
+        if payload.supplier_id is not None and not db.query(models.Supplier.id).filter(
+            models.Supplier.id == payload.supplier_id,
+            models.Supplier.is_active.is_(True),
+        ).first():
+            raise HTTPException(status_code=400, detail="Supplier tidak ditemukan atau tidak aktif")
+        detail.supplier_id = payload.supplier_id
     if payload.nama_item is not None:
         detail.nama_item = payload.nama_item.strip()
         if not detail.nama_item:

@@ -23,6 +23,7 @@ from services.po_supplier_debt import (
     get_po_supplier_receipt_status,
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
+    resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
@@ -1881,14 +1882,47 @@ def save_po_supplier_mapping(
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
     if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
         raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+    if po.status not in (
+        models.POStatus.draft,
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        raise HTTPException(status_code=400, detail="Pemetaan supplier tidak dapat diubah untuk PO ini")
     if po.status != models.POStatus.draft:
-        raise HTTPException(status_code=400, detail="Pemetaan supplier hanya dapat diubah saat PO masih draft")
+        detail = db.query(models.PODetail).filter(
+            models.PODetail.id == payload.po_detail_id,
+            models.PODetail.po_id == po.id,
+        ).first()
+        if not detail:
+            raise HTTPException(status_code=404, detail="Detail item tidak ditemukan pada PO ini")
+        if resolve_supplier_for_po_detail(db, detail, po.dapur_id):
+            raise HTTPException(status_code=409, detail="Supplier item ini sudah dipetakan")
+        allocated_qty = db.query(
+            func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+        ).filter(
+            models.BelanjaPOAlokasi.po_detail_id == detail.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+        ).scalar()
+        if Decimal(str(allocated_qty or 0)) >= Decimal(str(detail.qty or 0)):
+            raise HTTPException(status_code=409, detail="Seluruh qty item ini sudah tercatat pada transaksi belanja")
     try:
         set_dapur_item_supplier(
             db, po, payload.po_detail_id, payload.supplier_id, current_user.id
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if po.status != models.POStatus.draft:
+        unresolved = create_provisional_supplier_purchases(db, po, current_user.id)
+        blocked = [item for item in unresolved if item.get("alasan")]
+        if blocked:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Supplier belum dapat dipetakan: " + "; ".join(
+                    f"{item['nama_item']}: {item['alasan']}" for item in blocked
+                ),
+            )
     db.commit()
     return get_po_supplier_receipt_status(db, po)
 

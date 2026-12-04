@@ -221,8 +221,6 @@ def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id:
     if not detail:
         raise ValueError("Detail item tidak ditemukan pada PO ini.")
     item_id = _resolve_item_id(db, detail)
-    if not item_id:
-        raise ValueError("Item PO belum cocok dengan satu item Master Item; petakan item terlebih dahulu.")
     supplier = db.query(models.Supplier).filter(
         models.Supplier.id == supplier_id,
         models.Supplier.is_active.is_(True),
@@ -232,6 +230,10 @@ def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id:
 
     detail.item_id = item_id
     detail.supplier_id = supplier.id
+    if not item_id:
+        db.flush()
+        return None
+
     mapping = db.query(models.DapurItemSupplier).filter(
         models.DapurItemSupplier.dapur_id == po.dapur_id,
         models.DapurItemSupplier.item_id == item_id,
@@ -272,15 +274,13 @@ def create_provisional_supplier_purchases(
         if remaining > 0
     }
     supplier_by_detail, unresolved = _po_detail_supplier_map(db, po, required_detail_ids)
-    if unresolved:
-        return unresolved
 
     grouped_details = defaultdict(list)
     for detail in po.details:
         remaining_qty = remaining_by_detail[detail.id]
-        if remaining_qty <= 0:
+        supplier = supplier_by_detail.get(detail.id)
+        if remaining_qty <= 0 or not supplier:
             continue
-        supplier = supplier_by_detail[detail.id]
         item_id = _resolve_item_id(db, detail)
         price = Decimal(str(detail.harga_satuan or 0))
         if price <= 0 and item_id:
@@ -295,11 +295,12 @@ def create_provisional_supplier_purchases(
             )
             price = Decimal(str(master_price.harga_beli or 0)) if master_price else Decimal(0)
         if price <= 0:
-            return [{
+            unresolved.append({
                 "po_detail_id": detail.id,
                 "nama_item": detail.nama_item_raw or (detail.item.nama_item if detail.item else "Item PO"),
                 "alasan": "Harga beli belum tersedia",
-            }]
+            })
+            continue
         grouped_details[supplier.id].append((detail, remaining_qty, price))
 
     from routers.belanja import _nomor_hutang, _nomor_transaksi
@@ -310,26 +311,56 @@ def create_provisional_supplier_purchases(
             models.TransaksiBelanja.supplier_id == supplier_id,
         ).first()
         if existing:
-            continue
+            if existing.receipt_status == "confirmed" or existing.status == models.BelanjaStatus.lunas:
+                unresolved.extend({
+                    "po_detail_id": detail.id,
+                    "nama_item": detail.nama_item_raw or (detail.item.nama_item if detail.item else "Item PO"),
+                    "alasan": "Nota supplier untuk transaksi ini sudah final atau lunas",
+                } for detail, _, _ in rows)
+                continue
+            transaction = existing
+            existing_detail_ids = {
+                row[0] for row in db.query(models.BelanjaPOAlokasi.po_detail_id)
+                .join(
+                    models.TransaksiBelanjDetail,
+                    models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+                )
+                .filter(
+                    models.TransaksiBelanjDetail.transaksi_id == existing.id,
+                    models.BelanjaPOAlokasi.po_id == po.id,
+                    models.BelanjaPOAlokasi.po_detail_id.isnot(None),
+                )
+                .all()
+            }
+            rows = [row for row in rows if row[0].id not in existing_detail_ids]
+            if not rows:
+                continue
+            supplier = db.query(models.Supplier).filter(
+                models.Supplier.id == supplier_id
+            ).first()
+        else:
+            supplier = db.query(models.Supplier).filter(
+                models.Supplier.id == supplier_id
+            ).first()
+            total = sum((qty * price for _, qty, price in rows), Decimal(0))
+            transaction = models.TransaksiBelanja(
+                nomor_transaksi=_nomor_transaksi(db),
+                tanggal_belanja=po.tanggal_po,
+                supplier_id=supplier_id,
+                supplier_nama=supplier.nama,
+                total=total,
+                status=models.BelanjaStatus.draft,
+                catatan=f"Estimasi otomatis dari PO {po.nomor_po}; perlu konfirmasi nota supplier.",
+                auto_po_id=po.id,
+                created_by=user_id,
+            )
+            db.add(transaction)
+            db.flush()
 
-        supplier = db.query(models.Supplier).filter(models.Supplier.id == supplier_id).first()
-        total = sum((qty * price for _, qty, price in rows), Decimal(0))
-        transaction = models.TransaksiBelanja(
-            nomor_transaksi=_nomor_transaksi(db),
-            tanggal_belanja=po.tanggal_po,
-            supplier_id=supplier_id,
-            supplier_nama=supplier.nama,
-            total=total,
-            status=models.BelanjaStatus.draft,
-            catatan=f"Estimasi otomatis dari PO {po.nomor_po}; perlu konfirmasi nota supplier.",
-            auto_po_id=po.id,
-            created_by=user_id,
-        )
-        db.add(transaction)
-        db.flush()
-
+        added_total = Decimal(0)
         for detail, qty, price in rows:
             subtotal = qty * price
+            added_total += subtotal
             transaction_detail = models.TransaksiBelanjDetail(
                 transaksi_id=transaction.id,
                 item_id=_resolve_item_id(db, detail),
@@ -350,24 +381,50 @@ def create_provisional_supplier_purchases(
                 subtotal=subtotal,
             ))
 
-        terms = max(int(supplier.terms_pembayaran or 0), 0)
-        debt = models.HutangSupplier(
-            nomor_hutang=_nomor_hutang(db),
-            supplier_id=supplier_id,
-            po_id=po.id,
-            tanggal=po.tanggal_po,
-            jatuh_tempo=po.tanggal_po + timedelta(days=terms),
-            jumlah=total,
-            jumlah_terbayar=Decimal(0),
-            sisa=total,
-            deskripsi=f"Estimasi hutang otomatis dari PO {po.nomor_po}",
-            created_by=user_id,
-        )
-        db.add(debt)
-        db.flush()
-        transaction.hutang_id = debt.id
+        if existing:
+            transaction.total = Decimal(str(transaction.total or 0)) + added_total
+            debt = db.query(models.HutangSupplier).filter(
+                models.HutangSupplier.id == transaction.hutang_id
+            ).first() if transaction.hutang_id else None
+            if debt:
+                debt.jumlah = Decimal(str(debt.jumlah or 0)) + added_total
+                debt.sisa = Decimal(str(debt.sisa or 0)) + added_total
+            else:
+                terms = max(int(supplier.terms_pembayaran or 0), 0)
+                debt = models.HutangSupplier(
+                    nomor_hutang=_nomor_hutang(db),
+                    supplier_id=supplier_id,
+                    po_id=po.id,
+                    tanggal=po.tanggal_po,
+                    jatuh_tempo=po.tanggal_po + timedelta(days=terms),
+                    jumlah=transaction.total,
+                    jumlah_terbayar=Decimal(0),
+                    sisa=transaction.total,
+                    deskripsi=f"Estimasi hutang otomatis dari PO {po.nomor_po}",
+                    created_by=user_id,
+                )
+                db.add(debt)
+                db.flush()
+                transaction.hutang_id = debt.id
+        else:
+            terms = max(int(supplier.terms_pembayaran or 0), 0)
+            debt = models.HutangSupplier(
+                nomor_hutang=_nomor_hutang(db),
+                supplier_id=supplier_id,
+                po_id=po.id,
+                tanggal=po.tanggal_po,
+                jatuh_tempo=po.tanggal_po + timedelta(days=terms),
+                jumlah=added_total,
+                jumlah_terbayar=Decimal(0),
+                sisa=added_total,
+                deskripsi=f"Estimasi hutang otomatis dari PO {po.nomor_po}",
+                created_by=user_id,
+            )
+            db.add(debt)
+            db.flush()
+            transaction.hutang_id = debt.id
 
-    return []
+    return unresolved
 
 
 def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
