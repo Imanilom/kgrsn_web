@@ -24,6 +24,8 @@ export default function PODetail() {
   const [savingTransaction, setSavingTransaction] = useState(false);
   const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
+  const [selectedFutureSupplierByDetail, setSelectedFutureSupplierByDetail] = useState({});
+  const [savingFutureSupplierByDetail, setSavingFutureSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
   const [receiptForm, setReceiptForm] = useState({ tanggal_nota: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
   const [priceImpacts, setPriceImpacts] = useState([]);
@@ -182,6 +184,33 @@ export default function PODetail() {
       showSuccess(`Supplier ${item.nama_item} disimpan untuk dapur ini`);
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal menyimpan pemetaan supplier per dapur");
+    }
+  };
+
+  const saveFutureSupplierPreference = async (item) => {
+    const supplierId = Number(selectedFutureSupplierByDetail[item.po_detail_id]);
+    if (!supplierId) {
+      setError("Pilih supplier default untuk PO berikutnya terlebih dahulu");
+      return;
+    }
+    setSavingFutureSupplierByDetail(current => ({
+      ...current,
+      [item.po_detail_id]: true,
+    }));
+    try {
+      const result = await poApi.saveFutureSupplierPreference(id, {
+        po_detail_id: item.po_detail_id,
+        supplier_id: supplierId,
+      });
+      setSupplierReceiptStatus(result.data);
+      showSuccess(`Supplier default ${item.nama_item} disimpan untuk dapur ini`);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal mengubah supplier default item");
+    } finally {
+      setSavingFutureSupplierByDetail(current => ({
+        ...current,
+        [item.po_detail_id]: false,
+      }));
     }
   };
 
@@ -829,6 +858,44 @@ export default function PODetail() {
                     ) : canManageSupplierReceipts ? (
                       <span style={{ fontSize: 12, color: "var(--color-muted)" }}>PO dibatalkan; supplier tidak dapat dipetakan.</span>
                     ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {canManageSupplierReceipts && supplierReceiptStatus.item_supplier_preferences?.length > 0 && (
+            <div style={{ border: "1px solid var(--color-border)", borderRadius: 8, padding: 12, marginBottom: 12 }}>
+              <strong style={{ fontSize: 13 }}>Supplier default untuk PO berikutnya</strong>
+              <div style={{ color: "var(--color-muted)", fontSize: 12, margin: "4px 0 10px" }}>
+                Berlaku untuk item di dapur {po.dapur?.nama}. PO dan transaksi yang sedang dibuka tidak berubah.
+              </div>
+              <div className="supplier-mapping-list">
+                {supplierReceiptStatus.item_supplier_preferences.map(item => (
+                  <div key={item.po_detail_id} className="supplier-mapping-card">
+                    <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
+                    <span style={{ fontSize: 11, color: "var(--color-muted)" }}>
+                      Default saat ini: {item.supplier_nama || "Belum diatur (mengikuti histori/rekomendasi)"}
+                    </span>
+                    <SupplierPicker
+                      compact
+                      suppliers={supplierList}
+                      value={selectedFutureSupplierByDetail[item.po_detail_id] ?? item.supplier_id ?? ""}
+                      allowCreate={canManageSupplierReceipts}
+                      placeholder="Pilih supplier untuk PO berikutnya..."
+                      onChange={supplierId => setSelectedFutureSupplierByDetail(current => ({
+                        ...current,
+                        [item.po_detail_id]: supplierId || "",
+                      }))}
+                      onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
+                    />
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      style={{ width: "100%", justifyContent: "center" }}
+                      disabled={savingFutureSupplierByDetail[item.po_detail_id]}
+                      onClick={() => saveFutureSupplierPreference(item)}
+                    >
+                      {savingFutureSupplierByDetail[item.po_detail_id] ? "Menyimpan..." : "Simpan default"}
+                    </button>
                   </div>
                 ))}
               </div>

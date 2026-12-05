@@ -24,6 +24,7 @@ from routers.po import (
     get_po_belanja_status,
     list_pending_supplier_receipts,
     recommend_po_suppliers,
+    save_po_future_supplier_preference,
     save_po_supplier_mapping,
 )
 from services.po_supplier_debt import (
@@ -1176,6 +1177,48 @@ class POSupplierDebtTests(unittest.TestCase):
             if item["item_id"] == self.item.id
         )
         self.assertEqual(api_recommendation["supplier_id"], newer_supplier.id)
+
+    def test_future_supplier_preference_overrides_history_without_changing_current_po(self):
+        self._record_historical_purchase(
+            self.po.dapur_id,
+            self.supplier,
+            "OLD-SUPPLIER",
+            purchase_date=date(2026, 11, 20),
+        )
+        new_supplier = models.Supplier(
+            kode="SUP-PO-FUTURE",
+            nama="Supplier Minyak Baru",
+        )
+        self.db.add(new_supplier)
+        self.db.commit()
+
+        response = save_po_future_supplier_preference(
+            self.po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=self.po_detail.id,
+                supplier_id=new_supplier.id,
+            ),
+            self.db,
+            SimpleNamespace(
+                id=1,
+                role=models.UserRole.admin,
+                dapur_id=None,
+            ),
+        )
+
+        recommendation = recommend_suppliers_for_items(
+            self.db,
+            self.po.dapur_id,
+            {self.item.id},
+            date(2026, 12, 10),
+        )[self.item.id]
+        self.assertEqual(self.po_detail.supplier_id, self.supplier.id)
+        self.assertEqual(recommendation["supplier_id"], new_supplier.id)
+        self.assertEqual(recommendation["source"], "pemetaan_dapur")
+        self.assertEqual(
+            response["item_supplier_preferences"][0]["supplier_id"],
+            new_supplier.id,
+        )
 
     def test_repeated_approval_does_not_duplicate_estimated_debt(self):
         create_provisional_supplier_purchases(

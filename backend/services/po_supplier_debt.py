@@ -135,6 +135,26 @@ def recommend_suppliers_for_items(
                 "transaction_id": transaction_id,
             }
 
+    mappings = db.query(
+        models.DapurItemSupplier.item_id,
+        models.Supplier.id,
+        models.Supplier.nama,
+    ).join(
+        models.Supplier,
+        models.Supplier.id == models.DapurItemSupplier.supplier_id,
+    ).filter(
+        models.DapurItemSupplier.dapur_id == dapur_id,
+        models.DapurItemSupplier.item_id.in_(item_ids),
+        models.Supplier.is_active.is_(True),
+    ).all()
+    for item_id, supplier_id, supplier_name in mappings:
+        latest_by_item[item_id] = {
+            "supplier_id": supplier_id,
+            "supplier_nama": supplier_name,
+            "tanggal_belanja": None,
+            "source": "pemetaan_dapur",
+        }
+
     missing_item_ids = item_ids - latest_by_item.keys()
     if missing_item_ids:
         mappings = db.query(
@@ -313,6 +333,64 @@ def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id:
     return mapping
 
 
+def set_future_dapur_item_supplier(
+    db: Session,
+    po: models.PurchaseOrder,
+    po_detail_id: int,
+    supplier_id: int,
+    user_id: int,
+):
+    detail = db.query(models.PODetail).filter(
+        models.PODetail.id == po_detail_id,
+        models.PODetail.po_id == po.id,
+    ).first()
+    if not detail:
+        raise ValueError("Detail item tidak ditemukan pada PO ini.")
+    item_id = _resolve_item_id(db, detail)
+    if not item_id:
+        raise ValueError("Item ini belum terhubung ke Master Item; supplier default ke depan tidak dapat disimpan.")
+
+    supplier = db.query(models.Supplier).filter(
+        models.Supplier.id == supplier_id,
+        models.Supplier.is_active.is_(True),
+    ).first()
+    if not supplier:
+        raise ValueError("Supplier tidak ditemukan atau tidak aktif.")
+
+    related_details = [
+        po_detail for po_detail in po.details
+        if _resolve_item_id(db, po_detail) == item_id
+    ]
+    current_suppliers = {
+        po_detail.id: resolve_supplier_for_po_detail(db, po_detail, po.dapur_id)
+        for po_detail in related_details
+    }
+    if any(supplier is None for supplier in current_suppliers.values()):
+        raise ValueError(
+            "Supplier item pada PO ini belum ditentukan; tentukan supplier PO terlebih dahulu."
+        )
+    for po_detail in related_details:
+        current_supplier = current_suppliers[po_detail.id]
+        if po_detail.supplier_id != current_supplier.id:
+            po_detail.supplier_id = current_supplier.id
+
+    mapping = db.query(models.DapurItemSupplier).filter(
+        models.DapurItemSupplier.dapur_id == po.dapur_id,
+        models.DapurItemSupplier.item_id == item_id,
+    ).first()
+    if mapping:
+        mapping.supplier_id = supplier.id
+        mapping.updated_by = user_id
+    else:
+        db.add(models.DapurItemSupplier(
+            dapur_id=po.dapur_id,
+            item_id=item_id,
+            supplier_id=supplier.id,
+            updated_by=user_id,
+        ))
+    db.flush()
+
+
 def create_provisional_supplier_purchases(
     db: Session,
     po: models.PurchaseOrder,
@@ -488,6 +566,40 @@ def create_provisional_supplier_purchases(
 
 
 def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
+    item_ids = {
+        item_id
+        for detail in po.details
+        if (item_id := _resolve_item_id(db, detail))
+    }
+    supplier_preferences = {}
+    if item_ids:
+        supplier_preferences = {
+            mapping.item_id: mapping
+            for mapping in db.query(models.DapurItemSupplier).join(
+                models.Supplier,
+                models.Supplier.id == models.DapurItemSupplier.supplier_id,
+            ).filter(
+                models.DapurItemSupplier.dapur_id == po.dapur_id,
+                models.DapurItemSupplier.item_id.in_(item_ids),
+                models.Supplier.is_active.is_(True),
+            ).all()
+        }
+    item_preferences = []
+    for detail in po.details:
+        item_id = _resolve_item_id(db, detail)
+        if not item_id:
+            continue
+        mapping = supplier_preferences.get(item_id)
+        item_preferences.append({
+            "po_detail_id": detail.id,
+            "item_id": item_id,
+            "nama_item": detail.nama_item_raw or (
+                detail.item.nama_item if detail.item else "Item PO"
+            ),
+            "supplier_id": mapping.supplier_id if mapping else None,
+            "supplier_nama": mapping.supplier.nama if mapping else None,
+        })
+
     required_detail_ids = set()
     for detail in po.details:
         allocated = db.query(
@@ -609,7 +721,11 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
             "details": details,
             "additional_details": extra_details,
         })
-    return {"suppliers": result, "unresolved": unresolved}
+    return {
+        "suppliers": result,
+        "unresolved": unresolved,
+        "item_supplier_preferences": item_preferences,
+    }
 
 
 def build_po_price_impacts(db: Session, receipt_id: int):

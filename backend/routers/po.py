@@ -25,6 +25,7 @@ from services.po_supplier_debt import (
     recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
+    set_future_dapur_item_supplier,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
 from routers.config import get_margin_persen
@@ -1962,6 +1963,35 @@ def save_po_supplier_mapping(
                     f"{item['nama_item']}: {item['alasan']}" for item in blocked
                 ),
             )
+    db.commit()
+    return get_po_supplier_receipt_status(db, po)
+
+
+@router.post("/{po_id}/supplier-preferences")
+def save_po_future_supplier_preference(
+    po_id: int,
+    payload: schemas.POSupplierMappingCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+    ).filter(models.PurchaseOrder.id == po_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+    if po.status == models.POStatus.cancelled:
+        raise HTTPException(status_code=400, detail="Preferensi supplier tidak dapat diubah dari PO yang dibatalkan")
+    try:
+        set_future_dapur_item_supplier(
+            db, po, payload.po_detail_id, payload.supplier_id, current_user.id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return get_po_supplier_receipt_status(db, po)
 
