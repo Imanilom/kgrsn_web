@@ -844,6 +844,159 @@ def get_belanja(
     return _serialize_transaksi(t, detail=True)
 
 
+@router.put("/{transaksi_id}/estimate")
+def update_belanja_estimate(
+    transaksi_id: int,
+    payload: schemas.BelanjaEstimateUpdate,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_admin),
+):
+    transaction = (
+        db.query(models.TransaksiBelanja)
+        .options(
+            selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi),
+            selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan),
+            joinedload(models.TransaksiBelanja.auto_po),
+        )
+        .filter(models.TransaksiBelanja.id == transaksi_id)
+        .with_for_update()
+        .first()
+    )
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan")
+    if (
+        not transaction.auto_po_id
+        or transaction.receipt_confirmed_at
+        or transaction.receipt_status != "pending"
+        or transaction.nomor_nota_supplier
+    ):
+        raise HTTPException(status_code=400, detail="Hanya estimasi PO yang belum memiliki nota aktual dapat diubah")
+
+    po = transaction.auto_po
+    if not po or po.status == models.POStatus.cancelled:
+        raise HTTPException(status_code=400, detail="PO tidak ditemukan atau sudah dibatalkan")
+
+    details_by_id = {detail.id: detail for detail in transaction.details}
+    requested_ids = [item.detail_id for item in payload.details]
+    if len(requested_ids) != len(set(requested_ids)):
+        raise HTTPException(status_code=400, detail="Item estimasi tidak boleh dikirim lebih dari sekali")
+    if any(detail_id not in details_by_id for detail_id in requested_ids):
+        raise HTTPException(status_code=400, detail="Ada item yang bukan bagian dari estimasi ini")
+
+    updates = []
+    for item in payload.details:
+        detail = details_by_id[item.detail_id]
+        allocations = [
+            allocation for allocation in detail.alokasi
+            if allocation.po_id == po.id and allocation.status != "superseded"
+        ]
+        if len(allocations) != 1 or detail.alokasi_tambahan:
+            raise HTTPException(status_code=400, detail="Item estimasi tidak memiliki alokasi PO yang dapat disesuaikan")
+        allocation = allocations[0]
+        po_detail = db.query(models.PODetail).filter(
+            models.PODetail.id == allocation.po_detail_id,
+            models.PODetail.po_id == po.id,
+        ).with_for_update().first()
+        if not po_detail:
+            raise HTTPException(status_code=400, detail="Detail PO untuk item estimasi tidak ditemukan")
+
+        actual_qty = db.query(
+            func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+        ).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+        ).filter(
+            models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+            models.TransaksiBelanja.id != transaction.id,
+            or_(
+                models.TransaksiBelanja.auto_po_id.is_(None),
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
+        ).scalar()
+        qty = item.qty.quantize(Decimal("0.001"))
+        price = item.harga_satuan.quantize(Decimal("0.01"))
+        if qty < Decimal(str(actual_qty or 0)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Qty rencana {detail.nama_item} tidak boleh lebih kecil dari qty aktual yang sudah tercatat.",
+            )
+        updates.append((detail, allocation, po_detail, qty, price))
+
+    updated_by_id = {
+        detail.id: (qty * price).quantize(Decimal("0.01"))
+        for detail, _, _, qty, price in updates
+    }
+    proposed_total = sum(
+        (
+            updated_by_id.get(
+                detail.id,
+                Decimal(str(detail.subtotal or 0)).quantize(Decimal("0.01")),
+            )
+            for detail in transaction.details
+        ),
+        Decimal(0),
+    )
+    debt = None
+    paid = Decimal(0)
+    if transaction.hutang_id:
+        debt = db.query(models.HutangSupplier).filter(
+            models.HutangSupplier.id == transaction.hutang_id
+        ).with_for_update().first()
+        if not debt:
+            raise HTTPException(status_code=400, detail="Hutang estimasi tidak ditemukan; perubahan dibatalkan")
+        paid = Decimal(str(debt.jumlah_terbayar or 0))
+        if proposed_total < paid:
+            raise HTTPException(
+                status_code=400,
+                detail="Total estimasi tidak boleh lebih kecil dari pembayaran hutang yang sudah tercatat.",
+            )
+
+    for detail, allocation, po_detail, qty, price in updates:
+        subtotal = (qty * price).quantize(Decimal("0.01"))
+        detail.qty_beli = qty
+        detail.harga_satuan = price
+        detail.subtotal = subtotal
+        allocation.qty_alokasi = qty
+        allocation.harga_satuan = price
+        allocation.subtotal = subtotal
+        po_detail.qty = qty
+        po_detail.harga_satuan = price
+        po_detail.subtotal = subtotal
+
+    po.total_nilai = sum(
+        (Decimal(str(detail.subtotal or 0)) for detail in po.details),
+        Decimal(0),
+    )
+    transaction.total = proposed_total
+
+    if debt:
+        debt.jumlah = transaction.total
+        debt.sisa = transaction.total - paid
+        debt.status = (
+            models.HutangStatus.lunas if debt.sisa == 0
+            else models.HutangStatus.sebagian if paid > 0
+            else models.HutangStatus.belum_lunas
+        )
+        transaction.status = (
+            models.BelanjaStatus.lunas if debt.sisa == 0 and transaction.total > 0
+            else models.BelanjaStatus.sebagian if paid > 0
+            else models.BelanjaStatus.draft
+        )
+
+    db.commit()
+    return {
+        "id": transaction.id,
+        "total": float(transaction.total or 0),
+        "po_total": float(po.total_nilai or 0),
+    }
+
+
 @router.put("/{transaksi_id}/po/{po_id}/adjustment")
 def adjust_po_transaction(
     transaksi_id: int,

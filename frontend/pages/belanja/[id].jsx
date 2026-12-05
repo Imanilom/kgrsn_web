@@ -23,6 +23,9 @@ export default function BelanjaDetail() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [editingEstimateId, setEditingEstimateId] = useState(null);
+  const [estimateForm, setEstimateForm] = useState({ qty: "", harga_satuan: "" });
+  const [savingEstimate, setSavingEstimate] = useState(false);
 
   useEffect(() => {
     if (!id) return;
@@ -53,15 +56,39 @@ export default function BelanjaDetail() {
     }
   };
 
+  const handleSaveEstimate = async (detailId) => {
+    const qty = Number(estimateForm.qty);
+    const hargaSatuan = Number(estimateForm.harga_satuan);
+    if (!Number.isFinite(qty) || qty < 0 || !Number.isFinite(hargaSatuan) || hargaSatuan < 0) {
+      setError("Qty dan harga rencana harus berupa angka nol atau lebih");
+      return;
+    }
+    setSavingEstimate(true);
+    try {
+      await belanjaApi.updateEstimate(id, {
+        details: [{ detail_id: detailId, qty, harga_satuan: hargaSatuan }],
+      });
+      const r = await belanjaApi.get(id);
+      setData(r.data);
+      setEditingEstimateId(null);
+      setError("");
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyimpan perubahan estimasi");
+    } finally {
+      setSavingEstimate(false);
+    }
+  };
+
   if (loading) return <div className="card" style={{ padding: 40, textAlign: "center" }}><div className="spinner" style={{ width: 32, height: 32, margin: "auto" }} /></div>;
-  if (error) return <div className="alert alert-error">{error}</div>;
-  if (!data) return null;
+  if (!data) return error ? <div className="alert alert-error">{error}</div> : null;
 
   const sc = STATUS_COLOR[data.status] || STATUS_COLOR.draft;
   const isEstimate = data.is_estimasi;
+  const canEditEstimate = ["admin", "super_admin"].includes(user?.role);
 
   return (
     <div>
+      {error && <div className="alert alert-error" style={{ marginBottom: 16 }}>{error}</div>}
       <div className="page-header">
         <div>
           <h1 className="page-title">🛒 {data.nomor_transaksi}</h1>
@@ -93,7 +120,7 @@ export default function BelanjaDetail() {
 
       {isEstimate && (
         <div className="alert alert-warning" style={{ marginBottom: 16 }}>
-          Ini adalah nilai rencana dari PO, bukan pembelian aktual. Qty dan harga baru dihitung sebagai belanja setelah nota supplier dicatat dan dikonfirmasi.
+          Ini adalah nilai rencana dari PO, bukan pembelian aktual. Sesuaikan qty atau harga jika nilai PO tidak wajar; perubahan akan memperbarui estimasi dan PO, tetapi belum menjadi belanja aktual sampai nota supplier dicatat dan dikonfirmasi.
         </div>
       )}
 
@@ -145,8 +172,66 @@ export default function BelanjaDetail() {
                         : `✓ Semua ${isEstimate ? "rencana " : ""}dialokasi ke ${d.alokasi.length} PO`}
                     </div>
                   )}
+                  {isEstimate && canEditEstimate && editingEstimateId !== d.id && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ marginTop: 6, color: "#4f46e5" }}
+                      onClick={() => {
+                        setEditingEstimateId(d.id);
+                        setEstimateForm({ qty: String(d.qty_beli), harga_satuan: String(d.harga_satuan) });
+                      }}
+                    >
+                      ✏️ Sesuaikan
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {isEstimate && canEditEstimate && editingEstimateId === d.id && (
+                <div style={{ padding: "12px 16px", display: "flex", gap: 12, alignItems: "end", flexWrap: "wrap" }}>
+                  <label style={{ fontSize: 12, fontWeight: 700 }}>
+                    Qty rencana
+                    <input
+                      className="form-control"
+                      type="number"
+                      min="0"
+                      step="0.001"
+                      value={estimateForm.qty}
+                      onChange={e => setEstimateForm(current => ({ ...current, qty: e.target.value }))}
+                      style={{ marginTop: 4, width: 140 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 12, fontWeight: 700 }}>
+                    Harga per satuan
+                    <input
+                      className="form-control"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={estimateForm.harga_satuan}
+                      onChange={e => setEstimateForm(current => ({ ...current, harga_satuan: e.target.value }))}
+                      style={{ marginTop: 4, width: 180 }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={savingEstimate}
+                    onClick={() => handleSaveEstimate(d.id)}
+                  >
+                    {savingEstimate ? "Menyimpan..." : "Simpan & perbarui PO"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    disabled={savingEstimate}
+                    onClick={() => setEditingEstimateId(null)}
+                  >
+                    Batal
+                  </button>
+                </div>
+              )}
 
               {/* Alokasi table */}
               {d.alokasi?.length > 0 ? (

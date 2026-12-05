@@ -365,6 +365,16 @@ class BelanjaPOTransactionUpdate(BaseModel):
     details: List[BelanjaTransactionPriceUpdate] = Field(default_factory=list)
 
 
+class BelanjaEstimateDetailUpdate(BaseModel):
+    detail_id: int
+    qty: Decimal = Field(ge=0, allow_inf_nan=False)
+    harga_satuan: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+class BelanjaEstimateUpdate(BaseModel):
+    details: List[BelanjaEstimateDetailUpdate] = Field(min_length=1)
+
+
 class POOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

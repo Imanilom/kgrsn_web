@@ -173,6 +173,7 @@ export const belanjaApi = {
   get: (id) => api.get(`/belanja/${id}`),
   create: (data) => api.post("/belanja/", data),
   update: (id, data) => api.put(`/belanja/${id}`, data),
+  updateEstimate: (id, data) => api.put(`/belanja/${id}/estimate`, data),
   updatePoTransaction: (transactionId, poId, data) =>
     api.put(`/belanja/${transactionId}/po/${poId}/adjustment`, data),
   delete: (id) => api.delete(`/belanja/${id}`),
