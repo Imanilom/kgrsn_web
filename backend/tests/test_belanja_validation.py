@@ -131,6 +131,23 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertTrue(health["transactions"][0]["details"][0]["tambahan_di_luar_rencana"])
         self.assertEqual(health["nilai_belanja_tambahan"], 3000)
 
+    def test_actual_purchase_below_po_quantity_keeps_po_plan_unchanged(self):
+        detail = self._detail("2", "2")
+        result = create_belanja({
+            "tanggal_belanja": "2026-11-09",
+            "is_lunas": True,
+            "details": [detail],
+        }, self.db, SimpleNamespace(id=None))
+
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            id=result["id"]
+        ).one()
+        allocation = self.db.query(models.BelanjaPOAlokasi).one()
+
+        self.assertEqual(transaction.details[0].qty_beli, Decimal("2"))
+        self.assertEqual(allocation.qty_alokasi, Decimal("2"))
+        self.assertEqual(self.po_detail.qty, Decimal("5.000"))
+
     def test_rejects_allocation_to_cancelled_po(self):
         cancelled_po = models.PurchaseOrder(
             nomor_po="PO-CANCELLED",

@@ -255,6 +255,7 @@ TransaksiBelanja
 **Validasi alokasi**
 
 Saat membuat atau mengedit transaksi, backend mengecek bahwa qty beli positif, harga tidak negatif, qty alokasi tiap baris positif, dan **jumlah alokasi harus sama persis dengan qty beli**. Dengan demikian setiap unit pembelian harus ditautkan ke baris PO rencana atau dicatat sebagai pembelian tambahan yang terkait PO; pembelian bebas tanpa alokasi bukan jalur normal endpoint ini.
+Qty transaksi dan alokasi mencatat pembelian aktual dan tidak otomatis mengubah qty rencana pada detail PO. Jika qty PO 5 tetapi hanya 2 yang dibeli karena 3 sudah tersedia di gudang, catat qty aktual 2; untuk PO approved, finalisasi nota dari detail PO dengan keputusan **Tidak dibeli (stok gudang; PO tetap)** agar sisa 3 tercatat selesai tanpa mengurangi qty PO.
 
 Untuk alokasi baris PO, sistem juga memvalidasi bahwa:
 

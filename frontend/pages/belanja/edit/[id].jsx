@@ -80,7 +80,14 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, availablePos
   };
 
   const handleQtyChange = (val) => {
-    onUpdate(idx, { qty_beli: val });
+    let remaining = Math.max(Number(val) || 0, 0);
+    const alokasi = (item.alokasi || []).map(allocation => {
+      const currentQty = Math.max(Number(allocation.qty_alokasi) || 0, 0);
+      const qty = Math.min(currentQty, remaining);
+      remaining -= qty;
+      return { ...allocation, qty_alokasi: qty };
+    });
+    onUpdate(idx, { qty_beli: val, alokasi });
   };
 
   const togglePOCheckbox = (poItem, checked) => {
@@ -197,7 +204,7 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, availablePos
 
         {/* Qty */}
         <div style={{ width: 90 }}>
-          <label style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", display: "block", marginBottom: 3 }}>Qty Beli</label>
+          <label style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", display: "block", marginBottom: 3 }}>Qty Beli Aktual</label>
           <input className="form-control" type="number" min="0" step="0.001"
             value={item.qty_beli} onChange={e => handleQtyChange(e.target.value)} />
         </div>
