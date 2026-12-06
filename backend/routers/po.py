@@ -940,6 +940,8 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         allocated_qty = Decimal(str(allocation.qty_alokasi or 0))
         allocated_total = Decimal(str(allocation.subtotal or 0))
         is_estimate = transaction.auto_po_id is not None and transaction.receipt_confirmed_at is None
+        if is_estimate and allocated_qty <= 0 and allocated_total <= 0:
+            return
         row = transaction_map.setdefault(transaction.id, {
             "id": transaction.id,
             "nomor_transaksi": transaction.nomor_transaksi,
@@ -960,7 +962,9 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         row["details"].append({
             "nama_item": purchase_detail.nama_item,
             "qty_beli": float(purchase_detail.qty_beli or 0),
+            "satuan_nota": purchase_detail.satuan,
             "qty_ke_po": float(allocated_qty),
+            "satuan_po": po_detail.satuan if po_detail else purchase_detail.satuan,
             "harga_satuan": float(allocation.harga_satuan or 0),
             "subtotal_ke_po": float(allocated_total),
             "po_detail_id": po_detail.id if po_detail else None,
@@ -994,6 +998,42 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
             None,
             True,
         )
+
+    po_detail_by_id = {detail.id: detail for detail in po_details}
+    for transaction_id, transaction in list(transaction_map.items()):
+        if not transaction["estimasi"]:
+            continue
+        remaining_details = []
+        estimated_total = Decimal(0)
+        for detail in transaction["details"]:
+            po_detail = po_detail_by_id.get(detail["po_detail_id"])
+            if not po_detail:
+                continue
+            actual_qty = actual_by_line.get(po_detail.id, {}).get(
+                "qty_terbeli", Decimal(0)
+            )
+            remaining_qty = max(
+                Decimal(str(po_detail.qty or 0)) - actual_qty,
+                Decimal(0),
+            )
+            if remaining_qty <= 0:
+                continue
+            price = Decimal(str(po_detail.harga_satuan or detail["harga_satuan"] or 0))
+            subtotal = remaining_qty * price
+            detail["qty_beli"] = float(remaining_qty)
+            detail["satuan_nota"] = po_detail.satuan
+            detail["qty_ke_po"] = float(remaining_qty)
+            detail["satuan_po"] = po_detail.satuan
+            detail["harga_satuan"] = float(price)
+            detail["subtotal_ke_po"] = float(subtotal)
+            remaining_details.append(detail)
+            estimated_total += subtotal
+        if not remaining_details:
+            del transaction_map[transaction_id]
+            continue
+        transaction["details"] = remaining_details
+        transaction["total_dialokasikan_ke_po"] = estimated_total
+        transaction["total_transaksi"] = float(estimated_total)
 
     stock_shortages = db.query(
         models.POSupplierReceiptDetail.po_detail_id,

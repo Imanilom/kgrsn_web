@@ -517,6 +517,128 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(supplier_status["details"][0]["satuan_nota_terakhir"], "kg")
         self.assertEqual(supplier_status["details"][0]["faktor_konversi_terakhir"], 138.534883721)
 
+    def test_stale_estimate_is_zeroed_when_actual_purchase_fills_reduced_po(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.qty = Decimal("5957")
+        self.po_detail.satuan = "pcs"
+        self.po_detail.harga_satuan = Decimal("20000")
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        estimate = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).one()
+        debt = self.db.get(models.HutangSupplier, estimate.hutang_id)
+        self.assertEqual(estimate.total, Decimal("119140000"))
+
+        self.po_detail.qty = Decimal("43")
+        actual = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-ACTUAL-43",
+            tanggal_belanja=self.po.tanggal_po,
+            supplier_id=self.supplier.id,
+            supplier_nama=self.supplier.nama,
+            total=Decimal("860000"),
+            status=models.BelanjaStatus.draft,
+            created_by=1,
+        )
+        self.db.add(actual)
+        self.db.flush()
+        actual_detail = models.TransaksiBelanjDetail(
+            transaksi_id=actual.id,
+            item_id=self.item.id,
+            nama_item="Kulit Dimsum",
+            satuan="pcs",
+            qty_beli=Decimal("43"),
+            harga_satuan=Decimal("20000"),
+            subtotal=Decimal("860000"),
+        )
+        self.db.add(actual_detail)
+        self.db.flush()
+        self.db.add(models.BelanjaPOAlokasi(
+            detail_id=actual_detail.id,
+            po_id=self.po.id,
+            po_detail_id=self.po_detail.id,
+            qty_alokasi=Decimal("43"),
+            harga_satuan=Decimal("20000"),
+            subtotal=Decimal("860000"),
+        ))
+        self.db.flush()
+
+        pre_sync_transactions = _po_purchase_health(self.db, self.po)["transactions"]
+        self.assertEqual(len(pre_sync_transactions), 1)
+        self.assertFalse(pre_sync_transactions[0]["estimasi"])
+        self.assertEqual(pre_sync_transactions[0]["total_dialokasikan_ke_po"], 860000)
+
+        unresolved = create_provisional_supplier_purchases(
+            self.db, self.po, user_id=1
+        )
+        self.db.commit()
+
+        self.assertEqual(unresolved, [])
+        self.assertEqual(estimate.total, Decimal(0))
+        self.assertEqual(debt.jumlah, Decimal(0))
+        self.assertEqual(debt.sisa, Decimal(0))
+        health_transactions = _po_purchase_health(self.db, self.po)["transactions"]
+        self.assertEqual(len(health_transactions), 1)
+        self.assertFalse(health_transactions[0]["estimasi"])
+        self.assertEqual(health_transactions[0]["total_dialokasikan_ke_po"], 860000)
+        self.assertEqual(health_transactions[0]["details"][0]["qty_beli"], 43)
+        self.assertEqual(health_transactions[0]["details"][0]["qty_ke_po"], 43)
+        self.assertEqual(
+            get_po_supplier_receipt_status(self.db, self.po)["suppliers"],
+            [],
+        )
+
+    def test_receipt_rejects_qty_when_po_already_fully_received(self):
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        actual = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-ACTUAL-FULL",
+            tanggal_belanja=self.po.tanggal_po,
+            supplier_id=self.supplier.id,
+            supplier_nama=self.supplier.nama,
+            total=Decimal("5000"),
+            status=models.BelanjaStatus.draft,
+            created_by=1,
+        )
+        self.db.add(actual)
+        self.db.flush()
+        actual_detail = models.TransaksiBelanjDetail(
+            transaksi_id=actual.id,
+            item_id=self.item.id,
+            nama_item=self.item.nama_item,
+            satuan=self.po_detail.satuan,
+            qty_beli=Decimal("5"),
+            harga_satuan=Decimal("1000"),
+            subtotal=Decimal("5000"),
+        )
+        self.db.add(actual_detail)
+        self.db.flush()
+        self.db.add(models.BelanjaPOAlokasi(
+            detail_id=actual_detail.id,
+            po_id=self.po.id,
+            po_detail_id=self.po_detail.id,
+            qty_alokasi=Decimal("5"),
+            harga_satuan=Decimal("1000"),
+            subtotal=Decimal("5000"),
+        ))
+        self.db.flush()
+
+        with self.assertRaisesRegex(ValueError, "sudah terpenuhi"):
+            record_po_supplier_receipt(
+                self.db,
+                self.po,
+                schemas.POSupplierReceiptSubmit(
+                    supplier_id=self.supplier.id,
+                    tanggal_nota=date(2026, 12, 2),
+                    details=[schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("1"),
+                        harga_satuan=Decimal("1000"),
+                    )],
+                ),
+                user_id=1,
+                final=False,
+            )
+
     def test_raw_po_item_supplier_mapping_updates_existing_estimate_and_debt(self):
         self.po_detail.supplier_id = self.supplier.id
         create_provisional_supplier_purchases(self.db, self.po, user_id=1)
