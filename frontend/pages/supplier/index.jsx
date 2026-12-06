@@ -37,6 +37,7 @@ export default function SupplierPage() {
   const [importResult, setImportResult] = useState(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [warning, setWarning] = useState("");
   const fileInputRef = useRef();
 
   const load = async () => {
@@ -63,6 +64,7 @@ export default function SupplierPage() {
 
     setMergingManual(true);
     setError("");
+    setWarning("");
     try {
       const response = await supplierApi.merge(sourceId, { target_supplier_id: targetId });
       setSuccess(response.data.message);
@@ -94,6 +96,7 @@ export default function SupplierPage() {
     const groupKey = group.map(supplier => supplier.id).join("-");
     setMergingGroupKey(groupKey);
     setError("");
+    setWarning("");
     try {
       const response = await supplierApi.mergeGroup({
         source_supplier_ids: sourceSupplierIds,
@@ -193,9 +196,22 @@ export default function SupplierPage() {
 
     setMerging(true);
     setError("");
+    setWarning("");
     try {
       const response = await supplierApi.mergeDuplicates();
       setSuccess(`${response.data.message} ${response.data.merged_count} supplier digabung.`);
+      if (response.data.skipped_count > 0) {
+        const skippedDetails = response.data.skipped_suppliers
+          .slice(0, 5)
+          .map(supplier => `${supplier.nama} (${supplier.kode}): ${supplier.alasan}`)
+          .join("\n");
+        const moreSkipped = response.data.skipped_count > 5
+          ? `\nDan ${response.data.skipped_count - 5} supplier konflik lainnya.`
+          : "";
+        setWarning(
+          `${response.data.skipped_count} supplier dilewati karena konflik:\n${skippedDetails}${moreSkipped}`
+        );
+      }
       await load();
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal menggabungkan supplier duplikat.");
@@ -256,6 +272,11 @@ export default function SupplierPage() {
 
       {error && <div className="alert alert-error">{error} <button onClick={() => setError("")}>✕</button></div>}
       {success && <div className="alert alert-success">{success} <button onClick={() => setSuccess("")}>✕</button></div>}
+      {warning && (
+        <div className="alert alert-warning" style={{ whiteSpace: "pre-line" }}>
+          {warning} <button onClick={() => setWarning("")}>✕</button>
+        </div>
+      )}
 
       {showManualMerge && (
         <div

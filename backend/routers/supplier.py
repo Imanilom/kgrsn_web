@@ -210,6 +210,8 @@ def _merge_supplier_records(
     source_supplier_id: int,
     target_supplier_id: int,
     db: Session,
+    *,
+    raise_integrity_errors: bool = False,
 ) -> dict:
     if source_supplier_id == target_supplier_id:
         raise HTTPException(status_code=400, detail="Pilih dua supplier yang berbeda.")
@@ -319,6 +321,8 @@ def _merge_supplier_records(
             source_supplier_id,
             target_supplier_id,
         )
+        if raise_integrity_errors:
+            raise
         db.rollback()
         raise HTTPException(
             status_code=409,
@@ -435,11 +439,18 @@ def merge_duplicate_suppliers(
             grouped.setdefault(normalized_name, []).append(supplier)
     duplicate_groups = [group for group in grouped.values() if len(group) > 1]
     if not duplicate_groups:
-        return {"message": "Tidak ada supplier dengan nama duplikat.", "merged_count": 0, "groups": []}
+        return {
+            "message": "Tidak ada supplier dengan nama duplikat.",
+            "merged_count": 0,
+            "groups": [],
+            "skipped_count": 0,
+            "skipped_suppliers": [],
+        }
 
     all_supplier_ids = [supplier.id for group in duplicate_groups for supplier in group]
     reference_counts = _supplier_reference_counts(db, all_supplier_ids)
     merged_groups = []
+    skipped_suppliers = []
     try:
         for group in duplicate_groups:
             target = max(
@@ -456,13 +467,38 @@ def merge_duplicate_suppliers(
                 (supplier for supplier in group if supplier.id != target.id),
                 key=lambda supplier: (-reference_counts[supplier.id], supplier.id),
             )
+            merged_source_codes = []
             for source in sources:
-                _merge_supplier_records(source.id, target.id, db)
-            merged_groups.append({
-                "nama": target.nama,
-                "kode_supplier_utama": target.kode,
-                "supplier_digabung": [source.kode for source in sources],
-            })
+                source_id = source.id
+                source_name = source.nama
+                source_code = source.kode
+                try:
+                    with db.begin_nested():
+                        _merge_supplier_records(
+                            source_id,
+                            target.id,
+                            db,
+                            raise_integrity_errors=True,
+                        )
+                        db.flush()
+                    merged_source_codes.append(source_code)
+                except IntegrityError as exc:
+                    skipped_suppliers.append({
+                        "kode": source_code,
+                        "nama": source_name,
+                        "target_supplier": target.nama,
+                        "alasan": _supplier_merge_integrity_detail(
+                            exc,
+                            db,
+                            [source_id, target.id],
+                        ),
+                    })
+            if merged_source_codes:
+                merged_groups.append({
+                    "nama": target.nama,
+                    "kode_supplier_utama": target.kode,
+                    "supplier_digabung": merged_source_codes,
+                })
         db.commit()
     except HTTPException:
         db.rollback()
@@ -475,10 +511,17 @@ def merge_duplicate_suppliers(
             detail=_supplier_merge_integrity_detail(exc, db, all_supplier_ids),
         ) from exc
 
+    merged_count = sum(len(group["supplier_digabung"]) for group in merged_groups)
     return {
-        "message": "Supplier duplikat berhasil digabung.",
-        "merged_count": sum(len(group["supplier_digabung"]) for group in merged_groups),
+        "message": (
+            "Penggabungan supplier otomatis selesai."
+            if merged_count or skipped_suppliers
+            else "Tidak ada supplier dengan nama duplikat."
+        ),
+        "merged_count": merged_count,
         "groups": merged_groups,
+        "skipped_count": len(skipped_suppliers),
+        "skipped_suppliers": skipped_suppliers,
     }
 
 

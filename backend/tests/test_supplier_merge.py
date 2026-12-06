@@ -1,6 +1,7 @@
 import unittest
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
@@ -11,6 +12,7 @@ import models
 import schemas
 from database import Base
 from routers.supplier import (
+    _merge_supplier_records,
     _supplier_merge_integrity_detail,
     merge_duplicate_suppliers,
     merge_supplier,
@@ -367,6 +369,42 @@ class SupplierMergeTests(unittest.TestCase):
         self.assertEqual(len(transactions), 1)
         self.assertEqual(transactions[0].supplier_id, primary.id)
         self.assertEqual(transactions[0].total, Decimal("300.00"))
+
+    def test_bulk_merge_skips_conflicted_supplier_and_continues_other_groups(self):
+        conflict_target = models.Supplier(kode="SUP-SKIP-T", nama="Nama Konflik")
+        conflict_source = models.Supplier(kode="SUP-SKIP-S", nama=" nama-konflik ")
+        success_target = models.Supplier(kode="SUP-CONTINUE-T", nama="Nama Lanjut")
+        success_source = models.Supplier(kode="SUP-CONTINUE-S", nama=" nama-lanjut ")
+        self.db.add_all([
+            conflict_target,
+            conflict_source,
+            success_target,
+            success_source,
+        ])
+        self.db.commit()
+
+        def merge_or_conflict(source_id, target_id, db, *, raise_integrity_errors=False):
+            if source_id == conflict_source.id:
+                raise IntegrityError(
+                    "statement",
+                    None,
+                    Exception("synthetic merge conflict"),
+                )
+            return _merge_supplier_records(
+                source_id,
+                target_id,
+                db,
+                raise_integrity_errors=raise_integrity_errors,
+            )
+
+        with patch("routers.supplier._merge_supplier_records", side_effect=merge_or_conflict):
+            result = merge_duplicate_suppliers(self.db, None)
+
+        self.assertEqual(result["merged_count"], 1)
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertEqual(result["skipped_suppliers"][0]["kode"], conflict_source.kode)
+        self.assertFalse(self.db.get(models.Supplier, success_source.id).is_active)
+        self.assertTrue(self.db.get(models.Supplier, conflict_source.id).is_active)
 
     def test_manual_group_merge_combines_multiple_same_po_transactions_atomically(self):
         primary = models.Supplier(kode="SUP-GROUP-PRIMARY", nama="Supplier Utama")
