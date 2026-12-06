@@ -1,23 +1,47 @@
+import asyncio
 import unittest
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
+from io import BytesIO
 from types import SimpleNamespace
 
-from fastapi import HTTPException
-from sqlalchemy import create_engine, event
+from fastapi import HTTPException, UploadFile
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 import models
-from database import Base, migrate_mutasi_kas_links
+from database import (
+    Base,
+    migrate_mutasi_kas_duplicate_tracking,
+    migrate_mutasi_kas_links,
+    migrate_mutasi_kas_link_allocations,
+    migrate_mutasi_kas_classification,
+    rollback_mutasi_kas_duplicate_tracking,
+    rollback_mutasi_kas_link_allocations,
+    rollback_mutasi_kas_classification,
+    rollback_mutasi_kas_audit,
+)
 from routers.rekonsiliasi_kas import (
+    _auto_match_pairs,
+    _exact_amount_combinations,
+    _extract_recipient_alias,
     _fingerprint,
+    _normalize_supplier_alias,
+    _transaction_balance_map,
     _update_existing_mutasi_description,
     cari_kandidat_transaksi,
+    classify_non_purchase,
     cocokkan_mutasi,
     cocokkan_mutasi_po,
+    create_classification_rule,
+    import_mutasi,
     lepas_cocokkan_mutasi,
+    list_reconciliation_audit,
     list_mutasi,
+    list_unmatched_transactions,
 )
+from reconcile_mutasi_duplicates import find_duplicate_groups
+from tests.test_mutasi_kas import _workbook_bytes
 
 
 class RekonsiliasiManyToManyTests(unittest.TestCase):
@@ -147,12 +171,197 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(transaction_queries, [])
 
-    def _match(self, mutasi, transaction_ids):
+    def test_duplicate_tracking_migration_can_be_rolled_back(self):
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE mutasi_kas (id INTEGER PRIMARY KEY, fingerprint VARCHAR(64))"
+            ))
+            migrate_mutasi_kas_duplicate_tracking(connection)
+            self.assertIn(
+                "duplicate_of_id",
+                {column["name"] for column in inspect(connection).get_columns("mutasi_kas")},
+            )
+            rollback_mutasi_kas_duplicate_tracking(connection)
+            self.assertNotIn(
+                "duplicate_of_id",
+                {column["name"] for column in inspect(connection).get_columns("mutasi_kas")},
+            )
+        engine.dispose()
+
+    def test_link_allocation_migration_can_be_rolled_back(self):
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE mutasi_kas_transaksi "
+                "(mutasi_kas_id INTEGER, transaksi_belanja_id INTEGER, "
+                "PRIMARY KEY(mutasi_kas_id, transaksi_belanja_id))"
+            ))
+            migrate_mutasi_kas_link_allocations(connection)
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("mutasi_kas_transaksi")
+            }
+            self.assertIn("jumlah_dialokasikan", columns)
+            self.assertIn("catatan_selisih", columns)
+            rollback_mutasi_kas_link_allocations(connection)
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("mutasi_kas_transaksi")
+            }
+            self.assertNotIn("jumlah_dialokasikan", columns)
+            self.assertNotIn("catatan_selisih", columns)
+        engine.dispose()
+
+    def test_classification_migration_can_be_rolled_back(self):
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE mutasi_kas (id INTEGER PRIMARY KEY)"
+            ))
+            migrate_mutasi_kas_classification(connection)
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("mutasi_kas")
+            }
+            self.assertIn("non_pembelian_kategori", columns)
+            self.assertIn("non_pembelian_catatan", columns)
+            self.assertIn("ix_mutasi_kas_non_pembelian_kategori", {
+                index["name"] for index in inspect(connection).get_indexes("mutasi_kas")
+            })
+            rollback_mutasi_kas_classification(connection)
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("mutasi_kas")
+            }
+            self.assertNotIn("non_pembelian_kategori", columns)
+            self.assertNotIn("ix_mutasi_kas_non_pembelian_kategori", {
+                index["name"] for index in inspect(connection).get_indexes("mutasi_kas")
+            })
+        engine.dispose()
+
+    def test_audit_and_classification_rule_tables_can_be_rolled_back(self):
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            rollback_mutasi_kas_audit(connection)
+            tables = set(inspect(connection).get_table_names())
+            self.assertNotIn("mutasi_kas_audit_log", tables)
+            self.assertNotIn("mutasi_kas_classification_rule", tables)
+        engine.dispose()
+
+    def test_duplicate_cleanup_preserves_the_single_matched_mutation(self):
+        transaction = self._transaction("TRX-KEEP", "Supplier A", 1000)
+        matched = self._mutasi(1000)
+        matched.transaksi_belanja_id = transaction.id
+        duplicate = models.MutasiKas(
+            tanggal=matched.tanggal,
+            deskripsi="TR TO REMITT SUPPLIER A",
+            jenis=matched.jenis,
+            jumlah=matched.jumlah,
+            saldo=matched.saldo,
+            waktu=matched.waktu,
+            fingerprint="duplicate-fingerprint",
+        )
+        self.db.add(duplicate)
+        self.db.commit()
+
+        groups = find_duplicate_groups(self.db)
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["keep"].id, matched.id)
+        self.assertEqual([row.id for row in groups[0]["rows"]], [matched.id, duplicate.id])
+
+    def test_confirmed_recipient_alias_can_enable_only_unambiguous_exact_auto_match(self):
+        supplier = models.Supplier(kode="S-ALIAS", nama="Sri Hastuti (Alsaki)")
+        self.db.add(supplier)
+        self.db.flush()
+        transaction = self._transaction("BLJ-1248", supplier.nama, 3430000)
+        transaction.supplier_id = supplier.id
+        mutasi = self._mutasi(3430000)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO SRI HASTUTI 123456789 CENAIDJA"
+        self.db.commit()
+        alias_suggestion = SimpleNamespace(
+            supplier_id=supplier.id,
+            confirmation_count=1,
+            is_locked=False,
+        )
+        alias_confirmed = SimpleNamespace(
+            supplier_id=supplier.id,
+            confirmation_count=2,
+            is_locked=False,
+        )
+
+        self.assertEqual(_extract_recipient_alias(mutasi.deskripsi), "SRI HASTUTI")
+        self.assertEqual(
+            _auto_match_pairs(
+                [mutasi],
+                [transaction],
+                {"SRI HASTUTI": [alias_suggestion]},
+            ),
+            [],
+        )
+        self.assertEqual(
+            _auto_match_pairs(
+                [mutasi],
+                [transaction],
+                {"SRI HASTUTI": [alias_confirmed]},
+            ),
+            [(mutasi, transaction)],
+        )
+
+    def test_fingerprint_uses_statement_identity_not_description(self):
+        first = {
+            "tanggal": date(2026, 11, 1),
+            "waktu": datetime(2026, 11, 1, 10, 0, 0),
+            "jenis": "debit",
+            "jumlah": Decimal("269500"),
+            "saldo": Decimal("92290323"),
+            "deskripsi": "TR TO REMITT",
+        }
+        expanded = {**first, "deskripsi": "TR TO REMITT OCTOmobile TO RISKA LIYA"}
+        different_time = {**first, "waktu": datetime(2026, 11, 1, 10, 0, 1)}
+
+        self.assertEqual(_fingerprint(first), _fingerprint(expanded))
+        self.assertNotEqual(_fingerprint(first), _fingerprint(different_time))
+
+    def test_import_report_and_reimport_deduplicate_by_identity(self):
+        async def import_statement():
+            return await import_mutasi(
+                UploadFile(filename="statement.xlsx", file=BytesIO(_workbook_bytes())),
+                self.db,
+                object(),
+            )
+
+        first = asyncio.run(import_statement())
+        second = asyncio.run(import_statement())
+
+        self.assertEqual(first["diimpor"], 4)
+        self.assertEqual(first["baris_digabung"], 0)
+        self.assertEqual(first["total_debit"], 7155000.0)
+        self.assertEqual(first["total_kredit"], 10000000.0)
+        self.assertEqual(second["diimpor"], 0)
+        self.assertEqual(second["duplikat_dilewati"], 4)
+        self.assertEqual(self.db.query(models.MutasiKas).count(), 4)
+
+    def _match(self, mutasi, transaction_ids, allocations=None, note=""):
+        payload = {"transaksi_belanja_ids": transaction_ids}
+        if allocations is not None:
+            payload = {
+                "alokasi_transaksi": [
+                    {
+                        "transaksi_belanja_id": transaction_id,
+                        "jumlah_dialokasikan": amount,
+                    }
+                    for transaction_id, amount in allocations.items()
+                ],
+                "catatan_selisih": note,
+            }
         return cocokkan_mutasi(
             mutasi.id,
-            {"transaksi_belanja_ids": transaction_ids},
+            payload,
             self.db,
-            object(),
+            SimpleNamespace(id=1),
         )
 
     def test_one_transfer_can_match_multiple_same_supplier_transactions_with_difference(self):
@@ -160,13 +369,24 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         second = self._transaction("TRX-2", "Supplier A", 500)
         mutasi = self._mutasi(1000)
 
-        result = self._match(mutasi, [first.id, second.id])
+        result = self._match(
+            mutasi,
+            [first.id, second.id],
+            {first.id: 600, second.id: 400},
+        )
 
         self.assertEqual(len(result["transaksi_belanja"]), 2)
         self.assertEqual(
             self.db.query(models.MutasiKasTransaksi)
             .filter_by(mutasi_kas_id=mutasi.id).count(),
             2,
+        )
+        links = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id
+        ).all()
+        self.assertEqual(
+            sum(link.jumlah_dialokasikan for link in links),
+            Decimal("1000.00"),
         )
 
     def test_one_transaction_can_match_multiple_transfers(self):
@@ -175,6 +395,15 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         second_mutasi = self._mutasi(400)
 
         self._match(first_mutasi, [transaction.id])
+        pending_list = list_mutasi(
+            date(2026, 11, 8),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            object(),
+        )
+        pending_transfer = next(item for item in pending_list if item["id"] == second_mutasi.id)
+        self.assertEqual(pending_transfer["kandidat"][0]["sisa_belum_dibayar"], 400)
         self._match(second_mutasi, [transaction.id])
 
         self.assertEqual(
@@ -182,13 +411,60 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             .filter_by(transaksi_belanja_id=transaction.id).count(),
             2,
         )
+        balance = _transaction_balance_map(self.db, [transaction])[transaction.id]
+        self.assertEqual(balance["sisa_belum_dibayar"], 0)
+
+    def test_partial_transfer_matching_uses_remaining_balance_for_difference(self):
+        transaction = self._transaction("TRX-PARTIAL-PAYMENT", "Supplier A", 100000)
+        first_mutasi = self._mutasi(50000)
+        second_mutasi = self._mutasi(50000)
+
+        self._match(
+            first_mutasi,
+            [transaction.id],
+            {transaction.id: 50000},
+            note="Pembayaran sebagian sesuai kesepakatan",
+        )
+        result = self._match(second_mutasi, [transaction.id])
+
+        self.assertEqual(len(result["transaksi_belanja"]), 1)
+        links = self.db.query(models.MutasiKasTransaksi).filter_by(
+            transaksi_belanja_id=transaction.id
+        ).all()
+        self.assertEqual(
+            sum(link.jumlah_dialokasikan for link in links),
+            Decimal("100000.00"),
+        )
+
+    def test_large_manual_amount_difference_requires_a_note(self):
+        transaction = self._transaction("TRX-PARTIAL", "Supplier A", 70001)
+        mutasi = self._mutasi(50000)
+
+        with self.assertRaises(HTTPException) as error:
+            self._match(mutasi, [transaction.id])
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertIn("catatan", error.exception.detail.casefold())
+
+        self._match(
+            mutasi,
+            [transaction.id],
+            {transaction.id: 50000},
+            note="Pembayaran sebagian sesuai kesepakatan",
+        )
+        link = self.db.query(models.MutasiKasTransaksi).one()
+        self.assertEqual(link.jumlah_dialokasikan, Decimal("50000.00"))
+        self.assertEqual(link.catatan_selisih, "Pembayaran sebagian sesuai kesepakatan")
 
     def test_one_transfer_can_match_transactions_from_multiple_suppliers(self):
         first = self._transaction("TRX-1", "Supplier A", 600)
         second = self._transaction("TRX-2", "Supplier B", 500)
         mutasi = self._mutasi(1000)
 
-        result = self._match(mutasi, [first.id, second.id])
+        result = self._match(
+            mutasi,
+            [first.id, second.id],
+            {first.id: 600, second.id: 400},
+        )
 
         self.assertEqual(len(result["transaksi_belanja"]), 2)
         self.assertEqual(
@@ -452,6 +728,136 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
 
         self.assertEqual(error.exception.status_code, 400)
         self.assertEqual(self.db.query(models.MutasiKasPO).count(), 0)
+
+    def test_nonpurchase_classification_resolves_followup_and_is_audited(self):
+        mutasi = self._mutasi(1200)
+        user = SimpleNamespace(id=1)
+
+        result = classify_non_purchase(
+            mutasi.id,
+            {"kategori": "biaya_bank", "catatan": "Biaya administrasi bank."},
+            self.db,
+            user,
+        )
+
+        self.assertIn("diklasifikasikan", result["message"])
+        listed = list_mutasi(
+            date(2026, 11, 8),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            user,
+        )
+        self.assertEqual(listed[0]["status_final"], "non_pembelian")
+        self.assertEqual(listed[0]["non_pembelian_label"], "Biaya bank")
+        self.assertIsNone(listed[0]["alasan_tindak_lanjut"])
+        self.assertEqual(len(list_reconciliation_audit(None, 100, self.db, user)), 1)
+
+    def test_classification_rule_only_suggests_and_does_not_classify(self):
+        mutasi = self._mutasi(1200)
+        mutasi.deskripsi = "BIAYA ADMIN TRANSFER TO TOKO"
+        self.db.commit()
+
+        create_classification_rule(
+            {"keyword": "biaya admin", "kategori": "biaya_bank"},
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        listed = list_mutasi(
+            date(2026, 11, 8),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.assertEqual(listed[0]["status_final"], "perlu_tindak_lanjut")
+        self.assertEqual(
+            listed[0]["saran_klasifikasi"],
+            {"kategori": "biaya_bank", "keyword": "biaya admin"},
+        )
+
+    def test_supplier_alias_ranks_po_candidates(self):
+        po, supplier = self._po("Supplier Air")
+        mutasi = self._mutasi(60000)
+        mutasi.deskripsi = "TRANSFER TO TOKO AIR UTAMA"
+        self.db.add(models.MutasiKasSupplierAlias(
+            alias="TOKO AIR UTAMA",
+            alias_normalized=_normalize_supplier_alias("TOKO AIR UTAMA"),
+            supplier_id=supplier.id,
+            source="manual",
+            confirmation_count=0,
+            is_locked=True,
+        ))
+        self.db.commit()
+
+        listed = list_mutasi(
+            date(2026, 11, 8),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        candidate = next(item for item in listed[0]["po_kandidat"] if item["po_id"] == po.id)
+        self.assertTrue(candidate["penerima_cocok"])
+        self.assertTrue(candidate["alias_terkonfirmasi"])
+        self.assertEqual(candidate["alias_penerima"], "TOKO AIR UTAMA")
+
+    def test_unmatched_transactions_reports_only_open_balances(self):
+        open_transaction = self._transaction(
+            "TRX-OPEN",
+            "Supplier A",
+            30000,
+            date(2026, 11, 7),
+        )
+        paid_transaction = self._transaction(
+            "TRX-PAID",
+            "Supplier B",
+            20000,
+            date(2026, 11, 8),
+        )
+        payment = self._mutasi(20000)
+        self.db.add(models.MutasiKasTransaksi(
+            mutasi_kas_id=payment.id,
+            transaksi_belanja_id=paid_transaction.id,
+            jumlah_dialokasikan=Decimal("20000"),
+        ))
+        self.db.commit()
+
+        results = list_unmatched_transactions(
+            date(2026, 11, 8),
+            date(2026, 11, 14),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.assertEqual([item["id"] for item in results], [open_transaction.id])
+        self.assertEqual(results[0]["sisa_belum_dibayar"], 30000)
+
+    def test_exact_amount_combinations_use_open_balances_and_relevant_candidates(self):
+        candidates = [
+            {
+                "id": 11,
+                "sisa_belum_dibayar": 60,
+                "penerima_cocok": True,
+            },
+            {
+                "id": 12,
+                "sisa_belum_dibayar": 40,
+                "nomor_referensi_cocok": True,
+            },
+            {
+                "id": 13,
+                "sisa_belum_dibayar": 100,
+                "kemiripan_nama": 20,
+            },
+        ]
+
+        self.assertEqual(
+            _exact_amount_combinations(candidates, Decimal("100.00")),
+            [[11, 12]],
+        )
 
 
 if __name__ == "__main__":

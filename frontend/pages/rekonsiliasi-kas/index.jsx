@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { rekonsiliasiKasApi } from "@/lib/api";
+import { rekonsiliasiKasApi, supplierApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import WeekRangePicker from "@/components/WeekRangePicker";
 import { getLocalDateString, getSundaySaturdayRange } from "@/lib/weekRange";
@@ -22,13 +22,29 @@ function formatSelisihTransfer(jumlahTransfer, totalTransaksi) {
 export default function RekonsiliasiKasPage() {
   const [mutasis, setMutasis] = useState([]);
   const [dailySummary, setDailySummary] = useState([]);
+  const [unmatchedTransactions, setUnmatchedTransactions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [importWarnings, setImportWarnings] = useState([]);
+  const [showAliasManager, setShowAliasManager] = useState(false);
+  const [supplierAliases, setSupplierAliases] = useState([]);
+  const [activeSuppliers, setActiveSuppliers] = useState([]);
+  const [aliasForm, setAliasForm] = useState({ alias: "", supplier_id: "" });
+  const [showClassificationRules, setShowClassificationRules] = useState(false);
+  const [classificationCategories, setClassificationCategories] = useState([]);
+  const [classificationRules, setClassificationRules] = useState([]);
+  const [classificationRuleForm, setClassificationRuleForm] = useState({ keyword: "", kategori: "" });
+  const [classificationDraft, setClassificationDraft] = useState({});
+  const [selectedNonPurchase, setSelectedNonPurchase] = useState([]);
+  const [bulkClassification, setBulkClassification] = useState({ kategori: "", catatan: "" });
+  const [auditEntries, setAuditEntries] = useState({});
+  const [visibleAudit, setVisibleAudit] = useState({});
   const [filter, setFilter] = useState({ status: "" });
   const [weekDate, setWeekDate] = useState("");
   const [selected, setSelected] = useState({});
+  const [selectedAllocations, setSelectedAllocations] = useState({});
   const [selectedPOs, setSelectedPOs] = useState({});
   const [candidateSearch, setCandidateSearch] = useState({});
   const [searchedCandidates, setSearchedCandidates] = useState({});
@@ -39,14 +55,28 @@ export default function RekonsiliasiKasPage() {
     jumlahDebit: totals.jumlahDebit + Number(day.jumlah_debit || 0),
     jumlahBelumCocok: totals.jumlahBelumCocok + Number(day.jumlah_belum_cocok || 0),
     nominalBelumCocok: totals.nominalBelumCocok + Number(day.debit_belum_cocok || 0),
+    jumlahNonPembelian: totals.jumlahNonPembelian + Number(day.jumlah_non_pembelian || 0),
+    nominalNonPembelian: totals.nominalNonPembelian + Number(day.debit_non_pembelian || 0),
   }), {
     debit: 0,
     kredit: 0,
     jumlahDebit: 0,
     jumlahBelumCocok: 0,
     nominalBelumCocok: 0,
+    jumlahNonPembelian: 0,
+    nominalNonPembelian: 0,
   }), [dailySummary]);
-  const jumlahCocok = weeklyTotals.jumlahDebit - weeklyTotals.jumlahBelumCocok;
+  const jumlahCocok = Math.max(
+    weeklyTotals.jumlahDebit
+    - weeklyTotals.jumlahBelumCocok
+    - weeklyTotals.jumlahNonPembelian,
+    0,
+  );
+  const jumlahSisaBLJ = unmatchedTransactions.length;
+  const nominalSisaBLJ = unmatchedTransactions.reduce(
+    (total, transaction) => total + Number(transaction.sisa_belum_dibayar || 0),
+    0,
+  );
   const handleWeekChange = (value) => {
     setLoading(true);
     setWeekDate(value);
@@ -60,19 +90,29 @@ export default function RekonsiliasiKasPage() {
       if (filter.status) params.status = filter.status;
       params.tanggal_mulai = period.start;
       params.tanggal_selesai = period.end;
-      const [response, summaryResponse] = await Promise.all([
+      const [response, summaryResponse, unmatchedResponse] = await Promise.all([
         rekonsiliasiKasApi.list(params),
         rekonsiliasiKasApi.dailySummary({
+          tanggal_mulai: period.start,
+          tanggal_selesai: period.end,
+        }),
+        rekonsiliasiKasApi.unmatchedTransactions({
           tanggal_mulai: period.start,
           tanggal_selesai: period.end,
         }),
       ]);
       setMutasis(response.data);
       setDailySummary(summaryResponse.data);
+      setUnmatchedTransactions(unmatchedResponse.data);
       setSelected(Object.fromEntries(
         response.data
           .filter(item => !item.transaksi_belanja && item.kandidat?.length)
           .map(item => [item.id, []])
+      ));
+      setSelectedAllocations(Object.fromEntries(
+        response.data
+          .filter(item => !item.transaksi_belanja && item.kandidat?.length)
+          .map(item => [item.id, {}])
       ));
       setSelectedPOs(Object.fromEntries(
         response.data
@@ -104,15 +144,25 @@ export default function RekonsiliasiKasPage() {
         tanggal_mulai: period.start,
         tanggal_selesai: period.end,
       }),
+      rekonsiliasiKasApi.unmatchedTransactions({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+      }),
     ])
-      .then(([response, summaryResponse]) => {
+      .then(([response, summaryResponse, unmatchedResponse]) => {
         if (!active) return;
         setMutasis(response.data);
         setDailySummary(summaryResponse.data);
+        setUnmatchedTransactions(unmatchedResponse.data);
         setSelected(Object.fromEntries(
           response.data
             .filter(item => !item.transaksi_belanja && item.kandidat?.length)
             .map(item => [item.id, []])
+        ));
+        setSelectedAllocations(Object.fromEntries(
+          response.data
+            .filter(item => !item.transaksi_belanja && item.kandidat?.length)
+            .map(item => [item.id, {}])
         ));
         setSelectedPOs(Object.fromEntries(
           response.data
@@ -129,6 +179,54 @@ export default function RekonsiliasiKasPage() {
 
     return () => { active = false; };
   }, [filter, period]);
+
+  useEffect(() => {
+    if (!showAliasManager) return undefined;
+    let active = true;
+    Promise.all([
+      rekonsiliasiKasApi.supplierAliases(),
+      supplierApi.list({ is_active: true }),
+    ])
+      .then(([aliasResponse, supplierResponse]) => {
+        if (!active) return;
+        setSupplierAliases(aliasResponse.data);
+        setActiveSuppliers(supplierResponse.data);
+      })
+      .catch(e => {
+        if (active) setError(e.response?.data?.detail || "Gagal memuat alias supplier.");
+      });
+    return () => { active = false; };
+  }, [showAliasManager]);
+
+  useEffect(() => {
+    let active = true;
+    rekonsiliasiKasApi.classificationCategories()
+      .then(categoriesResponse => {
+        if (!active) return;
+        setClassificationCategories(categoriesResponse.data);
+        setClassificationRuleForm(previous => ({
+          ...previous,
+          kategori: previous.kategori || categoriesResponse.data[0]?.value || "",
+        }));
+      })
+      .catch(e => {
+        if (active) setError(e.response?.data?.detail || "Gagal memuat kategori klasifikasi.");
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!showClassificationRules) return undefined;
+    let active = true;
+    rekonsiliasiKasApi.classificationRules()
+      .then(response => {
+        if (active) setClassificationRules(response.data);
+      })
+      .catch(e => {
+        if (active) setError(e.response?.data?.detail || "Gagal memuat aturan klasifikasi.");
+      });
+    return () => { active = false; };
+  }, [showClassificationRules]);
 
   useEffect(() => {
     let active = true;
@@ -170,14 +268,19 @@ export default function RekonsiliasiKasPage() {
     setUploading(true);
     setError("");
     setMessage("");
+    setImportWarnings([]);
     try {
       const formData = new FormData();
       formData.append("file", file);
       const response = await rekonsiliasiKasApi.import(formData);
+      const report = response.data;
       setMessage(
-        `${response.data.diimpor} mutasi diimpor; ${response.data.duplikat} duplikat dilewati; `
-        + `${response.data.cocok_otomatis} transaksi dicocokkan otomatis.`
+        `${report.total_mutasi} baris terbaca; ${report.baris_digabung} baris pecahan digabung; `
+        + `${report.diimpor} mutasi baru; ${report.sudah_pernah_diimpor} mutasi sebelumnya dilewati; `
+        + `debit ${formatRupiah(report.total_debit)} dan kredit ${formatRupiah(report.total_kredit)}; `
+        + `${report.cocok_otomatis} transaksi dicocokkan otomatis.`
       );
+      setImportWarnings(report.peringatan_integritas || []);
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mengimpor file mutasi.");
@@ -199,16 +302,267 @@ export default function RekonsiliasiKasPage() {
     }
   };
 
+  const handleCreateAlias = async (event) => {
+    event.preventDefault();
+    setError("");
+    try {
+      await rekonsiliasiKasApi.createSupplierAlias({
+        alias: aliasForm.alias,
+        supplier_id: Number(aliasForm.supplier_id),
+      });
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+      setAliasForm({ alias: "", supplier_id: "" });
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyimpan alias supplier.");
+    }
+  };
+
+  const handleToggleAliasLock = async (alias) => {
+    setError("");
+    try {
+      await rekonsiliasiKasApi.updateSupplierAlias(alias.id, {
+        is_locked: !alias.is_locked,
+      });
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal memperbarui alias supplier.");
+    }
+  };
+
+  const handleDeleteAlias = async (aliasId) => {
+    if (!confirm("Hapus alias penerima ini?")) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.deleteSupplierAlias(aliasId);
+      setSupplierAliases(previous => previous.filter(alias => alias.id !== aliasId));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menghapus alias supplier.");
+    }
+  };
+
+  const handleClassify = async (mutasi) => {
+    const draft = classificationDraft[mutasi.id] || {};
+    const kategori = draft.kategori || mutasi.saran_klasifikasi?.kategori;
+    const catatan = (draft.catatan || "").trim();
+    if (!kategori || !catatan) {
+      setError("Pilih kategori dan isi alasan klasifikasi.");
+      return;
+    }
+    if (!confirm(
+      `Klasifikasikan mutasi ini sebagai ${classificationCategories.find(item => item.value === kategori)?.label || kategori}? Mutasi akan dikeluarkan dari tindak lanjut BLJ/PO.`
+    )) return;
+    setError("");
+    setMessage("");
+    try {
+      await rekonsiliasiKasApi.classify(mutasi.id, { kategori, catatan });
+      setMessage("Klasifikasi non-pembelian tersimpan.");
+      setSelectedNonPurchase(previous => previous.filter(id => id !== mutasi.id));
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyimpan klasifikasi.");
+    }
+  };
+
+  const handleClearClassification = async (mutasi) => {
+    if (!confirm("Hapus klasifikasi ini dan kembalikan mutasi ke daftar tindak lanjut?")) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.clearClassification(mutasi.id);
+      setMessage("Klasifikasi dihapus; mutasi kembali perlu ditinjau.");
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menghapus klasifikasi.");
+    }
+  };
+
+  const handleBulkClassify = async () => {
+    const { kategori, catatan } = bulkClassification;
+    if (!selectedNonPurchase.length || !kategori || !catatan.trim()) {
+      setError("Pilih mutasi, kategori, dan isi alasan klasifikasi massal.");
+      return;
+    }
+    if (!confirm(
+      `Klasifikasikan ${selectedNonPurchase.length} mutasi sebagai ${classificationCategories.find(item => item.value === kategori)?.label || kategori}? Tindakan ini tercatat di audit.`
+    )) return;
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.classifyBulk({
+        mutasi_ids: selectedNonPurchase,
+        kategori,
+        catatan: catatan.trim(),
+      });
+      setMessage(`${response.data.jumlah_diklasifikasikan} mutasi diklasifikasikan.`);
+      setSelectedNonPurchase([]);
+      setBulkClassification({ kategori: "", catatan: "" });
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal melakukan klasifikasi massal.");
+    }
+  };
+
+  const handleCreateClassificationRule = async (event) => {
+    event.preventDefault();
+    setError("");
+    try {
+      await rekonsiliasiKasApi.createClassificationRule(classificationRuleForm);
+      const response = await rekonsiliasiKasApi.classificationRules();
+      setClassificationRules(response.data);
+      setClassificationRuleForm(previous => ({ ...previous, keyword: "" }));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyimpan aturan klasifikasi.");
+    }
+  };
+
+  const handleToggleClassificationRule = async (rule) => {
+    setError("");
+    try {
+      await rekonsiliasiKasApi.updateClassificationRule(rule.id, {
+        is_active: !rule.is_active,
+      });
+      const response = await rekonsiliasiKasApi.classificationRules();
+      setClassificationRules(response.data);
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal memperbarui aturan klasifikasi.");
+    }
+  };
+
+  const handleDeleteClassificationRule = async (rule) => {
+    if (!confirm(`Hapus aturan kata kunci "${rule.keyword}"?`)) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.deleteClassificationRule(rule.id);
+      setClassificationRules(previous => previous.filter(item => item.id !== rule.id));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menghapus aturan klasifikasi.");
+    }
+  };
+
+  const handleToggleAudit = async (mutasiId) => {
+    const open = !visibleAudit[mutasiId];
+    setVisibleAudit(previous => ({ ...previous, [mutasiId]: open }));
+    if (!open || auditEntries[mutasiId]) return;
+    try {
+      const response = await rekonsiliasiKasApi.audit({ mutasi_id: mutasiId, limit: 50 });
+      setAuditEntries(previous => ({ ...previous, [mutasiId]: response.data }));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal memuat riwayat audit.");
+      setVisibleAudit(previous => ({ ...previous, [mutasiId]: false }));
+    }
+  };
+
+  const handleToggleTransaction = (mutasi, candidate, checked) => {
+    const transactionId = String(candidate.id);
+    setSelected(previous => {
+      const current = previous[mutasi.id] || [];
+      return {
+        ...previous,
+        [mutasi.id]: checked
+          ? [...current, transactionId]
+          : current.filter(id => id !== transactionId),
+      };
+    });
+    setSelectedAllocations(previous => {
+      const current = { ...(previous[mutasi.id] || {}) };
+      if (!checked) {
+        delete current[transactionId];
+        return { ...previous, [mutasi.id]: current };
+      }
+      const alreadyAllocated = Object.values(current).reduce(
+        (total, amount) => total + Number(amount || 0),
+        0,
+      );
+      const transferRemaining = Math.max(Number(mutasi.jumlah) - alreadyAllocated, 0);
+      const candidateRemaining = Number(
+        candidate.sisa_belum_dibayar ?? candidate.total ?? 0,
+      );
+      current[transactionId] = Math.min(candidateRemaining, transferRemaining);
+      return { ...previous, [mutasi.id]: current };
+    });
+  };
+
+  const handleApplyCombination = (mutasi, transactionIds) => {
+    const candidatesById = new Map((mutasi.kandidat || []).map(candidate => [candidate.id, candidate]));
+    const candidates = transactionIds.map(id => candidatesById.get(id)).filter(Boolean);
+    if (candidates.length !== transactionIds.length) {
+      setError("Kandidat kombinasi tidak tersedia. Muat ulang periode lalu periksa kembali.");
+      return;
+    }
+    setSelected(previous => ({
+      ...previous,
+      [mutasi.id]: transactionIds.map(id => String(id)),
+    }));
+    setSelectedAllocations(previous => ({
+      ...previous,
+      [mutasi.id]: Object.fromEntries(candidates.map(candidate => [
+        String(candidate.id),
+        Number(candidate.sisa_belum_dibayar).toFixed(2),
+      ])),
+    }));
+  };
+
   const handleMatch = async (mutasiId) => {
     const transaksiIds = selected[mutasiId] || [];
     if (!transaksiIds.length) {
       setError("Pilih setidaknya satu transaksi belanja.");
       return;
     }
+    const mutasi = mutasis.find(item => item.id === mutasiId);
+    if (!mutasi) {
+      setError("Mutasi tidak ditemukan pada periode yang sedang ditampilkan.");
+      return;
+    }
+    const candidatePool = [
+      ...(mutasi?.kandidat || []),
+      ...(searchedCandidates[mutasiId]?.allItems || []),
+    ];
+    const selectedCandidates = [...new Map(candidatePool.map(item => [item.id, item])).values()]
+      .filter(item => transaksiIds.includes(String(item.id)));
+    const selectedTotal = selectedCandidates.reduce(
+      (total, item) => total + Number(item.sisa_belum_dibayar ?? item.total ?? 0),
+      0,
+    );
+    const allocatedTotal = transaksiIds.reduce(
+      (total, id) => total + Number(selectedAllocations[mutasiId]?.[id] || 0),
+      0,
+    );
+    if (allocatedTotal > Number(mutasi.jumlah)) {
+      setError("Total alokasi BLJ tidak boleh melebihi nominal mutasi.");
+      return;
+    }
+    const amountDifference = Math.max(
+      Math.abs(Number(mutasi.jumlah) - selectedTotal),
+      Number(mutasi.jumlah) - allocatedTotal,
+      0,
+    );
+    let note = "";
+    if (amountDifference > 0) {
+      const differenceText = formatSelisihTransfer(mutasi.jumlah, selectedTotal);
+      if (!confirm(
+        `Total transaksi berbeda dari mutasi: ${differenceText}. Alokasi yang dimasukkan ${formatRupiah(allocatedTotal)}. Lanjutkan pencocokan?`
+      )) return;
+      if (amountDifference > 10000) {
+        note = window.prompt(
+          `Selisih ${formatRupiah(amountDifference)} melebihi Rp10.000. Catatan alasan wajib diisi:`,
+          "",
+        )?.trim() || "";
+        if (!note) {
+          setError("Catatan selisih wajib diisi untuk selisih lebih dari Rp10.000.");
+          return;
+        }
+      }
+    }
     setError("");
     setMessage("");
     try {
-      await rekonsiliasiKasApi.match(mutasiId, transaksiIds.map(Number));
+      await rekonsiliasiKasApi.match(mutasiId, {
+        alokasi_transaksi: transaksiIds.map(id => ({
+          transaksi_belanja_id: Number(id),
+          jumlah_dialokasikan: Number(selectedAllocations[mutasiId]?.[id] || 0),
+        })),
+        catatan_selisih: note,
+      });
       setMessage("Mutasi kas berhasil dicocokkan dengan transaksi belanja.");
       await load();
     } catch (e) {
@@ -246,6 +600,13 @@ export default function RekonsiliasiKasPage() {
     }
   };
 
+  const handleApplyPOCombination = (mutasiId, combination) => {
+    setSelectedPOs(previous => ({
+      ...previous,
+      [mutasiId]: combination.map(item => `${item.po_id}:${item.supplier_id}`),
+    }));
+  };
+
   const handleUnmatch = async (mutasiId) => {
     setError("");
     setMessage("");
@@ -281,8 +642,10 @@ export default function RekonsiliasiKasPage() {
           {[
             { label: "Total kas keluar", value: formatRupiah(weeklyTotals.debit), color: "#dc2626" },
             { label: "Kas masuk", value: formatRupiah(weeklyTotals.kredit), color: "#047857" },
-            { label: "Debit dicocokkan", value: `${jumlahCocok} dari ${weeklyTotals.jumlahDebit} mutasi`, color: "#047857" },
-            { label: "Debit belum cocok", value: `${weeklyTotals.jumlahBelumCocok} mutasi • ${formatRupiah(weeklyTotals.nominalBelumCocok)}`, color: weeklyTotals.jumlahBelumCocok ? "#b91c1c" : "#047857" },
+            { label: "BLJ/PO dicocokkan", value: `${jumlahCocok} dari ${weeklyTotals.jumlahDebit} debit`, color: "#047857" },
+            { label: "Non-pembelian", value: `${weeklyTotals.jumlahNonPembelian} mutasi • ${formatRupiah(weeklyTotals.nominalNonPembelian)}`, color: "#475569" },
+            { label: "Perlu tindak lanjut", value: `${weeklyTotals.jumlahBelumCocok} mutasi • ${formatRupiah(weeklyTotals.nominalBelumCocok)}`, color: weeklyTotals.jumlahBelumCocok ? "#b91c1c" : "#047857" },
+            { label: "Sisa BLJ belum dibayar", value: `${jumlahSisaBLJ} transaksi • ${formatRupiah(nominalSisaBLJ)}`, color: jumlahSisaBLJ ? "#b45309" : "#047857" },
           ].map(item => (
             <div key={item.label} style={{ border: "1px solid var(--color-border)", borderRadius: 10, padding: 12 }}>
               <div style={{ fontSize: 11, color: "var(--color-muted)" }}>{item.label}</div>
@@ -294,6 +657,14 @@ export default function RekonsiliasiKasPage() {
 
       {error && <div className="alert alert-error" style={{ marginBottom: 12 }} onClick={() => setError("")}>{error} ✕</div>}
       {message && <div className="alert alert-success" style={{ marginBottom: 12 }} onClick={() => setMessage("")}>✓ {message} ✕</div>}
+      {importWarnings.length > 0 && (
+        <div role="alert" style={{ marginBottom: 12, padding: 14, borderRadius: 8, color: "#92400e", background: "#fffbeb", border: "1px solid #fcd34d" }}>
+          <strong>Perlu pemeriksaan integritas rekening koran:</strong>
+          <ul style={{ margin: "8px 0 0", paddingLeft: 20 }}>
+            {importWarnings.map((warning, index) => <li key={`${index}:${warning}`}>{warning}</li>)}
+          </ul>
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 16, padding: 18 }}>
         <label className="form-label" htmlFor="mutasi-file">Impor rekening koran (.xlsx atau .pdf)</label>
@@ -308,12 +679,179 @@ export default function RekonsiliasiKasPage() {
       </div>
 
       <div className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          aria-expanded={showAliasManager}
+          onClick={() => setShowAliasManager(value => !value)}
+        >
+          {showAliasManager ? "Tutup" : "Kelola"} alias penerima supplier
+        </button>
+        {showAliasManager && (
+          <div style={{ marginTop: 14 }}>
+            <p style={{ marginTop: 0, fontSize: 12, color: "var(--color-muted)" }}>
+              Alias manual langsung dipercaya. Alias yang dipelajari dari pencocokan menjadi terkonfirmasi setelah dua kali dipilih; alias yang belum terkonfirmasi hanya menjadi petunjuk kandidat.
+            </p>
+            <form
+              onSubmit={handleCreateAlias}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 14 }}
+            >
+              <div style={{ flex: "1 1 220px" }}>
+                <label className="form-label" htmlFor="supplier-alias-name">Nama penerima/alias</label>
+                <input
+                  id="supplier-alias-name"
+                  className="form-control"
+                  value={aliasForm.alias}
+                  onChange={event => setAliasForm(previous => ({ ...previous, alias: event.target.value }))}
+                  required
+                />
+              </div>
+              <div style={{ flex: "1 1 240px" }}>
+                <label className="form-label" htmlFor="supplier-alias-supplier">Supplier tujuan</label>
+                <select
+                  id="supplier-alias-supplier"
+                  className="form-control"
+                  value={aliasForm.supplier_id}
+                  onChange={event => setAliasForm(previous => ({ ...previous, supplier_id: event.target.value }))}
+                  required
+                >
+                  <option value="">Pilih supplier</option>
+                  {activeSuppliers.map(supplier => (
+                    <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
+                  ))}
+                </select>
+              </div>
+              <button type="submit" className="btn btn-primary">Simpan alias manual</button>
+            </form>
+            {supplierAliases.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Belum ada alias penerima.</div>
+            ) : (
+              <div style={{ display: "grid", gap: 8 }}>
+                {supplierAliases.map(alias => (
+                  <div
+                    key={alias.id}
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", borderTop: "1px solid var(--color-border)", paddingTop: 8 }}
+                  >
+                    <span style={{ fontSize: 13 }}>
+                      <strong>{alias.alias}</strong> → {alias.supplier_nama}
+                      {" "}• {alias.source === "manual" ? "manual" : `dipelajari ${alias.confirmation_count}x`}
+                      {" "}• {alias.is_confirmed ? "terkonfirmasi" : "saran"}
+                    </span>
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => handleToggleAliasLock(alias)}
+                      >
+                        {alias.is_locked ? "Lepas kunci" : "Kunci alias"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => handleDeleteAlias(alias.id)}
+                      >
+                        Hapus
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          aria-expanded={showClassificationRules}
+          onClick={() => setShowClassificationRules(value => !value)}
+        >
+          {showClassificationRules ? "Tutup" : "Kelola"} aturan saran non-pembelian
+        </button>
+        {showClassificationRules && (
+          <div style={{ marginTop: 14 }}>
+            <p style={{ marginTop: 0, fontSize: 12, color: "var(--color-muted)" }}>
+              Aturan hanya memberi saran kategori. Mutasi tetap perlu disetujui dan diberi catatan; sistem tidak mengklasifikasikan otomatis.
+            </p>
+            <form
+              onSubmit={handleCreateClassificationRule}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 14 }}
+            >
+              <div style={{ flex: "1 1 220px" }}>
+                <label className="form-label" htmlFor="classification-keyword">Kata kunci deskripsi</label>
+                <input
+                  id="classification-keyword"
+                  className="form-control"
+                  value={classificationRuleForm.keyword}
+                  onChange={event => setClassificationRuleForm(previous => ({ ...previous, keyword: event.target.value }))}
+                  minLength={3}
+                  required
+                />
+              </div>
+              <div style={{ flex: "1 1 220px" }}>
+                <label className="form-label" htmlFor="classification-category">Kategori saran</label>
+                <select
+                  id="classification-category"
+                  className="form-control"
+                  value={classificationRuleForm.kategori}
+                  onChange={event => setClassificationRuleForm(previous => ({ ...previous, kategori: event.target.value }))}
+                  required
+                >
+                  {classificationCategories.map(category => (
+                    <option key={category.value} value={category.value}>{category.label}</option>
+                  ))}
+                </select>
+              </div>
+              <button type="submit" className="btn btn-primary">Tambah aturan</button>
+            </form>
+            {classificationRules.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Belum ada aturan saran.</div>
+            ) : (
+              <div style={{ display: "grid", gap: 8 }}>
+                {classificationRules.map(rule => (
+                  <div
+                    key={rule.id}
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", borderTop: "1px solid var(--color-border)", paddingTop: 8 }}
+                  >
+                    <span style={{ fontSize: 13 }}>
+                      <strong>{rule.keyword}</strong> → {classificationCategories.find(item => item.value === rule.kategori)?.label || rule.kategori}
+                      {" "}• {rule.is_active ? "aktif" : "nonaktif"}
+                    </span>
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => handleToggleClassificationRule(rule)}
+                      >
+                        {rule.is_active ? "Nonaktifkan" : "Aktifkan"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => handleDeleteClassificationRule(rule)}
+                      >
+                        Hapus
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginBottom: 16, padding: 14 }}>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, alignItems: "end" }}>
           <div>
             <label className="form-label">Status pencocokan</label>
             <select className="form-control" value={filter.status} onChange={e => setFilter(p => ({ ...p, status: e.target.value }))}>
               <option value="">Semua mutasi</option>
               <option value="arus_masuk">Arus kas masuk</option>
+              <option value="perlu_tindak_lanjut">Perlu tindak lanjut</option>
+              <option value="non_pembelian">Non-pembelian</option>
               <option value="belum_cocok">Belum dicocokkan (ada kandidat)</option>
               <option value="tidak_cocok">Tidak ada kandidat relevan</option>
               <option value="cocok">Sudah dicocokkan</option>
@@ -322,6 +860,80 @@ export default function RekonsiliasiKasPage() {
           <button className="btn btn-ghost" onClick={() => setFilter({ status: "" })}>Reset status</button>
         </div>
       </div>
+
+      {selectedNonPurchase.length > 0 && (
+        <div className="card" style={{ marginBottom: 16, padding: 14 }}>
+          <strong>{selectedNonPurchase.length} mutasi dipilih untuk klasifikasi massal</strong>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, alignItems: "end", marginTop: 10 }}>
+            <div>
+              <label className="form-label" htmlFor="bulk-classification-category">Kategori</label>
+              <select
+                id="bulk-classification-category"
+                className="form-control"
+                value={bulkClassification.kategori}
+                onChange={event => setBulkClassification(previous => ({ ...previous, kategori: event.target.value }))}
+                required
+              >
+                <option value="">Pilih kategori</option>
+                {classificationCategories.map(category => (
+                  <option key={category.value} value={category.value}>{category.label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="form-label" htmlFor="bulk-classification-note">Alasan untuk semua mutasi</label>
+              <input
+                id="bulk-classification-note"
+                className="form-control"
+                value={bulkClassification.catatan}
+                onChange={event => setBulkClassification(previous => ({ ...previous, catatan: event.target.value }))}
+                required
+              />
+            </div>
+            <button type="button" className="btn btn-primary" onClick={handleBulkClassify}>Konfirmasi klasifikasi</button>
+            <button type="button" className="btn btn-ghost" onClick={() => setSelectedNonPurchase([])}>Batalkan pilihan</button>
+          </div>
+        </div>
+      )}
+
+      <details className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+          BLJ dengan sisa belum dibayar pada periode • {jumlahSisaBLJ} transaksi • {formatRupiah(nominalSisaBLJ)}
+        </summary>
+        {unmatchedTransactions.length === 0 ? (
+          <div style={{ marginTop: 10, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada sisa BLJ dalam jendela tanggal periode ini.</div>
+        ) : (
+          <div style={{ overflowX: "auto", marginTop: 10 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <thead>
+                <tr>
+                  <th style={{ textAlign: "left", padding: 8 }}>Tanggal / BLJ</th>
+                  <th style={{ textAlign: "left", padding: 8 }}>Supplier / item</th>
+                  <th style={{ textAlign: "right", padding: 8 }}>Total</th>
+                  <th style={{ textAlign: "right", padding: 8 }}>Sudah dibayar</th>
+                  <th style={{ textAlign: "right", padding: 8 }}>Sisa hutang</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unmatchedTransactions.slice(0, 100).map(transaction => (
+                  <tr key={transaction.id} style={{ borderTop: "1px solid var(--color-border)" }}>
+                    <td style={{ padding: 8 }}>{formatDate(transaction.tanggal_belanja)}<br /><strong>{transaction.nomor_transaksi}</strong></td>
+                    <td style={{ padding: 8 }}>{transaction.supplier_nama || "Tanpa supplier"}<br />{transaction.items.map(item => `${item.nama_item} ${item.qty} ${item.satuan || ""}`).join("; ")}</td>
+                    <td style={{ padding: 8, textAlign: "right" }}>{formatRupiah(transaction.total)}</td>
+                    <td style={{ padding: 8, textAlign: "right" }}>{formatRupiah(transaction.jumlah_terbayar)}</td>
+                    <td style={{ padding: 8, textAlign: "right", fontWeight: 700 }}>{formatRupiah(transaction.sisa_belum_dibayar)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {unmatchedTransactions.length > 100 && (
+              <div style={{ marginTop: 8, fontSize: 12, color: "var(--color-muted)" }}>
+                Menampilkan 100 dari {unmatchedTransactions.length} transaksi.
+              </div>
+            )}
+          </div>
+        )}
+      </details>
 
       {loading ? (
         <div className="card" style={{ textAlign: "center", padding: 40 }}>
@@ -338,10 +950,12 @@ export default function RekonsiliasiKasPage() {
             const matchedPOs = mutasi.po_list || [];
             const matched = matchedTransactions.length > 0 || matchedPOs.length > 0;
             const isCredit = mutasi.jenis === "kredit";
+            const isNonPurchase = mutasi.status_final === "non_pembelian";
             const poCandidates = mutasi.po_kandidat || [];
             const transactionCandidates = mutasi.kandidat || [];
             const hasRelevantTransaction = transactionCandidates.some(item =>
-              item.nomor_referensi_cocok
+              item.penerima_cocok
+              || item.nomor_referensi_cocok
               || item.nomor_po_cocok
               || item.kemiripan_nama >= 65
               || item.kemiripan_item >= 70
@@ -369,20 +983,36 @@ export default function RekonsiliasiKasPage() {
             const selectedCandidates = [...new Map(candidatePool.map(item => [item.id, item])).values()]
               .filter(item => selectedIds.includes(String(item.id)));
             const selectedCandidate = selectedCandidates[0];
-            const selectedTotal = selectedCandidates.reduce((total, item) => total + Number(item.total || 0), 0);
-            const statusColor = matched || isCredit ? "#047857" : hasCandidates ? "#b45309" : "#b91c1c";
+            const selectedTotal = selectedCandidates.reduce(
+              (total, item) => total + Number(item.sisa_belum_dibayar ?? item.total ?? 0),
+              0,
+            );
+            const resolvedStatus = matched || isCredit || isNonPurchase;
+            const statusColor = resolvedStatus ? "#047857" : hasCandidates ? "#b45309" : "#b91c1c";
             return (
-              <div key={mutasi.id} className="card" style={{ padding: 16, borderLeft: `4px solid ${matched || isCredit ? "#10b981" : hasCandidates ? "#f59e0b" : "#ef4444"}` }}>
+              <div key={mutasi.id} className="card" style={{ padding: 16, borderLeft: `4px solid ${resolvedStatus ? "#10b981" : hasCandidates ? "#f59e0b" : "#ef4444"}` }}>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
                   <div style={{ flex: "1 1 360px", minWidth: 0 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
+                      {mutasi.status_final === "perlu_tindak_lanjut" && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih ${formatRupiah(mutasi.jumlah)} untuk klasifikasi massal`}
+                          checked={selectedNonPurchase.includes(mutasi.id)}
+                          onChange={event => setSelectedNonPurchase(previous => (
+                            event.target.checked
+                              ? [...new Set([...previous, mutasi.id])]
+                              : previous.filter(id => id !== mutasi.id)
+                          ))}
+                        />
+                      )}
                       <strong>{formatDate(mutasi.tanggal)}{mutasi.waktu ? ` • ${mutasi.waktu.slice(11, 19)}` : ""}</strong>
                       <span style={{
                         borderRadius: 99, padding: "2px 9px", fontSize: 11, fontWeight: 700,
                         color: statusColor,
-                        background: matched || isCredit ? "rgba(16,185,129,0.1)" : hasCandidates ? "rgba(245,158,11,0.12)" : "rgba(239,68,68,0.1)",
+                        background: resolvedStatus ? "rgba(16,185,129,0.1)" : hasCandidates ? "rgba(245,158,11,0.12)" : "rgba(239,68,68,0.1)",
                       }}>
-                        {matched ? "Cocok" : isCredit ? "Arus kas masuk" : hasCandidates ? "Belum dicocokkan" : "Tidak ada kandidat cocok"}
+                        {mutasi.status_final_label}
                       </span>
                     </div>
                     <div style={{ fontSize: 13, whiteSpace: "pre-line", color: "var(--color-text)" }}>{mutasi.deskripsi || "—"}</div>
@@ -402,7 +1032,9 @@ export default function RekonsiliasiKasPage() {
                     <div style={{ fontSize: 13 }}>
                       {matchedTransactions.map((transaction, index) => (
                         <div key={transaction.id}>
-                          <strong>{transaction.nomor_transaksi}</strong> • {formatDate(transaction.tanggal_belanja)} • {transaction.supplier_nama || "Tanpa supplier"} • {formatRupiah(transaction.total)}
+                          <strong>{transaction.nomor_transaksi}</strong> • {formatDate(transaction.tanggal_belanja)} • {transaction.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(transaction.total)}
+                          {transaction.jumlah_dialokasikan != null && <> • Dibayar transfer ini {formatRupiah(transaction.jumlah_dialokasikan)}</>}
+                          {transaction.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(transaction.sisa_belum_dibayar)}</>}
                           {index === matchedTransactions.length - 1 && <div style={{ marginTop: 5, color: "var(--color-muted)" }}>Total transaksi {formatRupiah(matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))} • {formatSelisihTransfer(mutasi.jumlah, matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))}</div>}
                         </div>
                       ))}
@@ -431,9 +1063,48 @@ export default function RekonsiliasiKasPage() {
                       <button className="btn btn-ghost btn-sm" onClick={() => handleUnmatch(mutasi.id)}>Batalkan pencocokan</button>
                     )}
                   </div>
+                ) : isNonPurchase ? (
+                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--color-border)", display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                    <div style={{ fontSize: 13 }}>
+                      <strong>{mutasi.non_pembelian_label || "Non-pembelian"}</strong>
+                      <div style={{ marginTop: 4, color: "var(--color-muted)" }}>{mutasi.non_pembelian_catatan}</div>
+                    </div>
+                    <button className="btn btn-ghost btn-sm" onClick={() => handleClearClassification(mutasi)}>Kembalikan ke tindak lanjut</button>
+                  </div>
                 ) : isCredit ? null : (
                   <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap", marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--color-border)" }}>
+                    {mutasi.alasan_tindak_lanjut && (
+                      <div style={{ flex: "1 1 100%", padding: 10, borderRadius: 8, background: "#fffbeb", color: "#92400e", fontSize: 12 }}>
+                        <strong>Tindak lanjut:</strong> {mutasi.alasan_tindak_lanjut}
+                      </div>
+                    )}
                     <div style={{ flex: "1 1 320px" }}>
+                      {mutasi.kombinasi_nominal_pas?.length > 0 && (
+                        <div style={{ marginBottom: 10, padding: 10, border: "1px solid #bbf7d0", background: "#f0fdf4", borderRadius: 8 }}>
+                          <strong style={{ fontSize: 12 }}>Kombinasi BLJ dengan sisa nominal pas</strong>
+                          <div style={{ fontSize: 11, color: "var(--color-muted)", margin: "4px 0 8px" }}>
+                            Ini saran pencarian terbatas berdasarkan saldo BLJ yang belum dibayar; pastikan penerima dan rincian sebelum menyimpan.
+                          </div>
+                          {mutasi.kombinasi_nominal_pas.map((combination, index) => {
+                            const candidateMap = new Map((mutasi.kandidat || []).map(candidate => [candidate.id, candidate]));
+                            const names = combination
+                              .map(id => candidateMap.get(id))
+                              .filter(Boolean)
+                              .map(candidate => candidate.nomor_transaksi);
+                            return (
+                              <button
+                                key={`${mutasi.id}:combination:${index}`}
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ margin: "0 6px 6px 0" }}
+                                onClick={() => handleApplyCombination(mutasi, combination)}
+                              >
+                                {names.join(" + ")}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <label className="form-label">Cari dan pilih transaksi belanja (bisa lebih dari satu)</label>
                       <input
                         className="form-control"
@@ -449,24 +1120,59 @@ export default function RekonsiliasiKasPage() {
                             <input
                               type="checkbox"
                               checked={selectedIds.includes(String(kandidat.id))}
-                              onChange={e => setSelected(p => ({
-                                ...p,
-                                [mutasi.id]: e.target.checked
-                                  ? [...(p[mutasi.id] || []), String(kandidat.id)]
-                                  : (p[mutasi.id] || []).filter(id => id !== String(kandidat.id)),
-                              }))}
+                              onChange={e => handleToggleTransaction(mutasi, kandidat, e.target.checked)}
                             />
                             <span>
-                              <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • {formatRupiah(kandidat.total)}
-                              {" "}({formatSelisihTransfer(mutasi.jumlah, kandidat.total)})
+                              <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(kandidat.total)}
+                              {kandidat.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(kandidat.sisa_belum_dibayar)}</>}
+                              {" "}({formatSelisihTransfer(mutasi.jumlah, kandidat.sisa_belum_dibayar ?? kandidat.total)})
+                              {kandidat.alokasi_perlu_diperiksa && (
+                                <span style={{ display: "block", color: "#b91c1c", marginTop: 3 }}>
+                                  Riwayat alokasi lama belum lengkap; sisa pembayaran perlu diperiksa.
+                                </span>
+                              )}
+                              {kandidat.penerima_cocok && (
+                                <span style={{ display: "block", color: kandidat.alias_terkonfirmasi ? "#047857" : "#92400e", marginTop: 3 }}>
+                                  Alias penerima cocok: {kandidat.alias_penerima}
+                                  {kandidat.alias_terkonfirmasi ? " (terkonfirmasi)" : " (saran)"}
+                                </span>
+                              )}
                             </span>
                           </label>
                         ))}
                         {!visibleCandidates.length && <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada transaksi yang cocok dengan pencarian.</div>}
                       </div>
                       {selectedCandidates.length > 0 && (
-                        <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 6 }}>
-                          {selectedCandidates.length} transaksi dipilih • Total {formatRupiah(selectedTotal)} • {formatSelisihTransfer(mutasi.jumlah, selectedTotal)}.
+                        <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--color-border)", borderRadius: 8 }}>
+                          <div style={{ fontSize: 12, color: "var(--color-muted)", marginBottom: 8 }}>
+                            {selectedCandidates.length} transaksi dipilih • Total sisa BLJ {formatRupiah(selectedTotal)} • {formatSelisihTransfer(mutasi.jumlah, selectedTotal)}.
+                            {" "}Isi nominal mutasi yang dialokasikan ke setiap BLJ; sisa dihitung dari semua alokasi transfer.
+                          </div>
+                          {selectedCandidates.map(candidate => (
+                            <label key={`allocation-${candidate.id}`} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, marginTop: 6 }}>
+                              <span>{candidate.nomor_transaksi} • Sisa {candidate.sisa_belum_dibayar == null ? "belum diketahui" : formatRupiah(candidate.sisa_belum_dibayar)}</span>
+                              <input
+                                aria-label={`Alokasi pembayaran ${candidate.nomor_transaksi}`}
+                                className="form-control"
+                                type="number"
+                                min="0"
+                                max={mutasi.jumlah}
+                                step="0.01"
+                                value={selectedAllocations[mutasi.id]?.[String(candidate.id)] ?? ""}
+                                onChange={event => setSelectedAllocations(previous => ({
+                                  ...previous,
+                                  [mutasi.id]: {
+                                    ...(previous[mutasi.id] || {}),
+                                    [String(candidate.id)]: event.target.value,
+                                  },
+                                }))}
+                                style={{ maxWidth: 180 }}
+                              />
+                            </label>
+                          ))}
+                          <div style={{ fontSize: 12, marginTop: 8 }}>
+                            Total alokasi {formatRupiah(Object.values(selectedAllocations[mutasi.id] || {}).reduce((total, amount) => total + Number(amount || 0), 0))}
+                          </div>
                         </div>
                       )}
                       {selectedCandidate && (
@@ -505,6 +1211,27 @@ export default function RekonsiliasiKasPage() {
                           <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
                             Tidak ada transaksi aktual yang cukup relevan. Persetujuan akan memakai transaksi estimasi yang sudah dibuat dari PO, mengonfirmasi qty dan harga sesuai PO, lalu mencatat pembayaran mutasi. Pilih PO dari satu supplier saja; jika transfer kurang, sisa hutang tetap terbuka.
                           </div>
+                          {mutasi.kombinasi_po_nominal_pas?.length > 0 && (
+                            <div style={{ marginBottom: 8, padding: 8, background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 6 }}>
+                              <strong style={{ fontSize: 12 }}>Kombinasi estimasi PO dengan nominal pas</strong>
+                              <div style={{ fontSize: 11, color: "var(--color-muted)", margin: "3px 0 6px" }}>
+                                Hanya PO dari supplier yang sama. Periksa nota; estimasi belum berarti pembelian aktual.
+                              </div>
+                              {mutasi.kombinasi_po_nominal_pas.map((combination, index) => (
+                                <button
+                                  key={`${mutasi.id}:po-combination:${index}`}
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ margin: "0 6px 6px 0" }}
+                                  onClick={() => handleApplyPOCombination(mutasi.id, combination)}
+                                >
+                                  {combination.map(item => (
+                                    poCandidates.find(po => po.po_id === item.po_id && po.supplier_id === item.supplier_id)?.nomor_po || item.po_id
+                                  )).join(" + ")}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                           <div style={{ maxHeight: 260, overflowY: "auto" }}>
                             {poCandidates.map(po => {
                               const key = `${po.po_id}:${po.supplier_id}`;
@@ -523,6 +1250,11 @@ export default function RekonsiliasiKasPage() {
                                   />
                                   <span>
                                     <strong>{po.supplier_nama}</strong> • {po.nomor_po} • {formatDate(po.tanggal_po)} • {po.dapur} • Status {po.status}
+                                    {po.penerima_cocok && (
+                                      <div style={{ color: po.alias_terkonfirmasi ? "#047857" : "#92400e", marginTop: 2 }}>
+                                        Alias penerima cocok: {po.alias_penerima}{po.alias_terkonfirmasi ? " (terkonfirmasi)" : " (saran)"}
+                                      </div>
+                                    )}
                                     <div style={{ color: "var(--color-muted)", marginTop: 2 }}>
                                       {po.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
                                     </div>
@@ -555,8 +1287,72 @@ export default function RekonsiliasiKasPage() {
                       )}
                     </div>
                     <button className="btn btn-primary" disabled={!selectedIds.length} onClick={() => handleMatch(mutasi.id)}>Cocokkan</button>
+                    {mutasi.status_final === "perlu_tindak_lanjut" && (
+                      <div style={{ flex: "1 1 100%", marginTop: 4, padding: 12, border: "1px solid var(--color-border)", borderRadius: 8 }}>
+                        <strong style={{ fontSize: 13 }}>Klasifikasikan jika bukan pembelian</strong>
+                        {mutasi.saran_klasifikasi && (
+                          <div style={{ fontSize: 12, color: "#92400e", marginTop: 4 }}>
+                            Saran aturan “{mutasi.saran_klasifikasi.keyword}” — tetap perlu persetujuan.
+                          </div>
+                        )}
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8, alignItems: "end", marginTop: 8 }}>
+                          <div>
+                            <label className="form-label" htmlFor={`classification-${mutasi.id}`}>Kategori</label>
+                            <select
+                              id={`classification-${mutasi.id}`}
+                              className="form-control"
+                              value={classificationDraft[mutasi.id]?.kategori ?? mutasi.saran_klasifikasi?.kategori ?? ""}
+                              onChange={event => setClassificationDraft(previous => ({
+                                ...previous,
+                                [mutasi.id]: { ...(previous[mutasi.id] || {}), kategori: event.target.value },
+                              }))}
+                            >
+                              <option value="">Pilih kategori</option>
+                              {classificationCategories.map(category => (
+                                <option key={category.value} value={category.value}>{category.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="form-label" htmlFor={`classification-note-${mutasi.id}`}>Alasan</label>
+                            <input
+                              id={`classification-note-${mutasi.id}`}
+                              className="form-control"
+                              value={classificationDraft[mutasi.id]?.catatan || ""}
+                              onChange={event => setClassificationDraft(previous => ({
+                                ...previous,
+                                [mutasi.id]: { ...(previous[mutasi.id] || {}), catatan: event.target.value },
+                              }))}
+                              placeholder="Contoh: biaya administrasi bank"
+                            />
+                          </div>
+                          <button type="button" className="btn btn-ghost" onClick={() => handleClassify(mutasi)}>
+                            Konfirmasi non-pembelian
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
+                <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--color-border)" }}>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleToggleAudit(mutasi.id)}>
+                    {visibleAudit[mutasi.id] ? "Tutup riwayat audit" : "Lihat riwayat audit"}
+                  </button>
+                  {visibleAudit[mutasi.id] && (
+                    <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                      {(auditEntries[mutasi.id] || []).length === 0 ? (
+                        <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Belum ada tindakan audit untuk mutasi ini.</div>
+                      ) : auditEntries[mutasi.id].map(entry => (
+                        <div key={entry.id} style={{ padding: 8, borderRadius: 6, background: "var(--color-background)", fontSize: 12 }}>
+                          <strong>{entry.action}</strong> • {entry.source} • {entry.actor_name || "Sistem"} • {entry.created_at ? formatDate(entry.created_at.slice(0, 10)) : ""}
+                          {entry.details?.catatan_selisih && <div>Catatan selisih: {entry.details.catatan_selisih}</div>}
+                          {entry.details?.kategori && <div>Kategori: {entry.details.kategori} • {entry.details.catatan}</div>}
+                          {entry.details?.transaksi_ids?.length > 0 && <div>BLJ: {entry.details.transaksi_ids.join(", ")}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}

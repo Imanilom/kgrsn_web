@@ -83,6 +83,181 @@ def migrate_mutasi_kas_links(connection):
     ))
 
 
+def migrate_mutasi_kas_duplicate_tracking(connection):
+    """Track imported duplicate rows without deleting their reconciliation history."""
+    tables = inspect(connection).get_table_names()
+    if "mutasi_kas" not in tables:
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("mutasi_kas")}
+    if "duplicate_of_id" not in columns:
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas ADD COLUMN duplicate_of_id INTEGER NULL"
+        ))
+    indexes = {index["name"] for index in inspect(connection).get_indexes("mutasi_kas")}
+    if "ix_mutasi_kas_duplicate_of_id" not in indexes:
+        connection.execute(text(
+            "CREATE INDEX ix_mutasi_kas_duplicate_of_id "
+            "ON mutasi_kas (duplicate_of_id)"
+        ))
+    if connection.dialect.name == "mysql":
+        foreign_keys = inspect(connection).get_foreign_keys("mutasi_kas")
+        has_duplicate_foreign_key = any(
+            foreign_key.get("constrained_columns") == ["duplicate_of_id"]
+            and foreign_key.get("referred_table") == "mutasi_kas"
+            for foreign_key in foreign_keys
+        )
+        if not has_duplicate_foreign_key:
+            connection.execute(text(
+                "ALTER TABLE mutasi_kas ADD CONSTRAINT fk_mutasi_kas_duplicate_of "
+                "FOREIGN KEY (duplicate_of_id) REFERENCES mutasi_kas (id) "
+                "ON DELETE SET NULL"
+            ))
+
+
+def rollback_mutasi_kas_duplicate_tracking(connection):
+    """Remove duplicate tracking columns and constraints added by the migration."""
+    tables = inspect(connection).get_table_names()
+    if "mutasi_kas" not in tables:
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("mutasi_kas")}
+    if "duplicate_of_id" not in columns:
+        return
+    if connection.dialect.name == "mysql":
+        constraints = {
+            constraint.get("name")
+            for constraint in inspect(connection).get_foreign_keys("mutasi_kas")
+        }
+        if "fk_mutasi_kas_duplicate_of" in constraints:
+            connection.execute(text(
+                "ALTER TABLE mutasi_kas "
+                "DROP FOREIGN KEY fk_mutasi_kas_duplicate_of"
+            ))
+        indexes = {index["name"] for index in inspect(connection).get_indexes("mutasi_kas")}
+        if "ix_mutasi_kas_duplicate_of_id" in indexes:
+            connection.execute(text(
+                "DROP INDEX ix_mutasi_kas_duplicate_of_id ON mutasi_kas"
+            ))
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas DROP COLUMN duplicate_of_id"
+        ))
+    else:
+        connection.execute(text(
+            "DROP INDEX IF EXISTS ix_mutasi_kas_duplicate_of_id"
+        ))
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas DROP COLUMN duplicate_of_id"
+        ))
+
+
+def migrate_mutasi_kas_link_allocations(connection):
+    """Persist each transaction's allocated share of a bank transfer."""
+    tables = inspect(connection).get_table_names()
+    if "mutasi_kas_transaksi" not in tables:
+        return
+    columns = {
+        column["name"]
+        for column in inspect(connection).get_columns("mutasi_kas_transaksi")
+    }
+    if "jumlah_dialokasikan" not in columns:
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas_transaksi "
+            "ADD COLUMN jumlah_dialokasikan DECIMAL(15, 2) NULL"
+        ))
+    if "catatan_selisih" not in columns:
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas_transaksi ADD COLUMN catatan_selisih TEXT NULL"
+        ))
+
+
+def rollback_mutasi_kas_link_allocations(connection):
+    """Remove per-link allocation fields added by the reconciliation migration."""
+    tables = inspect(connection).get_table_names()
+    if "mutasi_kas_transaksi" not in tables:
+        return
+    columns = {
+        column["name"]
+        for column in inspect(connection).get_columns("mutasi_kas_transaksi")
+    }
+    if connection.dialect.name == "mysql":
+        if "catatan_selisih" in columns:
+            connection.execute(text(
+                "ALTER TABLE mutasi_kas_transaksi DROP COLUMN catatan_selisih"
+            ))
+        if "jumlah_dialokasikan" in columns:
+            connection.execute(text(
+                "ALTER TABLE mutasi_kas_transaksi DROP COLUMN jumlah_dialokasikan"
+            ))
+    else:
+        for column in ("catatan_selisih", "jumlah_dialokasikan"):
+            if column in columns:
+                connection.execute(text(
+                    f"ALTER TABLE mutasi_kas_transaksi DROP COLUMN {column}"
+                ))
+
+
+def rollback_mutasi_kas_supplier_alias(connection):
+    """Drop the recipient-alias table for migration rollback."""
+    if "mutasi_kas_supplier_alias" in inspect(connection).get_table_names():
+        connection.execute(text("DROP TABLE mutasi_kas_supplier_alias"))
+
+
+def migrate_mutasi_kas_classification(connection):
+    """Persist user-confirmed non-purchase classifications."""
+    if "mutasi_kas" not in inspect(connection).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("mutasi_kas")}
+    additions = {
+        "non_pembelian_kategori": "VARCHAR(40) NULL",
+        "non_pembelian_catatan": "TEXT NULL",
+        "non_pembelian_oleh": "INTEGER NULL",
+        "non_pembelian_pada": "DATETIME NULL",
+    }
+    for column, definition in additions.items():
+        if column not in columns:
+            connection.execute(text(
+                f"ALTER TABLE mutasi_kas ADD COLUMN {column} {definition}"
+            ))
+    indexes = {index["name"] for index in inspect(connection).get_indexes("mutasi_kas")}
+    if "ix_mutasi_kas_non_pembelian_kategori" not in indexes:
+        connection.execute(text(
+            "CREATE INDEX ix_mutasi_kas_non_pembelian_kategori "
+            "ON mutasi_kas (non_pembelian_kategori)"
+        ))
+
+
+def rollback_mutasi_kas_classification(connection):
+    """Remove non-purchase classification fields."""
+    if "mutasi_kas" not in inspect(connection).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("mutasi_kas")}
+    indexes = {index["name"] for index in inspect(connection).get_indexes("mutasi_kas")}
+    if "ix_mutasi_kas_non_pembelian_kategori" in indexes:
+        if connection.dialect.name == "mysql":
+            connection.execute(text(
+                "DROP INDEX ix_mutasi_kas_non_pembelian_kategori ON mutasi_kas"
+            ))
+        else:
+            connection.execute(text(
+                "DROP INDEX ix_mutasi_kas_non_pembelian_kategori"
+            ))
+    for column in (
+        "non_pembelian_pada",
+        "non_pembelian_oleh",
+        "non_pembelian_catatan",
+        "non_pembelian_kategori",
+    ):
+        if column in columns:
+            connection.execute(text(f"ALTER TABLE mutasi_kas DROP COLUMN {column}"))
+
+
+def rollback_mutasi_kas_audit(connection):
+    """Drop reconciliation audit and classification-rule tables."""
+    tables = set(inspect(connection).get_table_names())
+    for table in ("mutasi_kas_audit_log", "mutasi_kas_classification_rule"):
+        if table in tables:
+            connection.execute(text(f"DROP TABLE {table}"))
+
+
 def migrate_invoice_po_item_order(connection):
     """Persist the display order for PO and invoice line items."""
     tables = inspect(connection).get_table_names()
@@ -390,6 +565,9 @@ def init_db():
                 migrate_invoice_kendaraan_legacy_column(conn)
                 migrate_mutasi_kas_kind(conn)
                 migrate_mutasi_kas_links(conn)
+                migrate_mutasi_kas_duplicate_tracking(conn)
+                migrate_mutasi_kas_link_allocations(conn)
+                migrate_mutasi_kas_classification(conn)
                 migrate_invoice_po_item_order(conn)
                 migrate_user_roles(conn)
                 migrate_po_supplier_purchase_columns(conn)

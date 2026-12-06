@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import date, datetime, time
 from decimal import Decimal
 from io import BytesIO
 import unittest
@@ -6,7 +6,12 @@ import unittest
 from fpdf import FPDF
 import openpyxl
 
-from services.mutasi_kas import _parse_date, parse_mutasi_pdf, parse_mutasi_xlsx
+from services.mutasi_kas import (
+    _build_parse_report,
+    _parse_date,
+    parse_mutasi_pdf,
+    parse_mutasi_xlsx,
+)
 
 
 def _workbook_bytes() -> bytes:
@@ -131,6 +136,55 @@ class MutasiKasParserTests(unittest.TestCase):
         self.assertEqual(second["jumlah"], Decimal("175000.00"))
         self.assertEqual(second["saldo"], Decimal("70313671.14"))
         self.assertIn("Pembayaran supplier", second["deskripsi"])
+
+        report = parse_mutasi_pdf(_pdf_bytes(), include_report=True)
+        self.assertEqual(report["total_debit"], Decimal("740500.00"))
+        self.assertEqual(report["total_kredit"], Decimal("50000000.00"))
+        self.assertEqual(report["peringatan_integritas"], [])
+
+    def test_merge_split_rows_and_report_balance_discontinuity(self):
+        transactions = [
+            {
+                "tanggal": date(2026, 11, 1),
+                "waktu": None,
+                "deskripsi": "TR TO REMITT",
+                "jenis": "debit",
+                "jumlah": Decimal("269500.00"),
+                "saldo": Decimal("92290323.00"),
+                "sumber_sheet": "PDF halaman 8",
+            },
+            {
+                "tanggal": date(2026, 11, 1),
+                "waktu": datetime(2026, 11, 1, 10, 0, 0),
+                "deskripsi": "TR TO REMITT OCTOmobile TO RISKA LIYA",
+                "jenis": "debit",
+                "jumlah": Decimal("269500.00"),
+                "saldo": Decimal("92290323.00"),
+                "sumber_sheet": "PDF halaman 9",
+            },
+            {
+                "tanggal": date(2026, 11, 2),
+                "waktu": datetime(2026, 11, 2, 10, 0, 0),
+                "deskripsi": "Transfer supplier",
+                "jenis": "debit",
+                "jumlah": Decimal("100.00"),
+                "saldo": Decimal("92290000.00"),
+                "sumber_sheet": "PDF halaman 9",
+            },
+        ]
+
+        report = _build_parse_report(transactions)
+
+        self.assertEqual(report["baris_terbaca"], 3)
+        self.assertEqual(report["baris_digabung"], 1)
+        self.assertEqual(len(report["mutasi"]), 2)
+        self.assertIn("RISKA LIYA", report["mutasi"][0]["deskripsi"])
+        self.assertEqual(
+            report["mutasi"][0]["waktu"],
+            datetime(2026, 11, 1, 10, 0, 0),
+        )
+        self.assertEqual(len(report["peringatan_integritas"]), 1)
+        self.assertIn("PDF halaman 9", report["peringatan_integritas"][0])
 
     def test_parse_pdf_transactions_split_across_page_boundaries(self):
         mutasis = parse_mutasi_pdf(_pdf_multipage_continuation_bytes())

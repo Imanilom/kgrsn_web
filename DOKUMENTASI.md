@@ -560,6 +560,54 @@ Dockerfile:
 5. Setelah receipt dan pembayaran PO dikonfirmasi, tautan rekonsiliasi tidak dapat dibatalkan dari halaman ini karena itu tidak akan membatalkan receipt maupun pembayaran.
 6. Data transaksi, pembayaran, hutang/piutang, operasional dan PO menjadi sumber laporan keuangan, arus kas, margin, dan analitik dapur.
 
+### Panduan operasional rekonsiliasi mutasi
+
+Prinsip pencocokan adalah **periksa transaksi belanja (BLJ) aktual terlebih dahulu; gunakan PO hanya jika tidak ada BLJ aktual yang relevan**. Mutasi kredit ditampilkan sebagai arus kas masuk dan tidak dicocokkan dengan pembelian.
+
+#### 1. Pilih periode dan baca ringkasan
+
+- Periode halaman menggunakan minggu **Minggu–Sabtu**. Ringkasan menampilkan kas keluar/masuk, BLJ/PO yang dicocokkan, mutasi non-pembelian, debit yang perlu tindak lanjut, dan jumlah/nilai BLJ dengan sisa belum dibayar.
+- Panel **BLJ dengan sisa belum dibayar** memeriksa transaksi aktual pada jendela tanggal terkait. Nilai sisa memakai alokasi mutasi serta hutang supplier bila tersedia; transaksi dengan riwayat alokasi lama yang ambigu harus diperiksa manual.
+- Daftar mutasi dapat difilter menjadi semua mutasi, arus kas masuk, perlu tindak lanjut, non-pembelian, debit dengan kandidat relevan, debit tanpa kandidat relevan, atau mutasi yang sudah cocok.
+- Filter **Belum dicocokkan (ada kandidat)** dan **Tidak ada kandidat relevan** didasarkan pada sinyal kandidat sistem; keduanya bukan keputusan bahwa suatu transfer pasti benar atau salah.
+
+#### 2. Periksa kandidat BLJ terlebih dahulu
+
+- Sistem menampilkan transaksi belanja dalam rentang **9 hari sebelum tanggal pembayaran**, dan tanggal belanja harus lebih awal daripada tanggal mutasi. Transaksi estimasi PO yang belum dikonfirmasi tidak diperlakukan sebagai BLJ aktual di daftar kandidat ini.
+- Urutan kandidat mempertimbangkan nomor transaksi/PO dalam deskripsi, kemiripan nama supplier, item, lokasi PO, nominal, dan jarak tanggal. Kandidat tetap perlu diperiksa secara manual; daftar yang muncul bukan jaminan kecocokan.
+- Periksa supplier, tanggal, nomor BLJ/PO, item, lokasi dapur, dan nominal. Label **Nominal pas** hanya berarti jumlah mutasi sama dengan jumlah transaksi yang dipilih, bukan bukti bahwa supplier atau pembeliannya benar.
+- Pencarian pada daftar kandidat dapat digunakan untuk mencari nomor transaksi atau supplier. Jika satu transfer membayar beberapa BLJ, pilih lebih dari satu transaksi; halaman menampilkan total pilihan dan selisih terhadap mutasi. Sistem juga mendukung satu transaksi yang dibayar melalui beberapa transfer.
+- Sistem dapat menyarankan hingga tiga kombinasi kandidat relevan dengan sisa nominal yang tepat. Kombinasi ini hanya alat bantu pencarian terbatas, bukan pencocokan otomatis; periksa supplier, nota, dan item sebelum menggunakannya.
+- Pencocokan manual memvalidasi rentang tanggal dan sisa pembayaran, tetapi tidak mensyaratkan total transaksi sama dengan nominal mutasi. Setiap selisih perlu dikonfirmasi; selisih lebih dari Rp10.000 wajib disertai catatan. Untuk transfer gabungan, isi alokasi nominal per BLJ.
+
+#### 3. Gunakan PO jika BLJ aktual belum tersedia
+
+- **PO minggu ini per supplier** ditampilkan jika tidak ada kandidat transaksi aktual yang cukup relevan dan terdapat PO yang memenuhi syarat pada minggu mutasi. Sistem menampilkan supplier, nomor/tanggal PO, dapur, item, estimasi, dan selisih nominal. Daftar ini adalah referensi untuk ditinjau, bukan rekomendasi yang otomatis benar.
+- PO yang dapat dipilih harus berada pada minggu yang sama dengan mutasi dan berstatus approved, delivered, atau invoiced. Satu persetujuan mutasi hanya boleh berisi PO dari **satu supplier**, tetapi dapat berisi beberapa PO dari supplier tersebut.
+- Tombol **Setujui & buat transaksi aktual** menggunakan transaksi estimasi PO yang masih pending, mengonfirmasi penerimaan berdasarkan alokasi qty/harga PO, mencatat pembayaran dari tanggal dan nominal mutasi, lalu menautkan transaksi/PO ke mutasi. Alur ini bukan pengganti pemeriksaan nota dan tidak membuat transaksi aktual dari nominal mutasi tanpa estimasi PO.
+- Pembayaran sebagian diperbolehkan dan sisa hutang tetap terbuka. Nominal mutasi harus positif dan tidak boleh lebih besar daripada total sisa hutang PO yang dipilih.
+- Jika muncul pesan bahwa transaksi estimasi PO tidak tersedia atau sudah dikonfirmasi, periksa PO dan transaksi BLJ-nya terlebih dahulu. Estimasi mungkin sudah dikonfirmasi atau tidak lagi berstatus pending; jangan mengulang persetujuan tanpa memeriksa transaksi yang ada.
+
+#### 4. Impor, pencocokan otomatis, dan penanganan kasus tanpa kandidat
+
+- Impor menerima `.xlsx` dan `.pdf` hingga 20 MB. Excel dibaca dari semua sheet. PDF berbasis teks dibaca dari semua halaman dan baris/deskripsi yang terpotong di akhir halaman dapat disambungkan ke halaman berikutnya. PDF hasil scan berbasis gambar belum didukung dan perlu OCR sebelum diimpor.
+- Fingerprint mutasi menggunakan tanggal, waktu, nominal, arah debit/kredit, dan saldo akhir; deskripsi tidak menentukan identitas mutasi. Baris dengan identitas sama dan deskripsi pecahan digabung, sedangkan impor ulang melewati baris yang sudah tersimpan dan dapat memperkaya deskripsi yang lebih lengkap.
+- Hasil impor merangkum jumlah baris terbaca/digabung, mutasi baru, baris yang sudah pernah diimpor, serta total debit/kredit. Sistem memeriksa kontinuitas saldo antarmutasi dan membandingkan total dengan ringkasan rekening koran bila tersedia; peringatan menampilkan lokasi sheet/halaman untuk ditinjau.
+- Setelah impor, sistem mencoba pencocokan otomatis untuk debit yang belum cocok: nominal harus sama persis, supplier harus dapat dikenali dari deskripsi, relasinya tidak ambigu, dan tanggal BLJ harus berada dalam jendela 9 hari. Tombol **Cocokkan otomatis** menjalankan aturan yang sama.
+- Untuk meninjau kemungkinan duplikat yang telanjur tersimpan, jalankan `python reconcile_mutasi_duplicates.py` dari direktori `backend`. Perintah ini **dry-run** dan tidak mengubah data. Periksa laporan dan backup database terlebih dahulu; gunakan `python reconcile_mutasi_duplicates.py --apply` hanya setelah setuju. Mode apply menandai duplikat lewat `duplicate_of_id`, tidak menghapus baris, memilih baris yang sudah cocok bila hanya ada satu, dan menahan grup dengan beberapa kecocokan untuk pemeriksaan manual.
+- Migrasi startup `migrate_mutasi_kas_duplicate_tracking` menambah kolom pelacakan duplikat. Rollback tersedia lewat `rollback_mutasi_kas_duplicate_tracking`; rollback menghapus penanda duplikat, sehingga lakukan hanya setelah backup dan setelah memahami bahwa baris yang ditandai akan kembali ikut perhitungan.
+- Alias penerima yang dipelajari dari pencocokan menjadi saran setelah satu pilihan dan baru dipercaya untuk pencocokan otomatis setelah dua pilihan. Alias manual dapat langsung dipercaya; admin keuangan dapat mengunci, melepas kunci, atau menghapus alias melalui **Kelola alias penerima supplier**.
+- Jika transfer bukan pembelian, klasifikasikan sebagai non-pembelian dan isi alasan. Klasifikasi dapat dilakukan satuan atau massal, mengeluarkan mutasi dari daftar tindak lanjut, dan dapat dikembalikan. Aturan kata kunci hanya memberi saran; sistem tidak mengklasifikasikan mutasi otomatis.
+- Setiap pencocokan manual/otomatis, pembatalan pencocokan, dan klasifikasi dicatat di **Riwayat audit** beserta pelaku, sumber tindakan, nilai, dan rincian terkait. Gunakan riwayat ini untuk menelusuri perubahan.
+- Migrasi klasifikasi menambah kolom `non_pembelian_*` serta indeks; rollback tersedia lewat `rollback_mutasi_kas_classification`. Tabel aturan dan audit dihapus melalui `rollback_mutasi_kas_audit`, sedangkan alias lewat `rollback_mutasi_kas_supplier_alias`. Lakukan rollback saat aplikasi dihentikan, setelah backup, dan bersamaan dengan rollback versi kode yang memakai tabel/kolom tersebut.
+- Jika tidak ada BLJ maupun PO yang sesuai, buat/catat PO terlebih dahulu bila pembelian memang direncanakan, lalu catat nota melalui alur **Nota & Penerimaan** agar transaksi aktual terbentuk. Setelah itu kembali ke rekonsiliasi. Jangan membuat kecocokan hanya karena nominalnya sama.
+- Keterangan mutasi seperti `bb-ayam-tgs-28`, `ops-gas-b2-4`, atau `bb-telurtambahan-bangodua-5` dapat membantu menelusuri kategori, dapur, atau tanggal, tetapi format keterangan bergantung pada sumber rekening dan bukan aturan yang selalu dapat dikenali otomatis.
+
+#### 5. Pembatalan dan batasan
+
+- Pencocokan BLJ biasa dapat dibatalkan dari halaman rekonsiliasi. Setelah receipt PO dan pembayaran dikonfirmasi, pencocokan tidak dapat dibatalkan dari halaman ini karena tindakan tersebut tidak membatalkan penerimaan maupun pembayaran.
+- Kandidat dengan nominal jauh berbeda, supplier tidak jelas, atau satu mutasi yang mungkin merupakan gabungan banyak pembelian harus ditinjau manual bersama data nota/PO sebelum disimpan.
+
 ### Harga
 
 Riwayat harga dapat diimpor dari Excel; layanan analitik mengolah histori, melakukan pencocokan item, menyajikan dashboard/forecast, dan menyediakan HET melalui scraper/cache yang tersedia.

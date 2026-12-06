@@ -119,6 +119,184 @@ def _clean_description(value) -> str:
     return " ".join(line for line in lines if line)
 
 
+def normalize_mutasi_description(value: str) -> str:
+    normalized = " ".join((value or "").split()).upper()
+    return re.sub(r"-\s+", "-", normalized)
+
+
+def _merge_split_rows(
+    transactions: list[dict],
+) -> tuple[list[dict], int, list[str]]:
+    grouped = {}
+    for transaction in transactions:
+        key = (
+            transaction["tanggal"],
+            transaction.get("jenis", "debit"),
+            Decimal(str(transaction["jumlah"])).quantize(Decimal("0.01")),
+            (
+                Decimal(str(transaction["saldo"])).quantize(Decimal("0.01"))
+                if transaction.get("saldo") is not None else None
+            ),
+        )
+        grouped.setdefault(key, []).append(transaction)
+
+    merged = []
+    merged_count = 0
+    warnings = []
+    for rows in grouped.values():
+        by_time = {}
+        without_time = []
+        for transaction in rows:
+            transaction_time = transaction.get("waktu")
+            if transaction_time is None:
+                without_time.append(transaction)
+            else:
+                by_time.setdefault(transaction_time, []).append(transaction)
+        clusters = list(by_time.values())
+        if without_time and len(by_time) == 1:
+            clusters[0].extend(without_time)
+        elif without_time:
+            clusters.append(without_time)
+
+        for cluster in clusters:
+            representative = dict(cluster[0])
+            if representative.get("waktu") is None:
+                representative["waktu"] = next(
+                    (row.get("waktu") for row in cluster if row.get("waktu") is not None),
+                    None,
+                )
+            description_entries = []
+            for row in cluster:
+                description = normalize_mutasi_description(row.get("deskripsi", ""))
+                if not description:
+                    continue
+                related_index = next(
+                    (
+                        index for index, (existing, _) in enumerate(description_entries)
+                        if description == existing
+                        or description in existing
+                        or existing in description
+                    ),
+                    None,
+                )
+                if related_index is None:
+                    description_entries.append((description, row.get("deskripsi", "")))
+                elif len(description) > len(description_entries[related_index][0]):
+                    description_entries[related_index] = (
+                        description,
+                        row.get("deskripsi", ""),
+                    )
+
+            if description_entries:
+                longest = max(description_entries, key=lambda entry: len(entry[0]))
+                unrelated = [
+                    entry for entry in description_entries
+                    if entry[0] not in longest[0] and longest[0] not in entry[0]
+                ]
+                representative["deskripsi"] = longest[1]
+                if unrelated:
+                    representative["deskripsi"] = " | ".join(
+                        dict.fromkeys(raw for _, raw in description_entries if raw)
+                    )
+                    source = representative.get("sumber_sheet") or "sumber tidak diketahui"
+                    warnings.append(
+                        f"Identitas transaksi berulang dengan deskripsi berbeda digabung "
+                        f"pada {source}; periksa keterangannya."
+                    )
+            source_row = max(
+                cluster,
+                key=lambda row: len(normalize_mutasi_description(row.get("deskripsi", ""))),
+            )
+            representative["sumber_sheet"] = source_row.get("sumber_sheet")
+            merged.append(representative)
+            merged_count += len(cluster) - 1
+    return merged, merged_count, warnings
+
+
+def _source_group(transaction: dict) -> str:
+    source = str(transaction.get("sumber_sheet") or "")
+    return "PDF" if source.startswith("PDF halaman ") else source
+
+
+def _balance_warnings(transactions: list[dict]) -> list[str]:
+    groups = {}
+    for index, transaction in enumerate(transactions):
+        groups.setdefault(_source_group(transaction), []).append((index, transaction))
+
+    warnings = []
+    for source, rows in groups.items():
+        rows.sort(key=lambda pair: (
+            pair[1]["tanggal"],
+            pair[1].get("waktu") or datetime.min,
+            pair[0],
+        ))
+        expected_balance = None
+        previous_date = None
+        previous_time = None
+        for _, transaction in rows:
+            balance = transaction.get("saldo")
+            amount = Decimal(str(transaction["jumlah"])).quantize(Decimal("0.01"))
+            movement = amount if transaction.get("jenis") == "kredit" else -amount
+            transaction_date = transaction["tanggal"]
+            transaction_time = transaction.get("waktu")
+            same_day_time_ambiguous = (
+                previous_date == transaction_date
+                and (previous_time is None or transaction_time is None)
+            )
+            if expected_balance is not None and not same_day_time_ambiguous:
+                expected_balance += movement
+                if balance is not None:
+                    actual_balance = Decimal(str(balance)).quantize(Decimal("0.01"))
+                    if expected_balance != actual_balance:
+                        difference = actual_balance - expected_balance
+                        location = transaction.get("sumber_sheet") or source or "sumber tidak diketahui"
+                        warnings.append(
+                            f"Saldo tidak kontinu pada {location}: seharusnya "
+                            f"{expected_balance}, terbaca {actual_balance} "
+                            f"(selisih {difference:+})."
+                        )
+                    expected_balance = actual_balance
+            elif balance is not None:
+                expected_balance = Decimal(str(balance)).quantize(Decimal("0.01"))
+            elif same_day_time_ambiguous:
+                expected_balance = None
+            previous_date = transaction_date
+            previous_time = transaction_time
+    return warnings
+
+
+def _build_parse_report(
+    transactions: list[dict],
+    statement_totals: dict[str, Decimal] | None = None,
+) -> dict:
+    merged, merged_count, merge_warnings = _merge_split_rows(transactions)
+    totals = {
+        "debit": sum(
+            (Decimal(str(row["jumlah"])) for row in merged if row.get("jenis") == "debit"),
+            Decimal(0),
+        ),
+        "kredit": sum(
+            (Decimal(str(row["jumlah"])) for row in merged if row.get("jenis") == "kredit"),
+            Decimal(0),
+        ),
+    }
+    warnings = merge_warnings + _balance_warnings(merged)
+    for kind, expected in (statement_totals or {}).items():
+        if totals.get(kind, Decimal(0)) != expected:
+            warnings.append(
+                f"Total {kind} pada transaksi ({totals.get(kind, Decimal(0))}) "
+                f"berbeda dari ringkasan rekening koran ({expected})."
+            )
+    return {
+        "mutasi": merged,
+        "baris_terbaca": len(transactions),
+        "baris_digabung": merged_count,
+        "total_debit": totals["debit"],
+        "total_kredit": totals["kredit"],
+        "peringatan_integritas": warnings,
+    }
+
+
 def _header_columns(row) -> dict[str, int]:
     labels = {}
     for index, value in enumerate(row):
@@ -129,10 +307,11 @@ def _header_columns(row) -> dict[str, int]:
     return labels
 
 
-def parse_mutasi_xlsx(content: bytes) -> list[dict]:
+def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
     """Mengambil transaksi debit/kredit dan detail baris lanjutannya dari semua sheet."""
     workbook = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True)
     transactions = []
+    statement_totals = {}
 
     try:
         for worksheet in workbook.worksheets:
@@ -143,6 +322,30 @@ def parse_mutasi_xlsx(content: bytes) -> list[dict]:
 
             for row in worksheet.iter_rows(values_only=True):
                 if not any(value is not None for value in row):
+                    continue
+
+                row_label = " ".join(
+                    str(value).strip().lower()
+                    for value in row
+                    if isinstance(value, str) and value.strip()
+                )
+                summary_kind = None
+                if re.search(r"\btotal\s+(?:debit|pengeluaran)\b", row_label):
+                    summary_kind = "debit"
+                elif re.search(r"\btotal\s+(?:kredit|credit|pemasukan)\b", row_label):
+                    summary_kind = "kredit"
+                if summary_kind:
+                    summary_values = [
+                        amount
+                        for value in row
+                        for amount in _cell_money_values(value)
+                    ]
+                    if summary_values:
+                        statement_totals[summary_kind] = (
+                            statement_totals.get(summary_kind, Decimal(0))
+                            + abs(summary_values[-1])
+                        )
+                    last_transaction = None
                     continue
 
                 columns = _header_columns(row)
@@ -253,7 +456,8 @@ def parse_mutasi_xlsx(content: bytes) -> list[dict]:
 
     if not transactions:
         raise ValueError("Tidak ditemukan transaksi debit pada file Excel.")
-    return transactions
+    report = _build_parse_report(transactions, statement_totals)
+    return report if include_report else report["mutasi"]
 
 
 PDF_PAGE_PATTERN = re.compile(r"^Page\s+\d+\s+of\s+\d+$", re.IGNORECASE)
@@ -269,9 +473,10 @@ PDF_METADATA_PATTERN = re.compile(
 )
 
 
-def parse_mutasi_pdf(content: bytes) -> list[dict]:
+def parse_mutasi_pdf(content: bytes, *, include_report: bool = False):
     """Mengambil mutasi debit/kredit dari rekening koran PDF berbasis teks."""
     transactions = []
+    statement_totals = {}
     has_text = False
     current_date = None
     last_transaction = None
@@ -289,6 +494,23 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
                     line = line.strip()
                     if not line or PDF_PAGE_PATTERN.match(line) or PDF_METADATA_PATTERN.match(line):
                         continue
+                    summary_match = re.match(
+                        r"^Total\s+(Debit|Kredit|Credit)\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    if summary_match:
+                        summary_kind = (
+                            "debit"
+                            if summary_match.group(1).casefold() == "debit"
+                            else "kredit"
+                        )
+                        summary_values = _money_values(line[summary_match.end():])
+                        if summary_values:
+                            statement_totals[summary_kind] = (
+                                statement_totals.get(summary_kind, Decimal(0))
+                                + abs(summary_values[-1])
+                            )
                     if PDF_SUMMARY_PATTERN.match(line):
                         last_transaction = None
                         pending_transaction = None
@@ -434,4 +656,5 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
         )
     if not transactions:
         raise ValueError("Tidak ditemukan transaksi debit pada file PDF.")
-    return transactions
+    report = _build_parse_report(transactions, statement_totals)
+    return report if include_report else report["mutasi"]

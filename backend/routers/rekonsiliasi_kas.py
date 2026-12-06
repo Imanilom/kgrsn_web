@@ -1,6 +1,6 @@
 """Impor dan pencocokan mutasi kas dengan transaksi belanja."""
-from datetime import date, timedelta
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import re
@@ -8,7 +8,7 @@ from zipfile import BadZipFile
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from openpyxl.utils.exceptions import InvalidFileException
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -18,7 +18,11 @@ import auth
 import models
 import schemas
 from database import get_db
-from services.mutasi_kas import parse_mutasi_pdf, parse_mutasi_xlsx
+from services.mutasi_kas import (
+    normalize_mutasi_description,
+    parse_mutasi_pdf,
+    parse_mutasi_xlsx,
+)
 from services.po_supplier_debt import (
     _po_supplier_group_data,
     _supplier_key as _po_supplier_key,
@@ -28,19 +32,247 @@ from services.po_supplier_debt import (
 
 router = APIRouter()
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MATCH_NOTE_THRESHOLD = Decimal("10000")
+CLASSIFICATION_CATEGORIES = {
+    "transfer_internal": "Transfer internal",
+    "prive": "Prive",
+    "biaya_bank": "Biaya bank",
+    "refund_non_supplier": "Refund non-supplier",
+    "setoran_bukan_pembelian": "Setoran bukan pembelian",
+    "lain_lain": "Lain-lain",
+}
 
 
 def _fingerprint(mutasi: dict) -> str:
+    amount = Decimal(str(mutasi["jumlah"])).quantize(Decimal("0.01"))
+    balance = (
+        Decimal(str(mutasi["saldo"])).quantize(Decimal("0.01"))
+        if mutasi["saldo"] is not None else None
+    )
+    transaction_time = mutasi.get("waktu")
+    if isinstance(transaction_time, datetime):
+        transaction_time = transaction_time.isoformat(timespec="seconds")
+    elif transaction_time is not None:
+        transaction_time = transaction_time.isoformat()
     stable_values = {
         "tanggal": mutasi["tanggal"].isoformat(),
-        "jumlah": str(mutasi["jumlah"]),
-        "saldo": str(mutasi["saldo"]) if mutasi["saldo"] is not None else None,
-        "deskripsi": " ".join(mutasi["deskripsi"].split()).casefold(),
+        "waktu": transaction_time,
+        "jumlah": str(amount),
+        "jenis": mutasi.get("jenis", "debit"),
+        "saldo": str(balance) if balance is not None else None,
     }
-    if mutasi.get("jenis", "debit") == "kredit":
-        stable_values["jenis"] = "kredit"
     encoded = json.dumps(stable_values, sort_keys=True, ensure_ascii=True).encode("utf-8")
     return sha256(encoded).hexdigest()
+
+
+def _normalize_supplier_alias(value: str) -> str:
+    normalized = normalize_mutasi_description(value or "")
+    normalized = re.sub(r"\bTO\b", " ", normalized)
+    normalized = re.sub(r"\s+\d{5,}.*$", "", normalized)
+    normalized = re.sub(
+        r"\s+(?:CENAIDJA|BMRIIDJA|BNINIDJA|BRINIDJA|BCAIDJA|"
+        r"MANDIRIIDJA|PERMATAIDJA|CITIIDJX)$",
+        "",
+        normalized,
+    )
+    return " ".join(normalized.split()).strip(" -")
+
+
+def _extract_recipient_alias(description: str) -> str:
+    matches = list(re.finditer(r"\bTO\s+", description or "", re.IGNORECASE))
+    if not matches:
+        return ""
+    recipient = description[matches[-1].end():]
+    recipient = re.split(r"\s+\d{5,}\b", recipient, maxsplit=1)[0]
+    return _normalize_supplier_alias(recipient)
+
+
+def _supplier_aliases_by_name(db: Session) -> dict[str, list[models.MutasiKasSupplierAlias]]:
+    aliases = db.query(models.MutasiKasSupplierAlias).options(
+        joinedload(models.MutasiKasSupplierAlias.supplier)
+    ).all()
+    result = {}
+    for alias in aliases:
+        result.setdefault(alias.alias_normalized, []).append(alias)
+    return result
+
+
+def _learn_supplier_alias(
+    db: Session,
+    description: str,
+    supplier_id: int,
+    created_by: int | None,
+) -> None:
+    alias_text = _extract_recipient_alias(description)
+    alias_normalized = _normalize_supplier_alias(alias_text)
+    if not alias_normalized:
+        return
+    supplier = db.get(models.Supplier, supplier_id)
+    if supplier and alias_normalized == _normalize_supplier_alias(supplier.nama):
+        return
+    alias = db.query(models.MutasiKasSupplierAlias).filter(
+        models.MutasiKasSupplierAlias.alias_normalized == alias_normalized,
+        models.MutasiKasSupplierAlias.supplier_id == supplier_id,
+    ).first()
+    if alias:
+        if alias.source == "learned":
+            alias.confirmation_count += 1
+            alias.alias = alias_text
+        return
+    db.add(models.MutasiKasSupplierAlias(
+        alias=alias_text,
+        alias_normalized=alias_normalized,
+        supplier_id=supplier_id,
+        source="learned",
+        confirmation_count=1,
+        is_locked=False,
+        created_by=created_by,
+    ))
+
+
+def _learn_supplier_alias_for_transactions(
+    db: Session,
+    description: str,
+    transactions: list[models.TransaksiBelanja],
+    created_by: int | None,
+) -> None:
+    supplier_ids = {
+        transaction.supplier_id for transaction in transactions
+        if transaction.supplier_id is not None
+    }
+    unresolved_names = [
+        transaction.supplier_nama
+        for transaction in transactions
+        if transaction.supplier_id is None and transaction.supplier_nama
+    ]
+    if unresolved_names:
+        suppliers = db.query(models.Supplier).all()
+        suppliers_by_key = {}
+        for supplier in suppliers:
+            suppliers_by_key.setdefault(_po_supplier_key(supplier.nama), []).append(supplier.id)
+        for supplier_name in unresolved_names:
+            matches = suppliers_by_key.get(_po_supplier_key(supplier_name), [])
+            if len(matches) == 1:
+                supplier_ids.add(matches[0])
+            else:
+                return
+    if len(supplier_ids) == 1 and all(
+        transaction.supplier_id is not None or transaction.supplier_nama
+        for transaction in transactions
+    ):
+        _learn_supplier_alias(
+            db,
+            description,
+            next(iter(supplier_ids)),
+            created_by,
+        )
+
+
+def _serialize_supplier_alias(alias: models.MutasiKasSupplierAlias) -> dict:
+    return {
+        "id": alias.id,
+        "alias": alias.alias,
+        "supplier_id": alias.supplier_id,
+        "supplier_nama": alias.supplier.nama if alias.supplier else "Supplier tidak diketahui",
+        "source": alias.source,
+        "confirmation_count": alias.confirmation_count,
+        "is_locked": alias.is_locked,
+        "is_confirmed": alias.is_locked or alias.confirmation_count >= 2,
+    }
+
+
+@router.get("/supplier-aliases")
+def list_supplier_aliases(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    aliases = db.query(models.MutasiKasSupplierAlias).options(
+        joinedload(models.MutasiKasSupplierAlias.supplier)
+    ).order_by(
+        models.MutasiKasSupplierAlias.alias_normalized,
+        models.MutasiKasSupplierAlias.id,
+    ).all()
+    return [_serialize_supplier_alias(alias) for alias in aliases]
+
+
+@router.post("/supplier-aliases")
+def create_supplier_alias(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    alias_text = str(payload.get("alias") or "").strip()
+    alias_normalized = _normalize_supplier_alias(alias_text)
+    try:
+        supplier_id = int(payload["supplier_id"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Pilih supplier yang valid.") from None
+    if not alias_normalized:
+        raise HTTPException(status_code=422, detail="Nama alias penerima wajib diisi.")
+    supplier = db.query(models.Supplier).filter(
+        models.Supplier.id == supplier_id,
+        models.Supplier.is_active.is_(True),
+    ).first()
+    if not supplier:
+        raise HTTPException(status_code=404, detail="Supplier aktif tidak ditemukan.")
+
+    alias = db.query(models.MutasiKasSupplierAlias).filter(
+        models.MutasiKasSupplierAlias.alias_normalized == alias_normalized,
+        models.MutasiKasSupplierAlias.supplier_id == supplier_id,
+    ).first()
+    if alias:
+        alias.alias = alias_text
+        alias.source = "manual"
+        alias.is_locked = True
+    else:
+        alias = models.MutasiKasSupplierAlias(
+            alias=alias_text,
+            alias_normalized=alias_normalized,
+            supplier_id=supplier_id,
+            source="manual",
+            confirmation_count=0,
+            is_locked=True,
+            created_by=current_user.id,
+        )
+        db.add(alias)
+    db.commit()
+    db.refresh(alias)
+    return _serialize_supplier_alias(alias)
+
+
+@router.put("/supplier-aliases/{alias_id}")
+def update_supplier_alias(
+    alias_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    alias = db.query(models.MutasiKasSupplierAlias).filter(
+        models.MutasiKasSupplierAlias.id == alias_id
+    ).first()
+    if not alias:
+        raise HTTPException(status_code=404, detail="Alias penerima tidak ditemukan.")
+    if "is_locked" in payload:
+        alias.is_locked = bool(payload["is_locked"])
+    db.commit()
+    db.refresh(alias)
+    return _serialize_supplier_alias(alias)
+
+
+@router.delete("/supplier-aliases/{alias_id}")
+def delete_supplier_alias(
+    alias_id: int,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    alias = db.query(models.MutasiKasSupplierAlias).filter(
+        models.MutasiKasSupplierAlias.id == alias_id
+    ).first()
+    if not alias:
+        raise HTTPException(status_code=404, detail="Alias penerima tidak ditemukan.")
+    db.delete(alias)
+    db.commit()
+    return {"message": "Alias penerima dihapus."}
 
 
 def _update_existing_mutasi_description(
@@ -48,29 +280,41 @@ def _update_existing_mutasi_description(
     mutasi: dict,
     fingerprint: str,
 ) -> bool:
-    if not str(mutasi.get("sumber_sheet", "")).startswith("PDF halaman "):
-        return False
-
     query = db.query(models.MutasiKas).filter(
         models.MutasiKas.tanggal == mutasi["tanggal"],
         models.MutasiKas.jumlah == mutasi["jumlah"],
         models.MutasiKas.jenis == mutasi.get("jenis", "debit"),
+        models.MutasiKas.duplicate_of_id.is_(None),
     )
     if mutasi["saldo"] is None:
         query = query.filter(models.MutasiKas.saldo.is_(None))
     else:
         query = query.filter(models.MutasiKas.saldo == mutasi["saldo"])
 
-    incoming_description = " ".join(mutasi["deskripsi"].split()).casefold()
+    incoming_time = mutasi.get("waktu")
+    incoming_description = normalize_mutasi_description(mutasi.get("deskripsi", ""))
     for existing in query.order_by(models.MutasiKas.id).all():
-        if not str(existing.sumber_sheet or "").startswith("PDF halaman "):
+        if (
+            existing.waktu is not None
+            and incoming_time is not None
+            and existing.waktu != incoming_time
+        ):
             continue
-        old_description = " ".join((existing.deskripsi or "").split()).casefold()
-        if old_description and old_description not in incoming_description:
-            continue
-        existing.deskripsi = mutasi["deskripsi"]
-        existing.sumber_sheet = mutasi.get("sumber_sheet")
-        existing.fingerprint = fingerprint
+        old_description = normalize_mutasi_description(existing.deskripsi or "")
+        related_descriptions = (
+            not old_description
+            or not incoming_description
+            or old_description in incoming_description
+            or incoming_description in old_description
+        )
+        if existing.waktu is None and incoming_time is not None:
+            existing.waktu = incoming_time
+        if (
+            related_descriptions
+            and len(incoming_description) > len(old_description)
+        ):
+            existing.deskripsi = mutasi.get("deskripsi", "")
+            existing.sumber_sheet = mutasi.get("sumber_sheet") or existing.sumber_sheet
         return True
     return False
 
@@ -91,6 +335,88 @@ def _serialize_transaksi(transaksi: models.TransaksiBelanja) -> dict:
             and getattr(transaksi, "receipt_confirmed_at", None) is not None
         ),
     }
+
+
+def _transaction_balance_map(
+    db: Session,
+    transactions: list[models.TransaksiBelanja],
+) -> dict[int, dict]:
+    transaction_ids = [transaction.id for transaction in transactions]
+    if not transaction_ids:
+        return {}
+    links = db.query(
+        models.MutasiKasTransaksi.mutasi_kas_id,
+        models.MutasiKasTransaksi.transaksi_belanja_id,
+        models.MutasiKasTransaksi.jumlah_dialokasikan,
+        models.MutasiKas.jumlah,
+    ).join(
+        models.MutasiKas,
+        models.MutasiKas.id == models.MutasiKasTransaksi.mutasi_kas_id,
+    ).filter(
+        models.MutasiKasTransaksi.transaksi_belanja_id.in_(transaction_ids),
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).all()
+    link_counts = {}
+    mutation_ids = {row.mutasi_kas_id for row in links}
+    if mutation_ids:
+        link_counts = dict(db.query(
+            models.MutasiKasTransaksi.mutasi_kas_id,
+            func.count(models.MutasiKasTransaksi.transaksi_belanja_id),
+        ).filter(
+            models.MutasiKasTransaksi.mutasi_kas_id.in_(mutation_ids)
+        ).group_by(models.MutasiKasTransaksi.mutasi_kas_id).all())
+
+    links_by_transaction = {}
+    for link in links:
+        links_by_transaction.setdefault(link.transaksi_belanja_id, []).append(link)
+    debt_ids = {
+        transaction.hutang_id for transaction in transactions
+        if transaction.hutang_id is not None
+    }
+    debts = {}
+    if debt_ids:
+        debts = dict(db.query(
+            models.HutangSupplier.id,
+            models.HutangSupplier.sisa,
+        ).filter(models.HutangSupplier.id.in_(debt_ids)).all())
+
+    result = {}
+    for transaction in transactions:
+        total = max(Decimal(str(transaction.total or 0)), Decimal(0))
+        allocated = Decimal(0)
+        has_ambiguous_legacy_link = False
+        for link in links_by_transaction.get(transaction.id, []):
+            if link.jumlah_dialokasikan is not None:
+                allocated += Decimal(str(link.jumlah_dialokasikan))
+            elif link_counts.get(link.mutasi_kas_id) == 1:
+                allocated += Decimal(str(link.jumlah))
+            else:
+                has_ambiguous_legacy_link = True
+
+        remaining_from_links = max(total - allocated, Decimal(0))
+        remaining_from_debt = None
+        if transaction.hutang_id in debts:
+            remaining_from_debt = max(
+                Decimal(str(debts[transaction.hutang_id] or 0)),
+                Decimal(0),
+            )
+        if has_ambiguous_legacy_link:
+            remaining = min(total, remaining_from_debt) if remaining_from_debt is not None else None
+        elif remaining_from_debt is not None:
+            remaining = min(remaining_from_links, remaining_from_debt)
+        else:
+            remaining = remaining_from_links
+        result[transaction.id] = {
+            "jumlah_terbayar": (
+                float(max(total - remaining, Decimal(0)))
+                if remaining is not None else None
+            ),
+            "sisa_belum_dibayar": (
+                float(remaining) if remaining is not None else None
+            ),
+            "alokasi_perlu_diperiksa": has_ambiguous_legacy_link,
+        }
+    return result
 
 
 def _week_range(value: date) -> tuple[date, date]:
@@ -167,8 +493,10 @@ def _rank_po_candidates(
     purchase_orders: list[models.PurchaseOrder],
     db: Session,
     supplier_data_by_po=None,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
 ) -> list[dict]:
     candidates = []
+    recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
     for po in purchase_orders:
         supplier_data = (
             supplier_data_by_po.get(po.id)
@@ -186,8 +514,21 @@ def _rank_po_candidates(
             candidate = _serialize_po_supplier(
                 po, supplier_id, db, supplier_data=supplier_data
             )
-            candidate["kemiripan_supplier"] = _text_similarity(
-                candidate["supplier_nama"], mutasi.deskripsi
+            matching_aliases = [
+                alias for alias in (supplier_aliases or {}).get(recipient_alias, [])
+                if alias.supplier_id == supplier_id
+            ]
+            candidate["penerima_cocok"] = bool(matching_aliases)
+            candidate["alias_terkonfirmasi"] = any(
+                alias.is_locked or alias.confirmation_count >= 2
+                for alias in matching_aliases
+            )
+            candidate["alias_penerima"] = recipient_alias if matching_aliases else None
+            candidate["kemiripan_supplier"] = max(
+                100 if matching_aliases else 0,
+                _text_similarity(
+                    candidate["supplier_nama"], mutasi.deskripsi
+                ),
             )
             candidate["selisih_nominal"] = round(
                 candidate["total_estimasi"] - float(mutasi.jumlah), 2
@@ -230,10 +571,39 @@ def _reference_found(reference: list[str], description_tokens: list[str]) -> boo
     )
 
 
-def _candidate_signals(mutasi: models.MutasiKas, transaksi: models.TransaksiBelanja) -> dict:
+def _candidate_signals(
+    mutasi: models.MutasiKas,
+    transaksi: models.TransaksiBelanja,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
+    balance_by_transaction: dict[int, dict] | None = None,
+) -> dict:
     description = " ".join(_match_tokens(mutasi.deskripsi))
     supplier_name = transaksi.supplier.nama if transaksi.supplier else transaksi.supplier_nama or ""
     name_similarity = _text_similarity(supplier_name, description)
+    recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
+    alias_record = next(
+        (
+            alias for alias in (supplier_aliases or {}).get(recipient_alias, [])
+            if (
+                transaksi.supplier_id is not None
+                and alias.supplier_id == transaksi.supplier_id
+            ) or (
+                transaksi.supplier_id is None
+                and getattr(alias, "supplier", None) is not None
+                and _po_supplier_key(alias.supplier.nama)
+                == _po_supplier_key(supplier_name)
+            )
+        ),
+        None,
+    )
+    transaction_balance = (balance_by_transaction or {}).get(transaksi.id) or {
+        "jumlah_terbayar": 0.0,
+        "sisa_belum_dibayar": float(transaksi.total or 0),
+        "alokasi_perlu_diperiksa": False,
+    }
+    remaining_amount = transaction_balance["sisa_belum_dibayar"]
+    if remaining_amount is None:
+        remaining_amount = float(transaksi.total or 0)
 
     reference = _match_tokens(transaksi.nomor_transaksi or "")
     description_tokens = description.split()
@@ -340,10 +710,17 @@ def _candidate_signals(mutasi: models.MutasiKas, transaksi: models.TransaksiBela
 
     return {
         **_serialize_transaksi(transaksi),
+        **transaction_balance,
         "selisih_nominal": float(
-            Decimal(str(transaksi.total or 0)) - Decimal(str(mutasi.jumlah))
+            Decimal(str(remaining_amount)) - Decimal(str(mutasi.jumlah))
         ),
         "kemiripan_nama": name_similarity,
+        "penerima_cocok": alias_record is not None,
+        "alias_terkonfirmasi": bool(
+            alias_record
+            and (alias_record.is_locked or alias_record.confirmation_count >= 2)
+        ),
+        "alias_penerima": alias_record.alias if alias_record else None,
         "nomor_referensi_cocok": _reference_found(reference, description_tokens),
         "nomor_po_cocok": any(
             _reference_found(_match_tokens(po_number), description_tokens)
@@ -373,23 +750,39 @@ def _rank_candidates(
     mutasi: models.MutasiKas,
     transactions: list,
     limit: int = 20,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
+    balance_by_transaction: dict[int, dict] | None = None,
 ) -> list[dict]:
     ranked = [
-        (_candidate_signals(mutasi, item), item)
+        (
+            _candidate_signals(
+                mutasi,
+                item,
+                supplier_aliases,
+                balance_by_transaction,
+            ),
+            item,
+        )
         for item in transactions
         if _transaction_in_payment_window(mutasi, item)
         and not (
             getattr(item, "auto_po_id", None) is not None
             and getattr(item, "receipt_confirmed_at", None) is None
         )
+        and not (
+            balance_by_transaction is not None
+            and balance_by_transaction.get(item.id, {}).get("sisa_belum_dibayar") == 0
+        )
     ]
     ranked.sort(key=lambda pair: (
+        not pair[0]["alias_terkonfirmasi"],
+        not pair[0]["penerima_cocok"],
         not (pair[0]["nomor_referensi_cocok"] or pair[0]["nomor_po_cocok"]),
         not pair[0]["nomor_referensi_cocok"],
         -pair[0]["kemiripan_nama"],
         -pair[0]["kemiripan_item"],
         -pair[0]["kemiripan_lokasi_po"],
-        abs(Decimal(str(pair[1].total or 0)) - Decimal(str(mutasi.jumlah))),
+        abs(Decimal(str(pair[0]["selisih_nominal"]))),
         abs((pair[1].tanggal_belanja - mutasi.tanggal).days),
         pair[1].id,
     ))
@@ -398,6 +791,7 @@ def _rank_candidates(
 
 def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
     signal_keys = (
+        "penerima_cocok",
         "nomor_referensi_cocok",
         "nomor_po_cocok",
         "kemiripan_nama",
@@ -408,7 +802,8 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
         if not any(key in candidate for key in signal_keys):
             return True
         if (
-            candidate.get("nomor_referensi_cocok")
+            candidate.get("penerima_cocok")
+            or candidate.get("nomor_referensi_cocok")
             or candidate.get("nomor_po_cocok")
             or candidate.get("kemiripan_nama", 0) >= 65
             or candidate.get("kemiripan_item", 0) >= 70
@@ -418,6 +813,101 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
     return False
 
 
+def _exact_amount_combinations(
+    candidates: list[dict],
+    target: Decimal,
+    max_candidates: int = 12,
+    max_states: int = 1000,
+    max_results: int = 3,
+) -> list[list[int]]:
+    target_cents = int(target.quantize(Decimal("0.01")) * 100)
+    if target_cents <= 0:
+        return []
+    eligible = [
+        candidate for candidate in candidates
+        if candidate.get("sisa_belum_dibayar") is not None
+        and candidate.get("sisa_belum_dibayar") > 0
+        and not candidate.get("alokasi_perlu_diperiksa")
+        and (
+            candidate.get("penerima_cocok")
+            or candidate.get("nomor_referensi_cocok")
+            or candidate.get("nomor_po_cocok")
+            or candidate.get("kemiripan_nama", 0) >= 65
+            or candidate.get("kemiripan_item", 0) >= 70
+            or candidate.get("kemiripan_lokasi_po", 0) >= 85
+        )
+    ][:max_candidates]
+    states: dict[int, list[list[int]]] = {0: [[]]}
+    exact_combinations = []
+    for candidate in eligible:
+        amount = Decimal(str(candidate["sisa_belum_dibayar"]))
+        cents = int(amount.quantize(Decimal("0.01")) * 100)
+        if cents <= 0 or cents > target_cents:
+            continue
+        for subtotal, combinations in list(states.items()):
+            new_total = subtotal + cents
+            if new_total > target_cents:
+                continue
+            new_combinations = [
+                combination + [candidate["id"]]
+                for combination in combinations
+            ]
+            if new_total == target_cents:
+                exact_combinations.extend(new_combinations)
+                exact_combinations = exact_combinations[:max_results]
+            else:
+                existing = states.setdefault(new_total, [])
+                for combination in new_combinations:
+                    if len(existing) < max_results:
+                        existing.append(combination)
+        if len(states) > max_states:
+            retained_totals = sorted(
+                (subtotal for subtotal in states if subtotal != 0),
+                key=lambda subtotal: target_cents - subtotal,
+            )[:max_states - 1]
+            states = {0: states[0]}
+            states.update({
+                subtotal: states[subtotal]
+                for subtotal in retained_totals
+            })
+        if len(exact_combinations) >= max_results:
+            break
+    unique = []
+    seen = set()
+    for combination in exact_combinations:
+        key = tuple(combination)
+        if key not in seen:
+            seen.add(key)
+            unique.append(combination)
+    return unique
+
+
+def _exact_po_supplier_combinations(
+    candidates: list[dict],
+    target: Decimal,
+) -> list[list[dict]]:
+    grouped = {}
+    for candidate in candidates:
+        grouped.setdefault(candidate["supplier_id"], []).append(candidate)
+    results = []
+    for supplier_candidates in grouped.values():
+        mapped = [
+            {
+                "id": index,
+                "sisa_belum_dibayar": candidate["total_estimasi"],
+                "penerima_cocok": candidate.get("penerima_cocok"),
+                "kemiripan_nama": candidate.get("kemiripan_supplier", 0),
+            }
+            for index, candidate in enumerate(supplier_candidates)
+        ]
+        combinations = _exact_amount_combinations(mapped, target)
+        for combination in combinations:
+            results.append([supplier_candidates[index] for index in combination])
+            if len(results) >= 3:
+                return results
+    return results
+
+
 def _serialize_mutasi(
     mutasi: models.MutasiKas,
     transaksi_map: dict,
@@ -425,12 +915,21 @@ def _serialize_mutasi(
     linked_transactions: list | None = None,
     linked_pos: list | None = None,
     po_candidates: list | None = None,
+    linked_allocations: dict | None = None,
+    balance_by_transaction: dict | None = None,
+    classification_rules: list | None = None,
 ) -> dict:
     if linked_transactions is None:
         legacy_transaction = transaksi_map.get(mutasi.transaksi_belanja_id)
         linked_transactions = [legacy_transaction] if legacy_transaction else []
     linked_pos = linked_pos or []
     po_candidates = po_candidates or []
+    po_combinations = (
+        _exact_po_supplier_combinations(po_candidates, Decimal(str(mutasi.jumlah)))
+        if po_candidates else []
+    )
+    non_purchase_category = getattr(mutasi, "non_pembelian_kategori", None)
+    non_purchase_note = getattr(mutasi, "non_pembelian_catatan", None)
     if mutasi.jenis == "kredit":
         status_pencocokan = "arus_masuk"
     elif linked_transactions or linked_pos or mutasi.transaksi_belanja_id is not None:
@@ -441,11 +940,95 @@ def _serialize_mutasi(
             if _has_relevant_transaction_candidate(candidates) or po_candidates
             else "tidak_cocok"
         )
-    serialized_transactions = [
-        _serialize_transaksi(transaksi)
-        for transaksi in linked_transactions
-        if transaksi is not None
+    linked_allocations = linked_allocations or {}
+    serialized_transactions = []
+    for transaksi in linked_transactions:
+        if transaksi is None:
+            continue
+        serialized = _serialize_transaksi(transaksi)
+        serialized.update((balance_by_transaction or {}).get(transaksi.id, {}))
+        amount, note = linked_allocations.get((mutasi.id, transaksi.id), (None, None))
+        serialized["jumlah_dialokasikan"] = float(amount) if amount is not None else None
+        serialized["catatan_selisih"] = note
+        serialized_transactions.append(serialized)
+
+    exact_combinations = _exact_amount_combinations(
+        candidates,
+        Decimal(str(mutasi.jumlah)),
+    ) if mutasi.jenis == "debit" and not serialized_transactions and not linked_pos else []
+    if mutasi.jenis == "kredit":
+        status_final = "arus_masuk"
+        follow_up_reason = None
+    elif linked_transactions or linked_pos or mutasi.transaksi_belanja_id is not None:
+        status_final = "cocok_blj" if linked_transactions else "cocok_po"
+        follow_up_reason = None
+    elif non_purchase_category:
+        status_final = "non_pembelian"
+        follow_up_reason = None
+    else:
+        status_final = "perlu_tindak_lanjut"
+        exact_amount_candidates = [
+            item for item in candidates
+            if item.get("sisa_belum_dibayar") is not None
+            and Decimal(str(item["sisa_belum_dibayar"])).quantize(Decimal("0.01"))
+            == Decimal(str(mutasi.jumlah)).quantize(Decimal("0.01"))
+            and (
+                item.get("penerima_cocok")
+                or item.get("kemiripan_nama", 0) >= 65
+                or item.get("nomor_referensi_cocok")
+                or item.get("nomor_po_cocok")
+            )
+        ]
+        if any(item.get("alokasi_perlu_diperiksa") for item in candidates):
+            follow_up_reason = (
+                "Riwayat alokasi pembayaran BLJ lama belum lengkap; periksa manual sebelum mencocokkan."
+            )
+        elif len(exact_combinations) > 1 or len(exact_amount_candidates) > 1:
+            follow_up_reason = (
+                "Ada beberapa pilihan BLJ/kombinasi dengan nominal pas; pastikan supplier dan referensi sebelum memilih."
+            )
+        elif exact_amount_candidates or exact_combinations:
+            follow_up_reason = (
+                "Ada BLJ dengan nominal pas; periksa supplier dan referensi lalu cocokkan."
+            )
+        elif po_candidates:
+            follow_up_reason = (
+                "Ada beberapa kombinasi estimasi PO dengan nominal pas; pastikan supplier dan nota."
+                if len(po_combinations) > 1
+                else (
+                    "Ada kombinasi estimasi PO dengan nominal pas; pastikan supplier dan nota."
+                    if po_combinations else
+                    "BLJ aktual belum tersedia; tinjau PO minggu ini per supplier."
+                )
+            )
+        elif candidates:
+            follow_up_reason = (
+                "Ada BLJ dalam rentang tanggal; periksa supplier, nominal, dan sisa hutang."
+            )
+        else:
+            follow_up_reason = (
+                "Tidak ada kandidat BLJ atau PO; periksa nota/PO atau klasifikasikan arus non-pembelian."
+            )
+
+    normalized_description = normalize_mutasi_description(mutasi.deskripsi or "")
+    matching_rules = [
+        rule for rule in (classification_rules or [])
+        if rule.is_active
+        and rule.keyword_normalized
+        and rule.keyword_normalized in normalized_description
     ]
+    matching_rules.sort(key=lambda rule: len(rule.keyword_normalized), reverse=True)
+    suggestion = None
+    if matching_rules:
+        strongest_length = len(matching_rules[0].keyword_normalized)
+        strongest_rules = [
+            rule for rule in matching_rules
+            if len(rule.keyword_normalized) == strongest_length
+        ]
+        if len({rule.kategori for rule in strongest_rules}) == 1:
+            rule = strongest_rules[0]
+            suggestion = {"kategori": rule.kategori, "keyword": rule.keyword}
+
     return {
         "id": mutasi.id,
         "tanggal": mutasi.tanggal.isoformat(),
@@ -456,12 +1039,217 @@ def _serialize_mutasi(
         "saldo": float(mutasi.saldo) if mutasi.saldo is not None else None,
         "sumber_sheet": mutasi.sumber_sheet,
         "status_pencocokan": status_pencocokan,
+        "status_final": status_final,
+        "status_final_label": {
+            "cocok_blj": "Cocok dengan BLJ",
+            "cocok_po": "Cocok dengan PO",
+            "non_pembelian": "Non-pembelian",
+            "perlu_tindak_lanjut": "Perlu tindak lanjut",
+            "arus_masuk": "Arus kas masuk",
+        }[status_final],
+        "alasan_tindak_lanjut": follow_up_reason,
+        "non_pembelian_kategori": non_purchase_category,
+        "non_pembelian_label": CLASSIFICATION_CATEGORIES.get(
+            non_purchase_category
+        ),
+        "non_pembelian_catatan": non_purchase_note,
+        "saran_klasifikasi": suggestion,
+        "kombinasi_nominal_pas": exact_combinations,
         "transaksi_belanja": serialized_transactions[0] if serialized_transactions else None,
         "transaksi_belanja_list": serialized_transactions,
         "po_list": linked_pos,
         "po_kandidat": po_candidates,
+        "kombinasi_po_nominal_pas": [
+            [
+                {"po_id": po["po_id"], "supplier_id": po["supplier_id"]}
+                for po in combination
+            ]
+            for combination in po_combinations
+        ],
         "kandidat": candidates,
     }
+
+
+def _write_audit(
+    db: Session,
+    mutasi: models.MutasiKas,
+    action: str,
+    source: str,
+    actor_id: int | None,
+    details: dict | None = None,
+) -> None:
+    db.add(models.MutasiKasAuditLog(
+        mutasi_kas_id=mutasi.id,
+        mutasi_fingerprint=mutasi.fingerprint,
+        action=action,
+        source=source,
+        actor_id=actor_id,
+        jumlah=mutasi.jumlah,
+        details=json.dumps(details or {}, ensure_ascii=True, default=str),
+    ))
+
+
+def _serialize_audit_log(entry: models.MutasiKasAuditLog) -> dict:
+    try:
+        details = json.loads(entry.details or "{}")
+    except json.JSONDecodeError:
+        details = {"raw": entry.details}
+    return {
+        "id": entry.id,
+        "mutasi_kas_id": entry.mutasi_kas_id,
+        "mutasi_fingerprint": entry.mutasi_fingerprint,
+        "action": entry.action,
+        "source": entry.source,
+        "actor_id": entry.actor_id,
+        "actor_name": entry.actor.nama if entry.actor else None,
+        "jumlah": float(entry.jumlah) if entry.jumlah is not None else None,
+        "details": details,
+        "created_at": entry.created_at.isoformat() if entry.created_at else None,
+    }
+
+
+def _classification_keyword(value: str) -> tuple[str, str]:
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="Kata kunci aturan tidak valid.")
+    keyword = " ".join(value.split()).strip()
+    normalized = normalize_mutasi_description(keyword)
+    if len(normalized) < 3:
+        raise HTTPException(
+            status_code=422,
+            detail="Kata kunci aturan minimal harus terdiri dari 3 karakter.",
+        )
+    return keyword, normalized
+
+
+@router.get("/classification-categories")
+def list_classification_categories(
+    _: models.User = Depends(auth.require_finance),
+):
+    return [
+        {"value": value, "label": label}
+        for value, label in CLASSIFICATION_CATEGORIES.items()
+    ]
+
+
+@router.get("/classification-rules")
+def list_classification_rules(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    rules = db.query(models.MutasiKasClassificationRule).order_by(
+        models.MutasiKasClassificationRule.keyword_normalized
+    ).all()
+    return [
+        {
+            "id": rule.id,
+            "keyword": rule.keyword,
+            "kategori": rule.kategori,
+            "is_active": rule.is_active,
+        }
+        for rule in rules
+    ]
+
+
+@router.post("/classification-rules")
+def create_classification_rule(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    try:
+        keyword, normalized = _classification_keyword(payload.get("keyword", ""))
+    except HTTPException:
+        raise
+    kategori = payload.get("kategori")
+    if not isinstance(kategori, str) or kategori not in CLASSIFICATION_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Kategori klasifikasi tidak valid.")
+    rule = models.MutasiKasClassificationRule(
+        keyword=keyword,
+        keyword_normalized=normalized,
+        kategori=kategori,
+        is_active=True,
+        created_by=current_user.id,
+    )
+    db.add(rule)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Aturan dengan kata kunci tersebut sudah ada.",
+        ) from error
+    db.refresh(rule)
+    return {"id": rule.id, "keyword": rule.keyword, "kategori": rule.kategori, "is_active": rule.is_active}
+
+
+@router.put("/classification-rules/{rule_id}")
+def update_classification_rule(
+    rule_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    rule = db.get(models.MutasiKasClassificationRule, rule_id)
+    if not rule:
+        raise HTTPException(status_code=404, detail="Aturan klasifikasi tidak ditemukan.")
+    if "keyword" in payload:
+        rule.keyword, rule.keyword_normalized = _classification_keyword(payload["keyword"])
+    if "kategori" in payload:
+        if (
+            not isinstance(payload["kategori"], str)
+            or payload["kategori"] not in CLASSIFICATION_CATEGORIES
+        ):
+            raise HTTPException(status_code=422, detail="Kategori klasifikasi tidak valid.")
+        rule.kategori = payload["kategori"]
+    if "is_active" in payload:
+        if not isinstance(payload["is_active"], bool):
+            raise HTTPException(status_code=422, detail="Status aturan tidak valid.")
+        rule.is_active = payload["is_active"]
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Aturan dengan kata kunci tersebut sudah ada.",
+        ) from error
+    return {"id": rule.id, "keyword": rule.keyword, "kategori": rule.kategori, "is_active": rule.is_active}
+
+
+@router.delete("/classification-rules/{rule_id}")
+def delete_classification_rule(
+    rule_id: int,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    rule = db.get(models.MutasiKasClassificationRule, rule_id)
+    if not rule:
+        raise HTTPException(status_code=404, detail="Aturan klasifikasi tidak ditemukan.")
+    db.delete(rule)
+    db.commit()
+    return {"message": "Aturan klasifikasi dihapus."}
+
+
+@router.get("/audit")
+def list_reconciliation_audit(
+    mutasi_id: int | None = None,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=422, detail="Batas audit harus antara 1 dan 500.")
+    query = db.query(models.MutasiKasAuditLog)
+    if mutasi_id is not None:
+        query = query.filter(models.MutasiKasAuditLog.mutasi_kas_id == mutasi_id)
+    entries = query.options(
+        joinedload(models.MutasiKasAuditLog.actor)
+    ).order_by(
+        models.MutasiKasAuditLog.created_at.desc(),
+        models.MutasiKasAuditLog.id.desc(),
+    ).limit(limit).all()
+    return [_serialize_audit_log(entry) for entry in entries]
 
 
 def _supplier_key(transaksi: models.TransaksiBelanja) -> str:
@@ -472,7 +1260,11 @@ def _supplier_key(transaksi: models.TransaksiBelanja) -> str:
     return " ".join(_match_tokens(supplier_name or ""))
 
 
-def _auto_match_pairs(unmatched: list, transactions: list) -> list[tuple]:
+def _auto_match_pairs(
+    unmatched: list,
+    transactions: list,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
+) -> list[tuple]:
     transactions_by_key = {}
     for transaksi in transactions:
         supplier_key = _supplier_key(transaksi)
@@ -484,10 +1276,32 @@ def _auto_match_pairs(unmatched: list, transactions: list) -> list[tuple]:
     mutasis_by_key = {}
     for mutasi in unmatched:
         description_tokens = _match_tokens(mutasi.deskripsi)
+        recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
+        confirmed_aliases = [
+            alias
+            for alias in (supplier_aliases or {}).get(recipient_alias, [])
+            if alias.is_locked or alias.confirmation_count >= 2
+        ]
         matching_keys = [
             key for key in transactions_by_key
             if key[0] == Decimal(str(mutasi.jumlah))
-            and _reference_found(key[1].split(), description_tokens)
+            and (
+                _reference_found(key[1].split(), description_tokens)
+                or any(
+                    any(
+                        (
+                            transaction.supplier_id == alias.supplier_id
+                            if transaction.supplier_id is not None
+                            else getattr(alias, "supplier", None) is not None
+                            and _po_supplier_key(
+                                transaction.supplier_nama or ""
+                            ) == _po_supplier_key(alias.supplier.nama)
+                        )
+                        for alias in confirmed_aliases
+                    )
+                    for transaction in transactions_by_key[key]
+                )
+            )
         ]
         if len(matching_keys) == 1:
             mutasis_by_key.setdefault(matching_keys[0], []).append(mutasi)
@@ -523,6 +1337,8 @@ def _auto_match_unambiguous(db: Session) -> int:
     unmatched_query = db.query(models.MutasiKas).filter(
         models.MutasiKas.jenis == "debit",
         models.MutasiKas.transaksi_belanja_id.is_(None),
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.non_pembelian_kategori.is_(None),
     )
     if matched_mutasi_ids:
         unmatched_query = unmatched_query.filter(
@@ -557,12 +1373,28 @@ def _auto_match_unambiguous(db: Session) -> int:
             ~models.TransaksiBelanja.id.in_(used_ids)
         )
 
-    pairs = _auto_match_pairs(unmatched, transaction_query.all())
+    pairs = _auto_match_pairs(
+        unmatched,
+        transaction_query.all(),
+        supplier_aliases=_supplier_aliases_by_name(db),
+    )
     for mutasi, transaksi in pairs:
         db.add(models.MutasiKasTransaksi(
             mutasi_kas_id=mutasi.id,
             transaksi_belanja_id=transaksi.id,
+            jumlah_dialokasikan=Decimal(str(mutasi.jumlah)),
         ))
+        _write_audit(
+            db,
+            mutasi,
+            "match_blj",
+            "automatic",
+            None,
+            {
+                "transaksi_ids": [transaksi.id],
+                "alokasi": {str(transaksi.id): str(mutasi.jumlah)},
+            },
+        )
     return len(pairs)
 
 
@@ -586,7 +1418,12 @@ async def import_mutasi(
         raise HTTPException(status_code=400, detail="File mutasi kosong.")
 
     try:
-        mutasis = parse_mutasi_pdf(content) if extension == "pdf" else parse_mutasi_xlsx(content)
+        parse_report = (
+            parse_mutasi_pdf(content, include_report=True)
+            if extension == "pdf"
+            else parse_mutasi_xlsx(content, include_report=True)
+        )
+        mutasis = parse_report["mutasi"]
     except (ValueError, OSError, BadZipFile, InvalidFileException) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -594,23 +1431,34 @@ async def import_mutasi(
     existing = {
         fingerprint
         for (fingerprint,) in db.query(models.MutasiKas.fingerprint)
+        .filter(models.MutasiKas.duplicate_of_id.is_(None))
         .filter(models.MutasiKas.fingerprint.in_(fingerprints))
         .all()
     }
     imported_fingerprints = set()
     imported = 0
+    already_imported = 0
+    imported_totals = {"debit": Decimal(0), "kredit": Decimal(0)}
 
     for mutasi in mutasis:
         fingerprint = _fingerprint(mutasi)
-        if fingerprint in existing or fingerprint in imported_fingerprints:
+        if fingerprint in imported_fingerprints:
+            already_imported += 1
             continue
         if _update_existing_mutasi_description(db, mutasi, fingerprint):
             existing.add(fingerprint)
             imported_fingerprints.add(fingerprint)
+            already_imported += 1
+            continue
+        if fingerprint in existing:
+            imported_fingerprints.add(fingerprint)
+            already_imported += 1
             continue
         db.add(models.MutasiKas(**mutasi, fingerprint=fingerprint))
         imported_fingerprints.add(fingerprint)
+        existing.add(fingerprint)
         imported += 1
+        imported_totals[mutasi.get("jenis", "debit")] += Decimal(str(mutasi["jumlah"]))
 
     try:
         db.flush()
@@ -624,9 +1472,17 @@ async def import_mutasi(
         ) from error
 
     return {
-        "total_mutasi": len(mutasis),
+        "total_mutasi": parse_report["baris_terbaca"],
+        "baris_digabung": parse_report["baris_digabung"],
         "diimpor": imported,
-        "duplikat": len(mutasis) - imported,
+        "sudah_pernah_diimpor": already_imported,
+        "duplikat": parse_report["baris_digabung"] + already_imported,
+        "duplikat_dilewati": already_imported,
+        "total_debit": float(parse_report["total_debit"]),
+        "total_kredit": float(parse_report["total_kredit"]),
+        "debit_baru": float(imported_totals["debit"]),
+        "kredit_baru": float(imported_totals["kredit"]),
+        "peringatan_integritas": parse_report["peringatan_integritas"],
         "cocok_otomatis": cocok_otomatis,
     }
 
@@ -649,6 +1505,7 @@ def ringkasan_arus_kas(
     _: models.User = Depends(auth.require_finance),
 ):
     query = db.query(models.MutasiKas)
+    query = query.filter(models.MutasiKas.duplicate_of_id.is_(None))
     if tanggal_mulai:
         query = query.filter(models.MutasiKas.tanggal >= tanggal_mulai)
     if tanggal_selesai:
@@ -680,6 +1537,8 @@ def ringkasan_arus_kas(
             "jumlah_kredit": 0,
             "debit_belum_cocok": Decimal(0),
             "jumlah_belum_cocok": 0,
+            "debit_non_pembelian": Decimal(0),
+            "jumlah_non_pembelian": 0,
             "saldo_akhir": None,
         })
         if mutasi.jenis == "kredit":
@@ -688,7 +1547,10 @@ def ringkasan_arus_kas(
         else:
             row["debit"] += Decimal(str(mutasi.jumlah))
             row["jumlah_debit"] += 1
-            if (
+            if mutasi.non_pembelian_kategori:
+                row["debit_non_pembelian"] += Decimal(str(mutasi.jumlah))
+                row["jumlah_non_pembelian"] += 1
+            elif (
                 mutasi.transaksi_belanja_id is None
                 and mutasi.id not in matched_mutasi_ids
             ):
@@ -710,6 +1572,7 @@ def ringkasan_arus_kas(
             "kredit": float(row["kredit"]),
             "arus_bersih": float(arus_bersih),
             "debit_belum_cocok": float(row["debit_belum_cocok"]),
+            "debit_non_pembelian": float(row["debit_non_pembelian"]),
             "saldo_awal": float(saldo_awal) if saldo_awal is not None else None,
             "saldo_akhir": float(row["saldo_akhir"]) if row["saldo_akhir"] is not None else None,
         })
@@ -724,10 +1587,14 @@ def list_mutasi(
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_finance),
 ):
-    if status not in (None, "cocok", "belum_cocok", "tidak_cocok", "arus_masuk"):
+    if status not in (
+        None, "cocok", "belum_cocok", "tidak_cocok", "arus_masuk",
+        "non_pembelian", "perlu_tindak_lanjut",
+    ):
         raise HTTPException(status_code=400, detail="Filter status tidak valid.")
 
     query = db.query(models.MutasiKas)
+    query = query.filter(models.MutasiKas.duplicate_of_id.is_(None))
     if tanggal_mulai:
         query = query.filter(models.MutasiKas.tanggal >= tanggal_mulai)
     if tanggal_selesai:
@@ -749,9 +1616,12 @@ def list_mutasi(
         query = query.filter(is_matched)
     elif status == "arus_masuk":
         query = query.filter(models.MutasiKas.jenis == "kredit")
+    elif status == "non_pembelian":
+        query = query.filter(models.MutasiKas.non_pembelian_kategori.isnot(None))
     elif status in ("belum_cocok", "tidak_cocok"):
         query = query.filter(models.MutasiKas.jenis == "debit")
         query = query.filter(~is_matched)
+        query = query.filter(models.MutasiKas.non_pembelian_kategori.is_(None))
     mutasis = query.order_by(models.MutasiKas.tanggal.desc(), models.MutasiKas.id.desc()).all()
 
     if not mutasis:
@@ -759,20 +1629,28 @@ def list_mutasi(
 
     mutasi_ids = [mutasi.id for mutasi in mutasis]
     linked_transactions = {}
+    linked_allocations = {}
     transaction_ids = set()
-    for mutasi_id, transaksi_id in db.query(
+    for mutasi_id, transaksi_id, amount, note in db.query(
         models.MutasiKasTransaksi.mutasi_kas_id,
         models.MutasiKasTransaksi.transaksi_belanja_id,
+        models.MutasiKasTransaksi.jumlah_dialokasikan,
+        models.MutasiKasTransaksi.catatan_selisih,
     ).filter(
         models.MutasiKasTransaksi.mutasi_kas_id.in_(mutasi_ids)
     ).all():
         linked_transactions.setdefault(mutasi_id, []).append(transaksi_id)
         transaction_ids.add(transaksi_id)
+        linked_allocations[(mutasi_id, transaksi_id)] = (amount, note)
     for mutasi in mutasis:
         if mutasi.transaksi_belanja_id is not None:
             transaction_ids.add(mutasi.transaksi_belanja_id)
             if not linked_transactions.get(mutasi.id):
                 linked_transactions[mutasi.id] = [mutasi.transaksi_belanja_id]
+                linked_allocations[(mutasi.id, mutasi.transaksi_belanja_id)] = (
+                    mutasi.jumlah,
+                    None,
+                )
 
     linked_po_rows = db.query(
         models.MutasiKasPO.mutasi_kas_id,
@@ -785,7 +1663,11 @@ def list_mutasi(
 
     candidate_mutasis = [
         mutasi for mutasi in mutasis
-        if mutasi.jenis == "debit" and not linked_transactions.get(mutasi.id)
+        if (
+            mutasi.jenis == "debit"
+            and not mutasi.non_pembelian_kategori
+            and not linked_transactions.get(mutasi.id)
+        )
     ]
     candidate_transaction_ids = set()
     if candidate_mutasis:
@@ -820,6 +1702,7 @@ def list_mutasi(
         .joinedload(models.PODetail.item),
     ).all()
     transaction_map = {transaction.id: transaction for transaction in all_transactions}
+    balance_by_transaction = _transaction_balance_map(db, all_transactions)
     linked_transactions = {
         mutasi_id: [
             transaction_map[transaction_id]
@@ -886,14 +1769,30 @@ def list_mutasi(
                 )
             )
 
+    supplier_aliases = _supplier_aliases_by_name(db)
+    classification_rules = db.query(
+        models.MutasiKasClassificationRule
+    ).filter(
+        models.MutasiKasClassificationRule.is_active.is_(True)
+    ).all()
     result = []
     for mutasi in mutasis:
         candidates = []
-        if mutasi.jenis == "debit" and not linked_transactions.get(mutasi.id):
-            candidates = _rank_candidates(mutasi, all_transactions)
+        if (
+            mutasi.jenis == "debit"
+            and not mutasi.non_pembelian_kategori
+            and not linked_transactions.get(mutasi.id)
+        ):
+            candidates = _rank_candidates(
+                mutasi,
+                all_transactions,
+                supplier_aliases=supplier_aliases,
+                balance_by_transaction=balance_by_transaction,
+            )
         po_candidates = []
         if (
             mutasi.jenis == "debit"
+            and not mutasi.non_pembelian_kategori
             and not linked_transactions.get(mutasi.id)
             and not linked_pos.get(mutasi.id)
             and not _has_relevant_transaction_candidate(candidates)
@@ -904,6 +1803,7 @@ def list_mutasi(
                 [po for po in purchase_orders if start <= po.tanggal_po <= end],
                 db,
                 supplier_data_by_po=supplier_data_by_po,
+                supplier_aliases=supplier_aliases,
             )
         relevant_transaction = _has_relevant_transaction_candidate(candidates)
         if status == "belum_cocok" and not (relevant_transaction or po_candidates):
@@ -917,9 +1817,204 @@ def list_mutasi(
             linked_transactions.get(mutasi.id, []),
             linked_pos.get(mutasi.id, []),
             po_candidates,
+            linked_allocations,
+            balance_by_transaction,
+            classification_rules,
         )
+        if status == "perlu_tindak_lanjut" and serialized["status_final"] != "perlu_tindak_lanjut":
+            continue
         result.append(serialized)
     return result
+
+
+def _classify_unmatched_mutation(
+    db: Session,
+    mutasi: models.MutasiKas,
+    category: str,
+    note: str,
+    current_user: models.User,
+    source: str = "manual",
+) -> None:
+    if not isinstance(category, str) or category not in CLASSIFICATION_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Kategori klasifikasi tidak valid.")
+    if mutasi.jenis != "debit":
+        raise HTTPException(status_code=400, detail="Arus kas masuk tidak diklasifikasikan sebagai belanja.")
+    if not note:
+        raise HTTPException(status_code=422, detail="Catatan klasifikasi wajib diisi.")
+    has_transaction_link = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
+        models.MutasiKasTransaksi.mutasi_kas_id == mutasi.id
+    ).first()
+    has_po_link = db.query(models.MutasiKasPO.mutasi_kas_id).filter(
+        models.MutasiKasPO.mutasi_kas_id == mutasi.id
+    ).first()
+    if mutasi.transaksi_belanja_id is not None or has_transaction_link or has_po_link:
+        raise HTTPException(
+            status_code=409,
+            detail="Mutasi sudah dicocokkan. Batalkan pencocokan sebelum mengklasifikasikannya.",
+        )
+    previous_category = mutasi.non_pembelian_kategori
+    mutasi.non_pembelian_kategori = category
+    mutasi.non_pembelian_catatan = note
+    mutasi.non_pembelian_oleh = current_user.id
+    mutasi.non_pembelian_pada = datetime.now(timezone.utc).replace(tzinfo=None)
+    _write_audit(
+        db,
+        mutasi,
+        "classify_non_purchase",
+        source,
+        current_user.id,
+        {
+            "kategori": category,
+            "catatan": note,
+            "kategori_sebelumnya": previous_category,
+        },
+    )
+
+
+@router.post("/{mutasi_id}/classify")
+def classify_non_purchase(
+    mutasi_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    category = payload.get("kategori")
+    note = str(payload.get("catatan") or "").strip()
+    _classify_unmatched_mutation(db, mutasi, category, note, current_user)
+    db.commit()
+    return {"message": "Mutasi diklasifikasikan sebagai non-pembelian."}
+
+
+@router.post("/classify-bulk")
+def classify_non_purchase_bulk(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    raw_ids = payload.get("mutasi_ids")
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 100:
+        raise HTTPException(status_code=422, detail="Pilih 1 sampai 100 mutasi untuk klasifikasi.")
+    try:
+        mutasi_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Daftar mutasi tidak valid.") from None
+    category = payload.get("kategori")
+    note = str(payload.get("catatan") or "").strip()
+    if not isinstance(category, str) or category not in CLASSIFICATION_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Kategori klasifikasi tidak valid.")
+    if not note:
+        raise HTTPException(status_code=422, detail="Catatan klasifikasi wajib diisi.")
+    mutations = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id.in_(mutasi_ids),
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).all()
+    if len(mutations) != len(mutasi_ids):
+        raise HTTPException(status_code=404, detail="Satu atau beberapa mutasi tidak ditemukan.")
+    try:
+        for mutasi in mutations:
+            _classify_unmatched_mutation(
+                db, mutasi, category, note, current_user, source="bulk"
+            )
+    except HTTPException:
+        db.rollback()
+        raise
+    db.commit()
+    return {"jumlah_diklasifikasikan": len(mutations)}
+
+
+@router.delete("/{mutasi_id}/classify")
+def clear_non_purchase_classification(
+    mutasi_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    if not mutasi.non_pembelian_kategori:
+        raise HTTPException(status_code=409, detail="Mutasi belum memiliki klasifikasi non-pembelian.")
+    _write_audit(
+        db,
+        mutasi,
+        "clear_non_purchase",
+        "manual",
+        current_user.id,
+        {
+            "kategori": mutasi.non_pembelian_kategori,
+            "catatan": mutasi.non_pembelian_catatan,
+        },
+    )
+    mutasi.non_pembelian_kategori = None
+    mutasi.non_pembelian_catatan = None
+    mutasi.non_pembelian_oleh = None
+    mutasi.non_pembelian_pada = None
+    db.commit()
+    return {"message": "Klasifikasi non-pembelian dihapus."}
+
+
+@router.get("/unmatched-transactions")
+def list_unmatched_transactions(
+    tanggal_mulai: date,
+    tanggal_selesai: date,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    if tanggal_selesai < tanggal_mulai:
+        raise HTTPException(status_code=422, detail="Rentang tanggal tidak valid.")
+    transactions = db.query(models.TransaksiBelanja).filter(
+        models.TransaksiBelanja.tanggal_belanja >= tanggal_mulai - timedelta(days=9),
+        models.TransaksiBelanja.tanggal_belanja < tanggal_selesai + timedelta(days=1),
+        or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+        ),
+    ).options(
+        joinedload(models.TransaksiBelanja.supplier),
+        selectinload(models.TransaksiBelanja.details)
+        .joinedload(models.TransaksiBelanjDetail.item),
+    ).all()
+    balances = _transaction_balance_map(db, transactions)
+    results = []
+    for transaction in transactions:
+        balance = balances[transaction.id]
+        remaining = balance["sisa_belum_dibayar"]
+        if remaining is None or remaining <= 0:
+            continue
+        results.append({
+            "id": transaction.id,
+            "nomor_transaksi": transaction.nomor_transaksi,
+            "tanggal_belanja": transaction.tanggal_belanja.isoformat(),
+            "supplier_nama": (
+                transaction.supplier.nama
+                if transaction.supplier else transaction.supplier_nama
+            ),
+            "total": float(transaction.total or 0),
+            "jumlah_terbayar": balance["jumlah_terbayar"],
+            "sisa_belum_dibayar": remaining,
+            "alokasi_perlu_diperiksa": balance["alokasi_perlu_diperiksa"],
+            "items": [
+                {
+                    "nama_item": detail.nama_item,
+                    "qty": float(detail.qty_beli or 0),
+                    "satuan": detail.satuan,
+                    "subtotal": float(detail.subtotal or 0),
+                }
+                for detail in transaction.details
+            ],
+        })
+    return sorted(
+        results,
+        key=lambda item: (-item["sisa_belum_dibayar"], item["tanggal_belanja"], item["id"]),
+    )
 
 
 @router.post("/{mutasi_id}/match-po")
@@ -950,12 +2045,18 @@ def cocokkan_mutasi_po(
         )
 
     mutasi = db.query(models.MutasiKas).filter(
-        models.MutasiKas.id == mutasi_id
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
     ).first()
     if not mutasi:
         raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
     if mutasi.jenis != "debit":
         raise HTTPException(status_code=400, detail="Arus kas masuk tidak dicocokkan dengan PO.")
+    if mutasi.non_pembelian_kategori:
+        raise HTTPException(
+            status_code=409,
+            detail="Mutasi sudah diklasifikasikan non-pembelian. Hapus klasifikasi sebelum mencocokkan.",
+        )
     if mutasi.transaksi_belanja_id is not None:
         raise HTTPException(status_code=409, detail="Mutasi ini sudah dicocokkan dengan transaksi belanja.")
     has_transaction_links = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
@@ -1015,7 +2116,11 @@ def cocokkan_mutasi_po(
             ):
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Transaksi estimasi supplier untuk PO {po.nomor_po} tidak tersedia atau sudah dikonfirmasi.",
+                    detail=(
+                        f"Transaksi estimasi supplier untuk PO {po.nomor_po} tidak tersedia "
+                        "atau sudah dikonfirmasi. Periksa transaksi BLJ aktual dan status nota "
+                        "PO sebelum mencoba lagi; transaksi yang sudah ada tidak dibuat ulang."
+                    ),
                 )
             debt = db.query(models.HutangSupplier).filter(
                 models.HutangSupplier.id == transaction.hutang_id
@@ -1079,6 +2184,7 @@ def cocokkan_mutasi_po(
             )
 
         remaining_payment = transfer_amount
+        transaction_allocations = {}
         for transaction, debt in zip(transactions, debts):
             if not debt:
                 continue
@@ -1088,6 +2194,7 @@ def cocokkan_mutasi_po(
             )
             if payment_amount <= 0:
                 continue
+            transaction_allocations[transaction.id] = payment_amount
             db.add(models.PembayaranHutang(
                 hutang_id=debt.id,
                 tanggal_bayar=mutasi.tanggal,
@@ -1121,9 +2228,32 @@ def cocokkan_mutasi_po(
             models.MutasiKasTransaksi(
                 mutasi_kas_id=mutasi.id,
                 transaksi_belanja_id=transaction.id,
+                jumlah_dialokasikan=transaction_allocations.get(transaction.id),
             )
             for transaction in transactions
+            if transaction_allocations.get(transaction.id, Decimal(0)) > 0
         ])
+        _write_audit(
+            db,
+            mutasi,
+            "match_po",
+            "manual",
+            current_user.id,
+            {
+                "po_supplier": [
+                    {"po_id": po_id, "supplier_id": supplier_id}
+                    for po_id, supplier_id in selections
+                ],
+                "transaksi_ids": [transaction.id for transaction in transactions],
+                "jumlah_dibayar": str(transfer_amount),
+            },
+        )
+        _learn_supplier_alias(
+            db,
+            mutasi.deskripsi,
+            next(iter({supplier_id for _, supplier_id in selections})),
+            current_user.id,
+        )
         db.commit()
     except HTTPException:
         db.rollback()
@@ -1156,7 +2286,8 @@ def cari_kandidat_transaksi(
     _: models.User = Depends(auth.require_finance),
 ):
     mutasi = db.query(models.MutasiKas).filter(
-        models.MutasiKas.id == mutasi_id
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
     ).first()
     if not mutasi:
         raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
@@ -1194,7 +2325,14 @@ def cari_kandidat_transaksi(
         .joinedload(models.BelanjaPOAlokasi.po_detail)
         .joinedload(models.PODetail.item),
     ).all()
-    return _rank_candidates(mutasi, transactions, limit=50)
+    balance_by_transaction = _transaction_balance_map(db, transactions)
+    return _rank_candidates(
+        mutasi,
+        transactions,
+        limit=50,
+        supplier_aliases=_supplier_aliases_by_name(db),
+        balance_by_transaction=balance_by_transaction,
+    )
 
 
 @router.post("/{mutasi_id}/match")
@@ -1202,10 +2340,25 @@ def cocokkan_mutasi(
     mutasi_id: int,
     payload: dict,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_finance),
+    current_user: models.User = Depends(auth.require_finance),
 ):
+    raw_allocations = payload.get("alokasi_transaksi")
     raw_ids = payload.get("transaksi_belanja_ids")
-    if raw_ids is None and payload.get("transaksi_belanja_id") is not None:
+    allocations = {}
+    if raw_allocations is not None:
+        if not isinstance(raw_allocations, list) or not raw_allocations:
+            raise HTTPException(status_code=422, detail="Isi alokasi nominal untuk setiap BLJ.") from None
+        try:
+            for item in raw_allocations:
+                transaction_id = int(item["transaksi_belanja_id"])
+                amount = Decimal(str(item["jumlah_dialokasikan"]))
+                if transaction_id in allocations:
+                    raise ValueError
+                allocations[transaction_id] = amount.quantize(Decimal("0.01"))
+            raw_ids = list(allocations)
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise HTTPException(status_code=422, detail="Alokasi transaksi tidak valid.") from None
+    elif raw_ids is None and payload.get("transaksi_belanja_id") is not None:
         raw_ids = [payload["transaksi_belanja_id"]]
     if not isinstance(raw_ids, list) or not raw_ids:
         raise HTTPException(status_code=422, detail="Pilih transaksi belanja yang akan dicocokkan.") from None
@@ -1214,7 +2367,10 @@ def cocokkan_mutasi(
     except (TypeError, ValueError):
         raise HTTPException(status_code=422, detail="Pilihan transaksi belanja tidak valid.") from None
 
-    mutasi = db.query(models.MutasiKas).filter(models.MutasiKas.id == mutasi_id).first()
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
     if not mutasi:
         raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
     has_existing_links = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
@@ -1227,6 +2383,11 @@ def cocokkan_mutasi(
         raise HTTPException(status_code=409, detail="Mutasi ini sudah dicocokkan.")
     if mutasi.jenis != "debit":
         raise HTTPException(status_code=400, detail="Arus kas masuk tidak dicocokkan dengan belanja.")
+    if mutasi.non_pembelian_kategori:
+        raise HTTPException(
+            status_code=409,
+            detail="Mutasi sudah diklasifikasikan non-pembelian. Hapus klasifikasi sebelum mencocokkan.",
+        )
 
     transactions = (
         db.query(models.TransaksiBelanja)
@@ -1236,6 +2397,15 @@ def cocokkan_mutasi(
     )
     if len(transactions) != len(transaksi_ids):
         raise HTTPException(status_code=404, detail="Satu atau beberapa transaksi belanja tidak ditemukan.")
+    if any(
+        transaction.auto_po_id is not None
+        and transaction.receipt_confirmed_at is None
+        for transaction in transactions
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Transaksi estimasi PO belum dikonfirmasi. Gunakan jalur persetujuan PO.",
+        )
     for transaksi in transactions:
         if not _transaction_in_payment_window(mutasi, transaksi):
             raise HTTPException(
@@ -1243,13 +2413,107 @@ def cocokkan_mutasi(
                 detail="Tanggal belanja harus berada dalam 9 hari sebelum tanggal pembayaran.",
             )
 
+    if not allocations:
+        if len(transactions) == 1:
+            allocations[transactions[0].id] = Decimal(str(mutasi.jumlah)).quantize(Decimal("0.01"))
+        else:
+            totals = {
+                transaction.id: Decimal(str(transaction.total or 0)).quantize(Decimal("0.01"))
+                for transaction in transactions
+            }
+            if sum(totals.values(), Decimal(0)) != Decimal(str(mutasi.jumlah)):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Isi nominal alokasi untuk setiap BLJ pada transfer gabungan.",
+                )
+            allocations = totals
+
+    if set(allocations) != set(transaksi_ids) or any(
+        amount <= 0 for amount in allocations.values()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Setiap BLJ harus memiliki alokasi positif dan unik.",
+        )
+    allocated_total = sum(allocations.values(), Decimal(0))
+    transfer_amount = Decimal(str(mutasi.jumlah)).quantize(Decimal("0.01"))
+    if allocated_total > transfer_amount:
+        raise HTTPException(
+            status_code=400,
+            detail="Total alokasi BLJ tidak boleh melebihi nominal mutasi.",
+        )
+
+    balance_by_transaction = _transaction_balance_map(db, transactions)
+    for transaction in transactions:
+        balance = balance_by_transaction[transaction.id]
+        remaining = balance["sisa_belum_dibayar"]
+        if remaining is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Sisa pembayaran {transaction.nomor_transaksi} belum dapat dihitung "
+                    "karena tautan mutasi lama belum memiliki alokasi. Periksa riwayat pembayaran."
+                ),
+            )
+        if allocations[transaction.id] > Decimal(str(remaining)):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Alokasi untuk {transaction.nomor_transaksi} melebihi sisa belum dibayar "
+                    f"{remaining:.2f}."
+                ),
+            )
+
+    selected_total = sum(
+        (
+            Decimal(str(balance_by_transaction[transaction.id]["sisa_belum_dibayar"]))
+            for transaction in transactions
+        ),
+        Decimal(0),
+    )
+    amount_difference = max(
+        abs(transfer_amount - selected_total),
+        transfer_amount - allocated_total,
+    )
+    note = str(payload.get("catatan_selisih") or "").strip()
+    if amount_difference > MATCH_NOTE_THRESHOLD and not note:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Selisih lebih dari Rp10.000 wajib disertai catatan alasan sebelum pencocokan."
+            ),
+        )
+
+    _learn_supplier_alias_for_transactions(
+        db,
+        mutasi.deskripsi,
+        transactions,
+        current_user.id,
+    )
     db.add_all([
         models.MutasiKasTransaksi(
             mutasi_kas_id=mutasi.id,
             transaksi_belanja_id=transaksi.id,
+            jumlah_dialokasikan=allocations[transaksi.id],
+            catatan_selisih=note or None,
         )
         for transaksi in transactions
     ])
+    _write_audit(
+        db,
+        mutasi,
+        "match_blj",
+        "manual",
+        current_user.id,
+        {
+            "transaksi_ids": transaksi_ids,
+            "alokasi": {
+                str(transaction_id): str(amount)
+                for transaction_id, amount in allocations.items()
+            },
+            "catatan_selisih": note or None,
+        },
+    )
     try:
         db.commit()
     except IntegrityError as error:
@@ -1265,9 +2529,12 @@ def cocokkan_mutasi(
 def lepas_cocokkan_mutasi(
     mutasi_id: int,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_finance),
+    current_user: models.User = Depends(auth.require_finance),
 ):
-    mutasi = db.query(models.MutasiKas).filter(models.MutasiKas.id == mutasi_id).first()
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
     if not mutasi:
         raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
     has_links = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
@@ -1289,6 +2556,13 @@ def lepas_cocokkan_mutasi(
     ]
     if mutasi.transaksi_belanja_id is not None:
         linked_transaction_ids.append(mutasi.transaksi_belanja_id)
+    linked_po_audit = [
+        {"po_id": po_id, "supplier_id": supplier_id}
+        for po_id, supplier_id in db.query(
+            models.MutasiKasPO.po_id,
+            models.MutasiKasPO.supplier_id,
+        ).filter(models.MutasiKasPO.mutasi_kas_id == mutasi_id).all()
+    ]
     if linked_transaction_ids and db.query(models.TransaksiBelanja.id).filter(
         models.TransaksiBelanja.id.in_(linked_transaction_ids),
         models.TransaksiBelanja.auto_po_id.isnot(None),
@@ -1302,6 +2576,17 @@ def lepas_cocokkan_mutasi(
             ),
         )
 
+    _write_audit(
+        db,
+        mutasi,
+        "unmatch",
+        "manual",
+        current_user.id,
+        {
+            "transaksi_ids": sorted(set(linked_transaction_ids)),
+            "po_supplier": linked_po_audit,
+        },
+    )
     db.query(models.MutasiKasTransaksi).filter(
         models.MutasiKasTransaksi.mutasi_kas_id == mutasi_id
     ).delete(synchronize_session=False)

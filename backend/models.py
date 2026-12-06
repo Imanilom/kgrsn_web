@@ -888,6 +888,13 @@ class MutasiKas(Base):
     saldo                   = Column(Numeric(15, 2), nullable=True)
     sumber_sheet            = Column(String(100), nullable=True)
     fingerprint             = Column(String(64), nullable=False)
+    duplicate_of_id         = Column(
+        Integer, ForeignKey("mutasi_kas.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    non_pembelian_kategori = Column(String(40), nullable=True, index=True)
+    non_pembelian_catatan = Column(Text, nullable=True)
+    non_pembelian_oleh = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    non_pembelian_pada = Column(DateTime, nullable=True)
     transaksi_belanja_id    = Column(
         Integer, ForeignKey("transaksi_belanja.id", ondelete="SET NULL"), nullable=True
     )
@@ -903,6 +910,8 @@ class MutasiKasTransaksi(Base):
     transaksi_belanja_id = Column(
         Integer, ForeignKey("transaksi_belanja.id", ondelete="CASCADE"), primary_key=True
     )
+    jumlah_dialokasikan = Column(Numeric(15, 2), nullable=True)
+    catatan_selisih = Column(Text, nullable=True)
 
 
 class MutasiKasPO(Base):
@@ -917,6 +926,62 @@ class MutasiKasPO(Base):
     supplier_id = Column(
         Integer, ForeignKey("supplier.id", ondelete="CASCADE"), primary_key=True
     )
+
+
+class MutasiKasSupplierAlias(Base):
+    __tablename__ = "mutasi_kas_supplier_alias"
+    __table_args__ = (
+        UniqueConstraint(
+            "alias_normalized",
+            "supplier_id",
+            name="uq_mutasi_kas_supplier_alias",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    alias = Column(String(200), nullable=False)
+    alias_normalized = Column(String(200), nullable=False, index=True)
+    supplier_id = Column(Integer, ForeignKey("supplier.id", ondelete="CASCADE"), nullable=False)
+    source = Column(String(20), nullable=False, default="learned", server_default="learned")
+    confirmation_count = Column(Integer, nullable=False, default=0, server_default="0")
+    is_locked = Column(Boolean, nullable=False, default=False, server_default="0")
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    supplier = relationship("Supplier")
+    created_by_user = relationship("User")
+
+
+class MutasiKasClassificationRule(Base):
+    __tablename__ = "mutasi_kas_classification_rule"
+    __table_args__ = (
+        UniqueConstraint("keyword_normalized", name="uq_mutasi_kas_classification_keyword"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    keyword = Column(String(120), nullable=False)
+    keyword_normalized = Column(String(120), nullable=False, index=True)
+    kategori = Column(String(40), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_by_user = relationship("User")
+
+
+class MutasiKasAuditLog(Base):
+    __tablename__ = "mutasi_kas_audit_log"
+
+    id = Column(Integer, primary_key=True, index=True)
+    mutasi_kas_id = Column(Integer, ForeignKey("mutasi_kas.id", ondelete="SET NULL"), nullable=True, index=True)
+    mutasi_fingerprint = Column(String(64), nullable=False)
+    action = Column(String(40), nullable=False)
+    source = Column(String(20), nullable=False)
+    actor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    jumlah = Column(Numeric(15, 2), nullable=True)
+    details = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), index=True)
+    actor = relationship("User")
 
 
 class TransaksiBelanjDetail(Base):

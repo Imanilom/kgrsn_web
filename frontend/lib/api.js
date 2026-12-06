@@ -191,15 +191,30 @@ export const belanjaApi = {
 export const rekonsiliasiKasApi = {
   list: (params) => api.get("/rekonsiliasi-kas/", { params }),
   dailySummary: (params) => api.get("/rekonsiliasi-kas/arus-kas", { params }),
+  unmatchedTransactions: (params) => api.get("/rekonsiliasi-kas/unmatched-transactions", { params }),
+  supplierAliases: () => api.get("/rekonsiliasi-kas/supplier-aliases"),
+  createSupplierAlias: (data) => api.post("/rekonsiliasi-kas/supplier-aliases", data),
+  updateSupplierAlias: (id, data) => api.put(`/rekonsiliasi-kas/supplier-aliases/${id}`, data),
+  deleteSupplierAlias: (id) => api.delete(`/rekonsiliasi-kas/supplier-aliases/${id}`),
+  classificationCategories: () => api.get("/rekonsiliasi-kas/classification-categories"),
+  classificationRules: () => api.get("/rekonsiliasi-kas/classification-rules"),
+  createClassificationRule: (data) => api.post("/rekonsiliasi-kas/classification-rules", data),
+  updateClassificationRule: (id, data) => api.put(`/rekonsiliasi-kas/classification-rules/${id}`, data),
+  deleteClassificationRule: (id) => api.delete(`/rekonsiliasi-kas/classification-rules/${id}`),
+  classify: (mutasiId, data) => api.post(`/rekonsiliasi-kas/${mutasiId}/classify`, data),
+  clearClassification: (mutasiId) => api.delete(`/rekonsiliasi-kas/${mutasiId}/classify`),
+  classifyBulk: (data) => api.post("/rekonsiliasi-kas/classify-bulk", data),
+  audit: (params) => api.get("/rekonsiliasi-kas/audit", { params }),
   autoMatch: () => api.post("/rekonsiliasi-kas/auto-match"),
   candidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/candidates`, { params: { q } }),
   matchPO: (mutasiId, pos) => api.post(`/rekonsiliasi-kas/${mutasiId}/match-po`, { pos }),
   import: (formData) => api.post("/rekonsiliasi-kas/import", formData, {
     headers: { "Content-Type": "multipart/form-data" },
   }),
-  match: (mutasiId, transaksiBelanjaIds) => api.post(`/rekonsiliasi-kas/${mutasiId}/match`, {
-    transaksi_belanja_ids: transaksiBelanjaIds,
-  }),
+  match: (mutasiId, data) => api.post(
+    `/rekonsiliasi-kas/${mutasiId}/match`,
+    Array.isArray(data) ? { transaksi_belanja_ids: data } : data,
+  ),
   unmatch: (mutasiId) => api.post(`/rekonsiliasi-kas/${mutasiId}/unmatch`),
 };
 
