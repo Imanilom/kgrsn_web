@@ -324,6 +324,49 @@ class SupplierMergeTests(unittest.TestCase):
         self.assertFalse(self.db.get(models.Supplier, duplicate.id).is_active)
         self.assertTrue(self.db.get(models.Supplier, distinct.id).is_active)
 
+    def test_bulk_merge_combines_ongoing_transactions_for_the_same_po(self):
+        primary = models.Supplier(kode="SUP-AUTO-PO-1", nama="Supplier Cabai")
+        duplicate = models.Supplier(kode="SUP-AUTO-PO-2", nama=" supplier-cabai ")
+        self.db.add_all([primary, duplicate])
+        po = models.PurchaseOrder(
+            nomor_po="PO-MERGE-AUTO",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 1, 1),
+        )
+        self.db.add(po)
+        self.db.flush()
+        self.db.add_all([
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-MERGE-AUTO-1",
+                tanggal_belanja=date(2026, 1, 1),
+                supplier_id=primary.id,
+                total=Decimal("100"),
+                status=models.BelanjaStatus.draft,
+                auto_po_id=po.id,
+                receipt_status="pending",
+            ),
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-MERGE-AUTO-2",
+                tanggal_belanja=date(2026, 1, 1),
+                supplier_id=duplicate.id,
+                total=Decimal("200"),
+                status=models.BelanjaStatus.draft,
+                auto_po_id=po.id,
+                receipt_status="pending",
+            ),
+        ])
+        self.db.commit()
+
+        result = merge_duplicate_suppliers(self.db, None)
+
+        self.assertEqual(result["merged_count"], 1)
+        transactions = self.db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.auto_po_id == po.id
+        ).all()
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(transactions[0].supplier_id, primary.id)
+        self.assertEqual(transactions[0].total, Decimal("300.00"))
+
 
 if __name__ == "__main__":
     unittest.main()

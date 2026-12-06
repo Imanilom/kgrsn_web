@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from "react";
 import Layout from "@/components/Layout";
 import { supplierApi } from "@/lib/api";
-import Link from "next/link";
+import { useCurrentUser } from "@/lib/useCurrentUser";
 
 const formatDate = (d) => d ? new Date(d).toLocaleDateString("id-ID") : "-";
 
@@ -12,12 +12,17 @@ const normalizeSupplierName = (name = "") => name
   .replace(/[^a-z0-9]/g, "");
 
 export default function SupplierPage() {
+  const user = useCurrentUser();
   const [suppliers, setSuppliers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [showInactive, setShowInactive] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [showManualMerge, setShowManualMerge] = useState(false);
+  const [manualMergeSourceId, setManualMergeSourceId] = useState("");
+  const [manualMergeTargetId, setManualMergeTargetId] = useState("");
+  const [mergingManual, setMergingManual] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [editId, setEditId] = useState(null);
   const [form, setForm] = useState({
@@ -41,6 +46,35 @@ export default function SupplierPage() {
     finally { setLoading(false); }
   };
 
+  const handleManualMerge = async () => {
+    const sourceId = Number(manualMergeSourceId);
+    const targetId = Number(manualMergeTargetId);
+    const source = activeSuppliers.find(supplier => supplier.id === sourceId);
+    const target = activeSuppliers.find(supplier => supplier.id === targetId);
+    if (!source || !target || sourceId === targetId) {
+      setError("Pilih dua supplier aktif yang berbeda.");
+      return;
+    }
+    if (!confirm(
+      `Gabungkan "${source.nama}" ke "${target.nama}"? Semua transaksi dan riwayat supplier sumber akan dialihkan. Jika ada transaksi pada PO yang sama, detail, nota, hutang, dan pembayaran akan digabung agar tidak bentrok. Supplier sumber akan dinonaktifkan.`
+    )) return;
+
+    setMergingManual(true);
+    setError("");
+    try {
+      const response = await supplierApi.merge(sourceId, { target_supplier_id: targetId });
+      setSuccess(response.data.message);
+      setShowManualMerge(false);
+      setManualMergeSourceId("");
+      setManualMergeTargetId("");
+      await load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menggabungkan supplier.");
+    } finally {
+      setMergingManual(false);
+    }
+  };
+
   useEffect(() => { load(); }, []);
 
   const activeSuppliers = suppliers.filter(s => s.is_active);
@@ -55,6 +89,7 @@ export default function SupplierPage() {
     return Array.from(groups.values()).filter(group => group.length > 1);
   })();
   const duplicateSupplierCount = duplicateCandidates.reduce((sum, group) => sum + group.length, 0);
+  const canMergeSuppliers = ["admin", "super_admin"].includes(user?.role);
 
   const filtered = suppliers.filter(s => (showInactive || s.is_active) && (
     s.nama?.toLowerCase().includes(search.toLowerCase()) ||
@@ -161,6 +196,17 @@ export default function SupplierPage() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          {canMergeSuppliers && (
+            <button
+              className="btn btn-secondary"
+              onClick={() => {
+                setError("");
+                setShowManualMerge(true);
+              }}
+            >
+              Gabung Manual
+            </button>
+          )}
           <button className="btn btn-ghost" onClick={() => { setShowImport(true); setImportResult(null); setImportFile(null); }}>
             📂 Import Excel
           </button>
@@ -173,15 +219,94 @@ export default function SupplierPage() {
       {error && <div className="alert alert-error">{error} <button onClick={() => setError("")}>✕</button></div>}
       {success && <div className="alert alert-success">{success} <button onClick={() => setSuccess("")}>✕</button></div>}
 
+      {showManualMerge && (
+        <div
+          onClick={() => !mergingManual && setShowManualMerge(false)}
+          style={{
+            position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000,
+            display: "flex", alignItems: "center", justifyContent: "center", padding: 16,
+          }}
+        >
+          <div
+            onClick={event => event.stopPropagation()}
+            className="card"
+            style={{ width: 520, maxWidth: "100%", padding: 24 }}
+          >
+            <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>Gabungkan Supplier Manual</h2>
+            <p style={{ margin: "0 0 16px", color: "var(--text-secondary)", fontSize: 13 }}>
+              Pilih supplier sumber dan supplier utama. Transaksi historis maupun yang masih berlangsung akan dialihkan; transaksi pada PO yang sama digabung beserta nota, hutang, pembayaran, dan detailnya.
+            </p>
+            <div style={{ display: "grid", gap: 12 }}>
+              <label className="form-group">
+                <span className="form-label">Supplier sumber (akan dinonaktifkan)</span>
+                <select
+                  className="form-control"
+                  value={manualMergeSourceId}
+                  onChange={event => {
+                    setManualMergeSourceId(event.target.value);
+                    setManualMergeTargetId("");
+                  }}
+                >
+                  <option value="">Pilih supplier sumber...</option>
+                  {activeSuppliers.map(supplier => (
+                    <option key={supplier.id} value={supplier.id}>
+                      {supplier.nama} · {supplier.kode}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-group">
+                <span className="form-label">Supplier utama (tetap aktif)</span>
+                <select
+                  className="form-control"
+                  value={manualMergeTargetId}
+                  onChange={event => setManualMergeTargetId(event.target.value)}
+                  disabled={!manualMergeSourceId}
+                >
+                  <option value="">Pilih supplier utama...</option>
+                  {activeSuppliers
+                    .filter(supplier => String(supplier.id) !== manualMergeSourceId)
+                    .map(supplier => (
+                      <option key={supplier.id} value={supplier.id}>
+                        {supplier.nama} · {supplier.kode}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </div>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 20 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={mergingManual}
+                onClick={() => setShowManualMerge(false)}
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={mergingManual || !manualMergeSourceId || !manualMergeTargetId}
+                onClick={handleManualMerge}
+              >
+                {mergingManual ? "Menggabungkan..." : "Gabungkan Supplier"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {duplicateCandidates.length > 0 && (
         <div className="card" style={{ padding: 18, marginBottom: 20 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16, marginBottom: 8 }}>
             <h2 style={{ margin: 0, fontSize: 16 }}>
               Duplikat nama: {duplicateCandidates.length} kelompok · {duplicateSupplierCount} supplier
             </h2>
-            <button className="btn btn-primary" onClick={handleMergeDuplicates} disabled={merging}>
-              {merging ? "Menggabungkan..." : `Gabungkan Otomatis (${duplicateCandidates.reduce((sum, group) => sum + group.length - 1, 0)})`}
-            </button>
+            {canMergeSuppliers && (
+              <button className="btn btn-primary" onClick={handleMergeDuplicates} disabled={merging}>
+                {merging ? "Menggabungkan..." : `Gabungkan Otomatis (${duplicateCandidates.reduce((sum, group) => sum + group.length - 1, 0)})`}
+              </button>
+            )}
           </div>
           <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
             Nama dicocokkan tanpa membedakan huruf besar-kecil, spasi, tanda baca, atau aksen. Sistem mempertahankan supplier dengan riwayat terbanyak; jika sama, memilih profil paling lengkap.
