@@ -436,6 +436,10 @@ class POSupplierMappingCreate(BaseModel):
     supplier_id: int
 
 
+class POSupplierReassignmentRequest(BaseModel):
+    mappings: List[POSupplierMappingCreate] = Field(min_length=1)
+
+
 class POListOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

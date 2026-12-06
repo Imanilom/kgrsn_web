@@ -23,6 +23,7 @@ from services.po_supplier_debt import (
     get_po_supplier_receipt_status,
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
+    reassign_po_supplier_details,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
     set_future_dapur_item_supplier,
@@ -1991,6 +1992,51 @@ def save_po_future_supplier_preference(
             db, po, payload.po_detail_id, payload.supplier_id, current_user.id
         )
     except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return get_po_supplier_receipt_status(db, po)
+
+
+@router.post("/{po_id}/supplier-reassignments")
+def reassign_po_supplier_mappings(
+    po_id: int,
+    payload: schemas.POSupplierReassignmentRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.akuntan,
+    )),
+):
+    po = db.query(models.PurchaseOrder).options(
+        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+    ).filter(
+        models.PurchaseOrder.id == po_id
+    ).with_for_update().first()
+    if not po:
+        raise HTTPException(status_code=404, detail="PO tidak ditemukan")
+    if current_user.role == models.UserRole.akuntan and po.dapur_id != current_user.dapur_id:
+        raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+    if po.status not in (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Supplier item hanya dapat diubah pada PO yang sudah disetujui.",
+        )
+    try:
+        reassign_po_supplier_details(
+            db,
+            po,
+            [
+                (mapping.po_detail_id, mapping.supplier_id)
+                for mapping in payload.mappings
+            ],
+            current_user.id,
+        )
+    except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return get_po_supplier_receipt_status(db, po)

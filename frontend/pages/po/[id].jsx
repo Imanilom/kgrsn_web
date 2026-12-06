@@ -27,6 +27,7 @@ export default function PODetail() {
   const [selectedFutureSupplierByDetail, setSelectedFutureSupplierByDetail] = useState({});
   const [savingFutureSupplierByDetail, setSavingFutureSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
+  const [savingReceiptMappings, setSavingReceiptMappings] = useState(false);
   const [receiptForm, setReceiptForm] = useState({ tanggal_nota: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
   const [priceImpacts, setPriceImpacts] = useState([]);
   const [selectedImpactPOs, setSelectedImpactPOs] = useState([]);
@@ -239,11 +240,47 @@ export default function PODetail() {
       nomor_nota: "",
       details: supplier.details.map(detail => ({
         ...detail,
+        supplier_id: String(supplier.supplier_id),
+        supplier_nama: supplier.supplier_nama,
         qty_diterima: "",
         qty_diterima_sebelumnya: detail.qty_diterima,
         harga_satuan: "",
       })),
     });
+  };
+
+  const saveReceiptSupplierMappings = async () => {
+    const mappings = receiptForm.details
+      .filter(detail => (
+        detail.po_detail_id
+        && Number(detail.supplier_id) !== Number(receiptSupplierId)
+      ))
+      .map(detail => ({
+        po_detail_id: detail.po_detail_id,
+        supplier_id: Number(detail.supplier_id),
+      }));
+    if (!mappings.length) return;
+
+    setSavingReceiptMappings(true);
+    setError("");
+    try {
+      const result = await poApi.reassignSupplierMappings(id, { mappings });
+      setSupplierReceiptStatus(result.data);
+      setReceiptSupplierId(null);
+      showSuccess(
+        `Pemetaan ${mappings.length} item diperbarui untuk PO ini dan disimpan sebagai default supplier per dapur/item. Buka supplier yang sesuai untuk mencatat notanya.`
+      );
+      try {
+        const health = await poApi.belanjaHealth(id);
+        setPurchaseHealth(health.data);
+      } catch (err) {
+        setError(err.response?.data?.detail || "Pemetaan tersimpan, tetapi ringkasan pembelian gagal diperbarui.");
+      }
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal memperbarui pemetaan supplier.");
+    } finally {
+      setSavingReceiptMappings(false);
+    }
   };
 
   const updateReceiptDetail = (index, patch) => {
@@ -288,6 +325,14 @@ export default function PODetail() {
   };
 
   const handleSubmitSupplierReceipt = async (final) => {
+    const hasSupplierChanges = receiptForm.details.some(detail => (
+      detail.po_detail_id
+      && Number(detail.supplier_id) !== Number(receiptSupplierId)
+    ));
+    if (hasSupplierChanges) {
+      setError("Simpan perubahan supplier terlebih dahulu. Setelah pemetaan diperbarui, buka supplier yang benar untuk mencatat nota.");
+      return;
+    }
     const missingActualPrice = receiptForm.details.find(detail => (
       Number(detail.qty_diterima) > 0 && String(detail.harga_satuan).trim() === ""
     ));
@@ -647,6 +692,10 @@ export default function PODetail() {
   const supplierReceiptTotal = receiptStatusBySupplier.size;
   const supplierReceiptFinal = Array.from(receiptStatusBySupplier.values())
     .filter(status => status === "confirmed").length;
+  const changedReceiptSupplierCount = receiptForm.details.filter(detail => (
+    detail.po_detail_id
+    && Number(detail.supplier_id) !== Number(receiptSupplierId)
+  )).length;
   const invoiceExists = (purchaseHealth?.invoices || []).length > 0;
   const workflowSteps = [
     { label: "Pagu OK", done: !paguInfo || (!paguInfo.over_harian && !paguInfo.over_mingguan) },
@@ -955,6 +1004,9 @@ export default function PODetail() {
                     Isi qty dan harga sesuai nota yang diterima. Nilai estimasi PO tidak otomatis dianggap pembelian.
                     Gunakan “Sesuai rencana semua” hanya jika qty dan harga pada nota memang sama dengan rencana.
                   </div>
+                  <div className="alert alert-warning" style={{ marginBottom: 10 }}>
+                    Supplier dapat dikoreksi per item. Menyimpan perubahan akan memindahkan estimasi item ke supplier baru dan menjadikannya default untuk dapur ini pada PO berikutnya. Setelah itu, buka supplier yang benar untuk mencatat notanya.
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
                     <label className="form-group">
                       <span className="form-label">Tanggal nota</span>
@@ -974,7 +1026,41 @@ export default function PODetail() {
                         {receiptForm.details.map((detail, index) => (
                           <tr key={`${detail.po_detail_id || "extra"}-${index}`}>
                             <td>
-                              {detail.po_detail_id ? detail.nama_item : (
+                              {detail.po_detail_id ? (
+                                <div style={{ minWidth: 180 }}>
+                                  <div style={{ fontWeight: 600, marginBottom: 6 }}>{detail.nama_item}</div>
+                                  <label style={{ display: "grid", gap: 4 }}>
+                                    <span style={{ fontSize: 11, color: "var(--color-muted)" }}>Supplier aktual item</span>
+                                    <select
+                                      className="form-control"
+                                      value={String(detail.supplier_id || "")}
+                                      disabled={savingReceiptMappings
+                                        || (supplier.receipt_status || "pending") !== "pending"
+                                        || Number(detail.qty_diterima_sebelumnya || 0) > 0}
+                                      onChange={event => updateReceiptDetail(index, {
+                                        supplier_id: event.target.value,
+                                      })}
+                                    >
+                                      {detail.supplier_id && !supplierList.some(
+                                        option => String(option.id) === String(detail.supplier_id)
+                                      ) && (
+                                        <option value={String(detail.supplier_id)}>
+                                          {detail.supplier_nama || "Supplier saat ini"}
+                                        </option>
+                                      )}
+                                      {supplierList.map(option => (
+                                        <option key={option.id} value={String(option.id)}>{option.nama}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  {((supplier.receipt_status || "pending") !== "pending"
+                                    || Number(detail.qty_diterima_sebelumnya || 0) > 0) && (
+                                    <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
+                                      Supplier dikunci karena pencatatan nota untuk supplier ini sudah dimulai.
+                                    </small>
+                                  )}
+                                </div>
+                              ) : (
                                 <input className="form-control" placeholder="Nama item tambahan" value={detail.nama_item}
                                   onChange={event => updateReceiptDetail(index, { nama_item: event.target.value })} />
                               )}
@@ -1045,12 +1131,24 @@ export default function PODetail() {
                       </tbody>
                     </table>
                   </div>
-                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                    <button className="btn btn-ghost btn-sm" onClick={fillReceiptAsPlanned}>Sesuai rencana semua</button>
-                    <button className="btn btn-ghost btn-sm" onClick={addReceiptExtra}>+ Item tambahan pada nota</button>
-                    <button className="btn btn-ghost btn-sm" onClick={() => handleSubmitSupplierReceipt(false)}>Simpan sebagai sebagian</button>
-                    <button className="btn btn-primary btn-sm" onClick={() => handleSubmitSupplierReceipt(true)}>Konfirmasi final</button>
-                    <button className="btn btn-ghost btn-sm" onClick={() => setReceiptSupplierId(null)}>Batal</button>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                    {changedReceiptSupplierCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={savingReceiptMappings}
+                        onClick={saveReceiptSupplierMappings}
+                      >
+                        {savingReceiptMappings
+                          ? "Menyimpan pemetaan..."
+                          : `Simpan supplier & default untuk ${changedReceiptSupplierCount} item`}
+                      </button>
+                    )}
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={fillReceiptAsPlanned}>Sesuai rencana semua</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={addReceiptExtra}>+ Item tambahan pada nota</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleSubmitSupplierReceipt(false)}>Simpan sebagai sebagian</button>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => handleSubmitSupplierReceipt(true)}>Konfirmasi final</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReceiptSupplierId(null)}>Batal</button>
                   </div>
                 </div>
               )}

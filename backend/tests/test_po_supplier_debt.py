@@ -24,6 +24,7 @@ from routers.po import (
     get_po_belanja_status,
     list_pending_supplier_receipts,
     recommend_po_suppliers,
+    reassign_po_supplier_mappings,
     save_po_future_supplier_preference,
     save_po_supplier_mapping,
 )
@@ -1218,6 +1219,196 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(
             response["item_supplier_preferences"][0]["supplier_id"],
             new_supplier.id,
+        )
+
+    def test_receipt_form_can_reassign_one_item_and_save_default_for_future_pos(self):
+        other_item = models.MasterItem(
+            kode_item="ITEM-PO-TEPUNG",
+            nama_item="Tepung",
+            satuan="kg",
+        )
+        new_supplier = models.Supplier(
+            kode="SUP-PO-TEPUNG",
+            nama="Supplier Tepung",
+            terms_pembayaran=14,
+        )
+        self.db.add_all([other_item, new_supplier])
+        self.db.flush()
+        self.db.add(models.DapurItemSupplier(
+            dapur_id=self.po.dapur_id,
+            item_id=other_item.id,
+            supplier_id=self.supplier.id,
+        ))
+        other_detail = models.PODetail(
+            po_id=self.po.id,
+            supplier_id=self.supplier.id,
+            item_id=other_item.id,
+            nama_item_raw="Tepung",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("500"),
+        )
+        self.po_detail.supplier_id = self.supplier.id
+        self.po.status = models.POStatus.approved
+        self.db.add(other_detail)
+        self.db.commit()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        result = reassign_po_supplier_mappings(
+            self.po.id,
+            schemas.POSupplierReassignmentRequest(mappings=[
+                schemas.POSupplierMappingCreate(
+                    po_detail_id=self.po_detail.id,
+                    supplier_id=new_supplier.id,
+                ),
+            ]),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
+
+        transactions = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).all()
+        transaction_by_supplier = {
+            transaction.supplier_id: transaction for transaction in transactions
+        }
+        self.assertEqual(set(transaction_by_supplier), {self.supplier.id, new_supplier.id})
+        self.assertEqual(transaction_by_supplier[self.supplier.id].total, Decimal("1000.00"))
+        self.assertEqual(transaction_by_supplier[new_supplier.id].total, Decimal("5000.00"))
+        self.assertEqual(
+            {
+                detail.item_id
+                for detail in transaction_by_supplier[self.supplier.id].details
+            },
+            {other_item.id},
+        )
+        debts = self.db.query(models.HutangSupplier).filter_by(po_id=self.po.id).all()
+        self.assertEqual(len(debts), 2)
+        self.assertEqual(
+            {debt.supplier_id: debt.jumlah for debt in debts},
+            {self.supplier.id: Decimal("1000.00"), new_supplier.id: Decimal("5000.00")},
+        )
+        preferences = {
+            item["item_id"]: item["supplier_id"]
+            for item in result["item_supplier_preferences"]
+        }
+        self.assertEqual(preferences[self.item.id], new_supplier.id)
+        self.assertEqual(
+            preferences[other_item.id],
+            self.supplier.id,
+        )
+        recommendation = recommend_suppliers_for_items(
+            self.db,
+            self.po.dapur_id,
+            {self.item.id},
+            date(2026, 12, 10),
+        )
+        self.assertEqual(recommendation[self.item.id]["supplier_id"], new_supplier.id)
+        self.assertEqual(
+            self.db.get(models.PODetail, self.po_detail.id).supplier_id,
+            new_supplier.id,
+        )
+
+    def test_receipt_mapping_reassignment_removes_empty_source_transaction(self):
+        new_supplier = models.Supplier(
+            kode="SUP-PO-ONLY-ITEM",
+            nama="Supplier Baru",
+        )
+        self.db.add(new_supplier)
+        self.po_detail.supplier_id = self.supplier.id
+        self.po.status = models.POStatus.approved
+        self.db.commit()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        reassign_po_supplier_mappings(
+            self.po.id,
+            schemas.POSupplierReassignmentRequest(mappings=[
+                schemas.POSupplierMappingCreate(
+                    po_detail_id=self.po_detail.id,
+                    supplier_id=new_supplier.id,
+                ),
+            ]),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
+
+        transactions = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).all()
+        debts = self.db.query(models.HutangSupplier).filter_by(po_id=self.po.id).all()
+        self.assertEqual([transaction.supplier_id for transaction in transactions], [new_supplier.id])
+        self.assertEqual([debt.supplier_id for debt in debts], [new_supplier.id])
+
+    def test_receipt_mapping_reassignment_rejects_started_receipt(self):
+        new_supplier = models.Supplier(
+            kode="SUP-PO-RECEIPT-LOCK",
+            nama="Supplier Pengganti",
+        )
+        self.db.add(new_supplier)
+        self.po_detail.supplier_id = self.supplier.id
+        self.po.status = models.POStatus.approved
+        self.db.commit()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).one()
+        transaction.receipt_status = "partial"
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as raised:
+            reassign_po_supplier_mappings(
+                self.po.id,
+                schemas.POSupplierReassignmentRequest(mappings=[
+                    schemas.POSupplierMappingCreate(
+                        po_detail_id=self.po_detail.id,
+                        supplier_id=new_supplier.id,
+                    ),
+                ]),
+                self.db,
+                SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+            )
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(
+            self.db.get(models.PODetail, self.po_detail.id).supplier_id,
+            self.supplier.id,
+        )
+
+    def test_receipt_mapping_reassignment_rejects_debt_with_payment(self):
+        new_supplier = models.Supplier(
+            kode="SUP-PO-PAID-LOCK",
+            nama="Supplier Pengganti",
+        )
+        self.db.add(new_supplier)
+        self.po_detail.supplier_id = self.supplier.id
+        self.po.status = models.POStatus.approved
+        self.db.commit()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        debt = self.db.query(models.HutangSupplier).filter_by(po_id=self.po.id).one()
+        debt.jumlah_terbayar = Decimal("100")
+        debt.sisa = Decimal("4900")
+        debt.status = models.HutangStatus.sebagian
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as raised:
+            reassign_po_supplier_mappings(
+                self.po.id,
+                schemas.POSupplierReassignmentRequest(mappings=[
+                    schemas.POSupplierMappingCreate(
+                        po_detail_id=self.po_detail.id,
+                        supplier_id=new_supplier.id,
+                    ),
+                ]),
+                self.db,
+                SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+            )
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(
+            self.db.get(models.PODetail, self.po_detail.id).supplier_id,
+            self.supplier.id,
         )
 
     def test_repeated_approval_does_not_duplicate_estimated_debt(self):

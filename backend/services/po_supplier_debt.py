@@ -333,6 +333,247 @@ def set_dapur_item_supplier(db: Session, po: models.PurchaseOrder, po_detail_id:
     return mapping
 
 
+def reassign_po_supplier_details(
+    db: Session,
+    po: models.PurchaseOrder,
+    assignments: list[tuple[int, int]],
+    user_id: int,
+):
+    detail_ids = [po_detail_id for po_detail_id, _ in assignments]
+    if len(detail_ids) != len(set(detail_ids)):
+        raise ValueError("Item PO tidak boleh dipilih lebih dari sekali.")
+
+    details = {
+        detail.id: detail
+        for detail in db.query(models.PODetail).filter(
+            models.PODetail.po_id == po.id,
+            models.PODetail.id.in_(detail_ids),
+        ).with_for_update().all()
+    }
+    if len(details) != len(detail_ids):
+        raise ValueError("Satu atau lebih item tidak ditemukan pada PO ini.")
+
+    supplier_ids = {supplier_id for _, supplier_id in assignments}
+    suppliers = {
+        supplier.id: supplier
+        for supplier in db.query(models.Supplier).filter(
+            models.Supplier.id.in_(supplier_ids),
+            models.Supplier.is_active.is_(True),
+        ).all()
+    }
+    if len(suppliers) != len(supplier_ids):
+        raise ValueError("Supplier tidak ditemukan atau tidak aktif.")
+
+    future_supplier_by_item = {}
+    for po_detail_id, supplier_id in assignments:
+        detail = details[po_detail_id]
+        item_id = _resolve_item_id(db, detail)
+        if not item_id:
+            raise ValueError(
+                f"{detail.nama_item_raw or 'Item PO'} belum terhubung ke Master Item; "
+                "hubungkan item terlebih dahulu agar supplier dapat disimpan untuk PO berikutnya."
+            )
+        previous_supplier_id = future_supplier_by_item.get(item_id)
+        if previous_supplier_id and previous_supplier_id != supplier_id:
+            raise ValueError(
+                "Item yang sama pada dapur ini harus menggunakan satu supplier default."
+            )
+        future_supplier_by_item[item_id] = supplier_id
+
+    transactions = db.query(models.TransaksiBelanja).options(
+        joinedload(models.TransaksiBelanja.supplier)
+    ).filter(
+        models.TransaksiBelanja.auto_po_id == po.id
+    ).with_for_update().all()
+    touched_transaction_ids = set()
+    touched_transaction_detail_ids = set()
+    changed_detail_ids = set()
+
+    for po_detail_id, supplier_id in assignments:
+        detail = details[po_detail_id]
+        target_supplier = suppliers[supplier_id]
+        current_supplier = resolve_supplier_for_po_detail(db, detail, po.dapur_id)
+        if not current_supplier:
+            raise ValueError(
+                f"Supplier saat ini untuk {detail.nama_item_raw or 'item PO'} belum ditentukan."
+            )
+
+        if current_supplier.id != target_supplier.id:
+            received_qty = db.query(
+                func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+            ).join(
+                models.TransaksiBelanjDetail,
+                models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+            ).join(
+                models.TransaksiBelanja,
+                models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+            ).filter(
+                models.BelanjaPOAlokasi.po_id == po.id,
+                models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
+                models.BelanjaPOAlokasi.status != "superseded",
+                (models.TransaksiBelanja.auto_po_id.is_(None))
+                | (models.TransaksiBelanja.receipt_confirmed_at.isnot(None)),
+            ).scalar()
+            if Decimal(str(received_qty or 0)) > 0:
+                raise ValueError(
+                    f"{detail.nama_item_raw or 'Item PO'} sudah memiliki qty nota aktual; "
+                    "supplier untuk transaksi yang sudah dicatat tidak dapat dipindahkan."
+                )
+            has_receipt_history = db.query(
+                models.POSupplierReceiptDetail.id
+            ).join(
+                models.POSupplierReceipt,
+                models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+            ).filter(
+                models.POSupplierReceipt.po_id == po.id,
+                models.POSupplierReceiptDetail.po_detail_id == po_detail_id,
+            ).first()
+            if has_receipt_history:
+                raise ValueError(
+                    f"{detail.nama_item_raw or 'Item PO'} sudah tercatat pada nota; "
+                    "supplier untuk transaksi yang sudah dicatat tidak dapat dipindahkan."
+                )
+
+            source_key = _supplier_key(current_supplier.nama)
+            for transaction in transactions:
+                transaction_supplier_name = (
+                    transaction.supplier.nama
+                    if transaction.supplier else transaction.supplier_nama
+                )
+                if _supplier_key(transaction_supplier_name) != source_key:
+                    continue
+                allocation_rows = db.query(
+                    models.BelanjaPOAlokasi,
+                    models.TransaksiBelanjDetail,
+                ).join(
+                    models.TransaksiBelanjDetail,
+                    models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+                ).filter(
+                    models.BelanjaPOAlokasi.po_id == po.id,
+                    models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
+                    models.BelanjaPOAlokasi.status != "superseded",
+                    models.TransaksiBelanjDetail.transaksi_id == transaction.id,
+                ).with_for_update().all()
+                if not allocation_rows:
+                    continue
+                if (
+                    (transaction.receipt_status or "pending") != "pending"
+                    or transaction.receipt_confirmed_at is not None
+                    or db.query(models.POSupplierReceipt.id).filter(
+                        models.POSupplierReceipt.transaksi_id == transaction.id
+                    ).first()
+                ):
+                    raise ValueError(
+                        f"Nota supplier untuk {detail.nama_item_raw or 'item PO'} "
+                        "sudah mulai dicatat; pemetaan saat ini tidak dapat dipindahkan."
+                    )
+
+                debt = db.get(models.HutangSupplier, transaction.hutang_id) if transaction.hutang_id else None
+                if debt and (
+                    Decimal(str(debt.jumlah_terbayar or 0)) > 0
+                    or db.query(models.PembayaranHutang.id).filter(
+                        models.PembayaranHutang.hutang_id == debt.id
+                    ).first()
+                ):
+                    raise ValueError(
+                        f"Hutang untuk {detail.nama_item_raw or 'item PO'} sudah memiliki pembayaran; "
+                        "pemetaan saat ini tidak dapat dipindahkan."
+                    )
+
+                moved_total = Decimal(0)
+                for allocation, transaction_detail in allocation_rows:
+                    qty = Decimal(str(allocation.qty_alokasi or 0))
+                    amount = Decimal(str(
+                        allocation.subtotal
+                        if allocation.subtotal is not None
+                        else qty * Decimal(str(allocation.harga_satuan or 0))
+                    ))
+                    current_qty = Decimal(str(transaction_detail.qty_beli or 0))
+                    current_subtotal = Decimal(str(transaction_detail.subtotal or 0))
+                    if qty > current_qty or amount > current_subtotal:
+                        raise ValueError(
+                            f"Alokasi estimasi untuk {detail.nama_item_raw or 'item PO'} "
+                            "tidak konsisten; pemetaan tidak diubah."
+                        )
+                    moved_total += amount
+                    transaction_detail.qty_beli = current_qty - qty
+                    transaction_detail.subtotal = current_subtotal - amount
+                    touched_transaction_detail_ids.add(transaction_detail.id)
+                    db.delete(allocation)
+                if moved_total > Decimal(str(transaction.total or 0)):
+                    raise ValueError(
+                        f"Nilai estimasi untuk {detail.nama_item_raw or 'item PO'} "
+                        "tidak konsisten; pemetaan tidak diubah."
+                    )
+                if debt and (
+                    moved_total > Decimal(str(debt.jumlah or 0))
+                    or moved_total > Decimal(str(debt.sisa or 0))
+                ):
+                    raise ValueError(
+                        f"Nilai hutang untuk {detail.nama_item_raw or 'item PO'} "
+                        "tidak konsisten; pemetaan tidak diubah."
+                    )
+                transaction.total = Decimal(str(transaction.total or 0)) - moved_total
+                if debt:
+                    debt.jumlah = Decimal(str(debt.jumlah or 0)) - moved_total
+                    debt.sisa = Decimal(str(debt.sisa or 0)) - moved_total
+                    debt.status = (
+                        models.HutangStatus.belum_lunas
+                        if debt.sisa > 0 else models.HutangStatus.lunas
+                    )
+                touched_transaction_ids.add(transaction.id)
+
+        set_dapur_item_supplier(
+            db, po, po_detail_id, target_supplier.id, user_id
+        )
+        changed_detail_ids.add(po_detail_id)
+
+    db.flush()
+    for transaction_detail in db.query(models.TransaksiBelanjDetail).filter(
+        models.TransaksiBelanjDetail.id.in_(touched_transaction_detail_ids)
+    ).all():
+        if Decimal(str(transaction_detail.qty_beli or 0)) > 0:
+            continue
+        has_allocations = db.query(models.BelanjaPOAlokasi.id).filter(
+            models.BelanjaPOAlokasi.detail_id == transaction_detail.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+        ).first()
+        if not has_allocations:
+            db.delete(transaction_detail)
+    db.flush()
+
+    for transaction in transactions:
+        if transaction.id not in touched_transaction_ids:
+            continue
+        has_details = db.query(models.TransaksiBelanjDetail.id).filter(
+            models.TransaksiBelanjDetail.transaksi_id == transaction.id
+        ).first()
+        if has_details:
+            continue
+        debt = db.get(models.HutangSupplier, transaction.hutang_id) if transaction.hutang_id else None
+        if debt:
+            transaction.hutang_id = None
+            db.flush()
+            other_transactions = db.query(models.TransaksiBelanja.id).filter(
+                models.TransaksiBelanja.hutang_id == debt.id
+            ).first()
+            if not other_transactions:
+                db.delete(debt)
+        db.delete(transaction)
+    db.flush()
+
+    unresolved = create_provisional_supplier_purchases(db, po, user_id)
+    blocking = [
+        item for item in unresolved
+        if item.get("po_detail_id") in changed_detail_ids
+    ]
+    if blocking:
+        raise ValueError("; ".join(
+            f"{item.get('nama_item', 'Item PO')}: {item['alasan']}"
+            for item in blocking
+        ))
+
+
 def set_future_dapur_item_supplier(
     db: Session,
     po: models.PurchaseOrder,
