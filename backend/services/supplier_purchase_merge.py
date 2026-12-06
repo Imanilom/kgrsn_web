@@ -6,6 +6,66 @@ from sqlalchemy.orm import Session
 import models
 
 
+def merge_supplier_debts(
+    db: Session,
+    debt_ids: set[int],
+    target_supplier: models.Supplier,
+    preferred_debt_id: int | None = None,
+) -> models.HutangSupplier:
+    debts = db.query(models.HutangSupplier).filter(
+        models.HutangSupplier.id.in_(debt_ids)
+    ).order_by(models.HutangSupplier.id).all()
+    if len(debts) != len(debt_ids):
+        raise HTTPException(
+            status_code=409,
+            detail="Ada transaksi dengan data hutang yang tidak ditemukan; penggabungan dibatalkan.",
+        )
+
+    keeper = next(
+        (debt for debt in debts if debt.id == preferred_debt_id),
+        debts[0],
+    )
+    if len(debts) > 1:
+        keeper.jumlah = sum(
+            (Decimal(str(debt.jumlah or 0)) for debt in debts),
+            Decimal(0),
+        )
+        keeper.jumlah_terbayar = sum(
+            (Decimal(str(debt.jumlah_terbayar or 0)) for debt in debts),
+            Decimal(0),
+        )
+        keeper.sisa = sum(
+            (Decimal(str(debt.sisa or 0)) for debt in debts),
+            Decimal(0),
+        )
+        for debt in debts:
+            if debt.id == keeper.id:
+                continue
+            db.query(models.PembayaranHutang).filter(
+                models.PembayaranHutang.hutang_id == debt.id
+            ).update(
+                {models.PembayaranHutang.hutang_id: keeper.id},
+                synchronize_session=False,
+            )
+            db.query(models.TransaksiBelanja).filter(
+                models.TransaksiBelanja.hutang_id == debt.id
+            ).update(
+                {models.TransaksiBelanja.hutang_id: keeper.id},
+                synchronize_session=False,
+            )
+            db.delete(debt)
+        db.flush()
+
+    keeper.supplier_id = target_supplier.id
+    if keeper.sisa <= 0 and keeper.jumlah > 0:
+        keeper.status = models.HutangStatus.lunas
+    elif keeper.jumlah_terbayar > 0:
+        keeper.status = models.HutangStatus.sebagian
+    else:
+        keeper.status = models.HutangStatus.belum_lunas
+    return keeper
+
+
 def merge_automatic_purchase(
     db: Session,
     source_transaction: models.TransaksiBelanja,
@@ -113,56 +173,13 @@ def merge_automatic_purchase(
         ) if debt_id is not None
     }
     if debt_ids:
-        debts = db.query(models.HutangSupplier).filter(
-            models.HutangSupplier.id.in_(debt_ids)
-        ).all()
-        if len(debts) != len(debt_ids):
-            raise HTTPException(
-                status_code=409,
-                detail="Ada transaksi dengan data hutang yang tidak ditemukan; penggabungan dibatalkan.",
-            )
-        keeper = next(
-            (debt for debt in debts if debt.id == target_transaction.hutang_id),
-            debts[0],
+        keeper = merge_supplier_debts(
+            db,
+            debt_ids,
+            target_supplier,
+            preferred_debt_id=target_transaction.hutang_id,
         )
-        if len(debts) > 1:
-            keeper.jumlah = sum(
-                (Decimal(str(debt.jumlah or 0)) for debt in debts),
-                Decimal(0),
-            )
-            keeper.jumlah_terbayar = sum(
-                (Decimal(str(debt.jumlah_terbayar or 0)) for debt in debts),
-                Decimal(0),
-            )
-            keeper.sisa = sum(
-                (Decimal(str(debt.sisa or 0)) for debt in debts),
-                Decimal(0),
-            )
-            for debt in debts:
-                if debt.id == keeper.id:
-                    continue
-                db.query(models.PembayaranHutang).filter(
-                    models.PembayaranHutang.hutang_id == debt.id
-                ).update(
-                    {models.PembayaranHutang.hutang_id: keeper.id},
-                    synchronize_session=False,
-                )
-                db.query(models.TransaksiBelanja).filter(
-                    models.TransaksiBelanja.hutang_id == debt.id
-                ).update(
-                    {models.TransaksiBelanja.hutang_id: keeper.id},
-                    synchronize_session=False,
-                )
-                db.delete(debt)
-            db.flush()
         target_transaction.hutang_id = keeper.id
-        keeper.supplier_id = target_supplier.id
-        if keeper.sisa <= 0 and keeper.jumlah > 0:
-            keeper.status = models.HutangStatus.lunas
-        elif keeper.jumlah_terbayar > 0:
-            keeper.status = models.HutangStatus.sebagian
-        else:
-            keeper.status = models.HutangStatus.belum_lunas
         target_transaction.status = (
             models.BelanjaStatus.lunas if keeper.status == models.HutangStatus.lunas
             else models.BelanjaStatus.sebagian

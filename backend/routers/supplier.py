@@ -9,7 +9,10 @@ import re
 import unicodedata
 import models, schemas, auth
 from database import get_db
-from services.supplier_purchase_merge import merge_automatic_purchase
+from services.supplier_purchase_merge import (
+    merge_automatic_purchase,
+    merge_supplier_debts,
+)
 import os, shutil
 
 router = APIRouter()
@@ -234,6 +237,28 @@ def _merge_supplier_records(
         target.terms_pembayaran = source.terms_pembayaran
 
     try:
+        debts_by_po = {}
+        debts = db.query(models.HutangSupplier).filter(
+            models.HutangSupplier.supplier_id.in_([source.id, target.id]),
+            models.HutangSupplier.po_id.isnot(None),
+        ).order_by(models.HutangSupplier.id).all()
+        for debt in debts:
+            debts_by_po.setdefault(debt.po_id, []).append(debt)
+        for po_debts in debts_by_po.values():
+            source_debts = [
+                debt for debt in po_debts if debt.supplier_id == source.id
+            ]
+            target_debts = [
+                debt for debt in po_debts if debt.supplier_id == target.id
+            ]
+            if source_debts and target_debts:
+                merge_supplier_debts(
+                    db,
+                    {debt.id for debt in (*source_debts, *target_debts)},
+                    target,
+                    preferred_debt_id=target_debts[0].id,
+                )
+
         source_transactions = db.query(models.TransaksiBelanja).filter(
             models.TransaksiBelanja.supplier_id == source.id,
             models.TransaksiBelanja.auto_po_id.isnot(None),
@@ -275,6 +300,10 @@ def _merge_supplier_records(
                     target_transaction,
                     target,
                 )
+                already_merged_transaction_ids.add(source_transaction.id)
+            else:
+                source_transaction.supplier_id = target.id
+                source_transaction.supplier_nama = target.nama
 
         source_mappings = db.query(models.DapurItemSupplier).filter(
             models.DapurItemSupplier.supplier_id == source.id
@@ -298,7 +327,6 @@ def _merge_supplier_records(
             models.HutangSupplier,
             models.Reimbursement,
             models.RekapPembeljanDetail,
-            models.TransaksiBelanja,
             models.POSupplierReceipt,
             models.PerubahanHargaLog,
         )
@@ -306,6 +334,16 @@ def _merge_supplier_records(
             db.query(model).filter(
                 model.supplier_id == source.id
             ).update({model.supplier_id: target.id}, synchronize_session=False)
+        db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.supplier_id == source.id,
+            models.TransaksiBelanja.auto_po_id.is_(None),
+        ).update(
+            {
+                models.TransaksiBelanja.supplier_id: target.id,
+                models.TransaksiBelanja.supplier_nama: target.nama,
+            },
+            synchronize_session=False,
+        )
         db.query(models.TransaksiBelanja).filter(
             models.TransaksiBelanja.supplier_id == target.id
         ).update(
