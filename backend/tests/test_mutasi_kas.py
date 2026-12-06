@@ -59,6 +59,31 @@ def _pdf_bytes() -> bytes:
     return bytes(pdf.output())
 
 
+def _pdf_multipage_continuation_bytes() -> bytes:
+    pdf = FPDF()
+    pdf.set_font("Arial", size=10)
+    pdf.add_page()
+    pdf.multi_cell(
+        0,
+        6,
+        "Laporan Rekening/Statement of Account\n"
+        "Tanggal Deskripsi Debit Kredit Saldo\n"
+        "01 Sep 2026 TR TO REMITT -565,500.00 20,488,671.14\n"
+        "Pembayaran supplier bagian pertama",
+    )
+    pdf.add_page()
+    pdf.multi_cell(
+        0,
+        6,
+        "Tanggal Deskripsi Debit Kredit Saldo\n"
+        "bagian kedua dari keterangan\n"
+        "05 Sep 2026 TR TO REMITT",
+    )
+    pdf.add_page()
+    pdf.multi_cell(0, 6, "-175,000.00 20,313,671.14")
+    return bytes(pdf.output())
+
+
 class MutasiKasParserTests(unittest.TestCase):
     def test_parse_pdf_date_formats(self):
         self.assertEqual(_parse_date("22/11/2026").isoformat(), "2026-11-22")
@@ -106,3 +131,15 @@ class MutasiKasParserTests(unittest.TestCase):
         self.assertEqual(second["jumlah"], Decimal("175000.00"))
         self.assertEqual(second["saldo"], Decimal("70313671.14"))
         self.assertIn("Pembayaran supplier", second["deskripsi"])
+
+    def test_parse_pdf_transactions_split_across_page_boundaries(self):
+        mutasis = parse_mutasi_pdf(_pdf_multipage_continuation_bytes())
+
+        self.assertEqual(len(mutasis), 2)
+        first, second = mutasis
+        self.assertIn("bagian kedua dari keterangan", first["deskripsi"])
+        self.assertEqual(second["tanggal"].isoformat(), "2026-09-05")
+        self.assertEqual(second["jenis"], "debit")
+        self.assertEqual(second["jumlah"], Decimal("175000.00"))
+        self.assertEqual(second["saldo"], Decimal("20313671.14"))
+        self.assertEqual(second["sumber_sheet"], "PDF halaman 2")

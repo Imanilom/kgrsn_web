@@ -905,6 +905,20 @@ class MutasiKasTransaksi(Base):
     )
 
 
+class MutasiKasPO(Base):
+    __tablename__ = "mutasi_kas_po"
+
+    mutasi_kas_id = Column(
+        Integer, ForeignKey("mutasi_kas.id", ondelete="CASCADE"), primary_key=True
+    )
+    po_id = Column(
+        Integer, ForeignKey("purchase_order.id", ondelete="CASCADE"), primary_key=True
+    )
+    supplier_id = Column(
+        Integer, ForeignKey("supplier.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
 class TransaksiBelanjDetail(Base):
     """Satu baris item dalam transaksi belanja. Satu item bisa dialokasikan ke banyak PO."""
     __tablename__ = "transaksi_belanj_detail"

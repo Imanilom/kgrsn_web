@@ -273,6 +273,9 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
     """Mengambil mutasi debit/kredit dari rekening koran PDF berbasis teks."""
     transactions = []
     has_text = False
+    current_date = None
+    last_transaction = None
+    pending_transaction = None
 
     try:
         with pdfplumber.open(BytesIO(content)) as document:
@@ -281,8 +284,6 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
                 if not text:
                     continue
                 has_text = True
-                current_date = None
-                last_transaction = None
 
                 for line in text.splitlines():
                     line = line.strip()
@@ -290,6 +291,7 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
                         continue
                     if PDF_SUMMARY_PATTERN.match(line):
                         last_transaction = None
+                        pending_transaction = None
                         continue
 
                     date_match = re.match(
@@ -301,9 +303,18 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
                         current_date = _parse_date(date_match.group(1))
                         money_matches = list(MONEY_PATTERN.finditer(line))
                         if not money_matches:
+                            pending_transaction = {
+                                "tanggal": current_date,
+                                "waktu": _parse_time(line),
+                                "deskripsi": _clean_description(
+                                    line[date_match.end():]
+                                ),
+                                "page_number": page_number,
+                            }
                             last_transaction = None
                             continue
 
+                        pending_transaction = None
                         debit_match = money_matches[0]
                         amount = _parse_money(debit_match.group())
                         if amount == 0:
@@ -336,6 +347,63 @@ def parse_mutasi_pdf(content: bytes) -> list[dict]:
                         }
                         transactions.append(transaction)
                         last_transaction = transaction
+                        continue
+
+                    if pending_transaction:
+                        parsed_time = _parse_time(line)
+                        money_matches = list(MONEY_PATTERN.finditer(line))
+                        if money_matches:
+                            amount = _parse_money(money_matches[0].group())
+                            if amount == 0:
+                                continue
+                            following_values = _money_values(
+                                line[money_matches[0].end():]
+                            )
+                            balance = next(
+                                (value for value in following_values if value >= 0),
+                                None,
+                            )
+                            description = " ".join(
+                                part for part in (
+                                    pending_transaction["deskripsi"],
+                                    _clean_description(line),
+                                )
+                                if part
+                            )
+                            transaction_date = pending_transaction["tanggal"]
+                            transaction_time = (
+                                pending_transaction["waktu"] or parsed_time
+                            )
+                            transaction = {
+                                "tanggal": transaction_date,
+                                "waktu": (
+                                    datetime.combine(transaction_date, transaction_time)
+                                    if transaction_date and transaction_time else None
+                                ),
+                                "deskripsi": description,
+                                "jenis": "debit" if amount < 0 else "kredit",
+                                "jumlah": abs(amount).quantize(Decimal("0.01")),
+                                "saldo": (
+                                    balance.quantize(Decimal("0.01"))
+                                    if balance is not None else None
+                                ),
+                                "sumber_sheet": (
+                                    f"PDF halaman {pending_transaction['page_number']}"
+                                ),
+                            }
+                            transactions.append(transaction)
+                            last_transaction = transaction
+                            current_date = transaction_date
+                            pending_transaction = None
+                            continue
+
+                        if parsed_time and pending_transaction["waktu"] is None:
+                            pending_transaction["waktu"] = parsed_time
+                        continuation = _clean_description(line)
+                        if continuation:
+                            pending_transaction["deskripsi"] = (
+                                f"{pending_transaction['deskripsi']} {continuation}".strip()
+                            )
                         continue
 
                     if not last_transaction:

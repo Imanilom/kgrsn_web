@@ -21,6 +21,7 @@ function formatSelisihTransfer(jumlahTransfer, totalTransaksi) {
 
 export default function RekonsiliasiKasPage() {
   const [mutasis, setMutasis] = useState([]);
+  const [dailySummary, setDailySummary] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
@@ -28,9 +29,24 @@ export default function RekonsiliasiKasPage() {
   const [filter, setFilter] = useState({ status: "" });
   const [weekDate, setWeekDate] = useState("");
   const [selected, setSelected] = useState({});
+  const [selectedPOs, setSelectedPOs] = useState({});
   const [candidateSearch, setCandidateSearch] = useState({});
   const [searchedCandidates, setSearchedCandidates] = useState({});
   const period = useMemo(() => getSundaySaturdayRange(weekDate), [weekDate]);
+  const weeklyTotals = useMemo(() => dailySummary.reduce((totals, day) => ({
+    debit: totals.debit + Number(day.debit || 0),
+    kredit: totals.kredit + Number(day.kredit || 0),
+    jumlahDebit: totals.jumlahDebit + Number(day.jumlah_debit || 0),
+    jumlahBelumCocok: totals.jumlahBelumCocok + Number(day.jumlah_belum_cocok || 0),
+    nominalBelumCocok: totals.nominalBelumCocok + Number(day.debit_belum_cocok || 0),
+  }), {
+    debit: 0,
+    kredit: 0,
+    jumlahDebit: 0,
+    jumlahBelumCocok: 0,
+    nominalBelumCocok: 0,
+  }), [dailySummary]);
+  const jumlahCocok = weeklyTotals.jumlahDebit - weeklyTotals.jumlahBelumCocok;
   const handleWeekChange = (value) => {
     setLoading(true);
     setWeekDate(value);
@@ -44,11 +60,23 @@ export default function RekonsiliasiKasPage() {
       if (filter.status) params.status = filter.status;
       params.tanggal_mulai = period.start;
       params.tanggal_selesai = period.end;
-      const response = await rekonsiliasiKasApi.list(params);
+      const [response, summaryResponse] = await Promise.all([
+        rekonsiliasiKasApi.list(params),
+        rekonsiliasiKasApi.dailySummary({
+          tanggal_mulai: period.start,
+          tanggal_selesai: period.end,
+        }),
+      ]);
       setMutasis(response.data);
+      setDailySummary(summaryResponse.data);
       setSelected(Object.fromEntries(
         response.data
           .filter(item => !item.transaksi_belanja && item.kandidat?.length)
+          .map(item => [item.id, []])
+      ));
+      setSelectedPOs(Object.fromEntries(
+        response.data
+          .filter(item => !item.transaksi_belanja && item.po_kandidat?.length)
           .map(item => [item.id, []])
       ));
     } catch (e) {
@@ -70,13 +98,25 @@ export default function RekonsiliasiKasPage() {
     params.tanggal_mulai = period.start;
     params.tanggal_selesai = period.end;
 
-    rekonsiliasiKasApi.list(params)
-      .then(response => {
+    Promise.all([
+      rekonsiliasiKasApi.list(params),
+      rekonsiliasiKasApi.dailySummary({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+      }),
+    ])
+      .then(([response, summaryResponse]) => {
         if (!active) return;
         setMutasis(response.data);
+        setDailySummary(summaryResponse.data);
         setSelected(Object.fromEntries(
           response.data
             .filter(item => !item.transaksi_belanja && item.kandidat?.length)
+            .map(item => [item.id, []])
+        ));
+        setSelectedPOs(Object.fromEntries(
+          response.data
+            .filter(item => !item.transaksi_belanja && item.po_kandidat?.length)
             .map(item => [item.id, []])
         ));
       })
@@ -176,6 +216,36 @@ export default function RekonsiliasiKasPage() {
     }
   };
 
+  const handleMatchPO = async (mutasiId) => {
+    const candidates = mutasis.find(item => item.id === mutasiId)?.po_kandidat || [];
+    const selectedIds = selectedPOs[mutasiId] || [];
+    const pos = candidates
+      .filter(item => selectedIds.includes(`${item.po_id}:${item.supplier_id}`))
+      .map(item => ({ po_id: item.po_id, supplier_id: item.supplier_id }));
+    if (!pos.length) {
+      setError("Pilih setidaknya satu PO dan supplier.");
+      return;
+    }
+    if (new Set(pos.map(item => item.supplier_id)).size !== 1) {
+      setError("Satu transfer hanya dapat menyetujui transaksi untuk satu supplier.");
+      return;
+    }
+    if (!confirm(
+      "Persetujuan ini akan mengubah transaksi estimasi PO menjadi transaksi aktual menggunakan qty dan harga PO, lalu mencatat pembayaran sebesar mutasi. Jika nominal transfer kurang, sisa hutang tetap terbuka."
+    )) return;
+    setError("");
+    setMessage("");
+    try {
+      const response = await rekonsiliasiKasApi.matchPO(mutasiId, pos);
+      setMessage(
+        `${response.data.transaksi_dikonfirmasi.length} transaksi PO dikonfirmasi; pembayaran ${formatRupiah(response.data.jumlah_dibayar)} dicatat.`
+      );
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mencocokkan mutasi dengan PO.");
+    }
+  };
+
   const handleUnmatch = async (mutasiId) => {
     setError("");
     setMessage("");
@@ -197,6 +267,31 @@ export default function RekonsiliasiKasPage() {
         </div>
       </div>
 
+      <div className="card" style={{ marginBottom: 16, padding: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "end", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+          <div>
+            <h2 style={{ fontSize: 16, margin: "0 0 4px" }}>Ringkasan rekonsiliasi mingguan</h2>
+            <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
+              Kas keluar yang sudah dan belum dicocokkan pada periode terpilih.
+            </div>
+          </div>
+          <WeekRangePicker value={weekDate} onChange={handleWeekChange} />
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+          {[
+            { label: "Total kas keluar", value: formatRupiah(weeklyTotals.debit), color: "#dc2626" },
+            { label: "Kas masuk", value: formatRupiah(weeklyTotals.kredit), color: "#047857" },
+            { label: "Debit dicocokkan", value: `${jumlahCocok} dari ${weeklyTotals.jumlahDebit} mutasi`, color: "#047857" },
+            { label: "Debit belum cocok", value: `${weeklyTotals.jumlahBelumCocok} mutasi • ${formatRupiah(weeklyTotals.nominalBelumCocok)}`, color: weeklyTotals.jumlahBelumCocok ? "#b91c1c" : "#047857" },
+          ].map(item => (
+            <div key={item.label} style={{ border: "1px solid var(--color-border)", borderRadius: 10, padding: 12 }}>
+              <div style={{ fontSize: 11, color: "var(--color-muted)" }}>{item.label}</div>
+              <strong style={{ display: "block", marginTop: 5, color: item.color, fontSize: 15 }}>{item.value}</strong>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {error && <div className="alert alert-error" style={{ marginBottom: 12 }} onClick={() => setError("")}>{error} ✕</div>}
       {message && <div className="alert alert-success" style={{ marginBottom: 12 }} onClick={() => setMessage("")}>✓ {message} ✕</div>}
 
@@ -208,7 +303,7 @@ export default function RekonsiliasiKasPage() {
           {uploading && <span style={{ fontSize: 13, color: "var(--color-muted)" }}>Mengimpor dan membaca seluruh sheet...</span>}
         </div>
         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 8 }}>
-          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks. Kandidat belanja dibatasi ke tanggal 9 hari sebelum pembayaran dan harus bertanggal lebih awal. Pencocokan otomatis tetap memakai nominal yang sama; pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
+          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat belanja dibatasi ke tanggal 9 hari sebelum pembayaran dan harus bertanggal lebih awal. Pencocokan otomatis tetap memakai nominal yang sama; pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
         </div>
       </div>
 
@@ -224,7 +319,6 @@ export default function RekonsiliasiKasPage() {
               <option value="cocok">Sudah dicocokkan</option>
             </select>
           </div>
-          <WeekRangePicker value={weekDate} onChange={handleWeekChange} />
           <button className="btn btn-ghost" onClick={() => setFilter({ status: "" })}>Reset status</button>
         </div>
       </div>
@@ -241,10 +335,26 @@ export default function RekonsiliasiKasPage() {
         <div style={{ display: "grid", gap: 10 }}>
           {mutasis.map(mutasi => {
             const matchedTransactions = mutasi.transaksi_belanja_list || (mutasi.transaksi_belanja ? [mutasi.transaksi_belanja] : []);
-            const matched = matchedTransactions.length > 0;
+            const matchedPOs = mutasi.po_list || [];
+            const matched = matchedTransactions.length > 0 || matchedPOs.length > 0;
             const isCredit = mutasi.jenis === "kredit";
-            const hasCandidates = (mutasi.kandidat || []).length > 0;
+            const poCandidates = mutasi.po_kandidat || [];
+            const transactionCandidates = mutasi.kandidat || [];
+            const hasRelevantTransaction = transactionCandidates.some(item =>
+              item.nomor_referensi_cocok
+              || item.nomor_po_cocok
+              || item.kemiripan_nama >= 65
+              || item.kemiripan_item >= 70
+              || item.kemiripan_lokasi_po >= 85
+            );
+            const hasCandidates = hasRelevantTransaction || poCandidates.length > 0;
             const selectedIds = selected[mutasi.id] || [];
+            const selectedPOIds = selectedPOs[mutasi.id] || [];
+            const selectedPOSupplierIds = [...new Set(
+              poCandidates
+                .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
+                .map(po => String(po.supplier_id))
+            )];
             const search = (candidateSearch[mutasi.id] || "").trim();
             const searchResult = searchedCandidates[mutasi.id];
             const visibleCandidates = search && searchResult?.query === search
@@ -296,8 +406,30 @@ export default function RekonsiliasiKasPage() {
                           {index === matchedTransactions.length - 1 && <div style={{ marginTop: 5, color: "var(--color-muted)" }}>Total transaksi {formatRupiah(matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))} • {formatSelisihTransfer(mutasi.jumlah, matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))}</div>}
                         </div>
                       ))}
+                      {matchedPOs.map(po => (
+                        <div key={`${po.po_id}:${po.supplier_id}`} style={{ marginTop: 8 }}>
+                          <strong>{po.nomor_po}</strong> • {formatDate(po.tanggal_po)} • {po.supplier_nama} • {po.dapur}
+                          <div style={{ color: "var(--color-muted)", marginTop: 3 }}>
+                            Estimasi PO supplier {formatRupiah(po.total_estimasi)} • Selisih dari transfer {formatRupiah(Math.abs(Number(mutasi.jumlah) - Number(po.total_estimasi)))}
+                          </div>
+                          <div style={{ color: "var(--color-muted)", fontSize: 12 }}>
+                            {po.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
+                          </div>
+                        </div>
+                      ))}
+                      {matchedPOs.length > 1 && (
+                        <div style={{ marginTop: 8, fontWeight: 700 }}>
+                          Estimasi gabungan PO {formatRupiah(matchedPOs.reduce((total, po) => total + Number(po.total_estimasi || 0), 0))} • Selisih {formatRupiah(Math.abs(Number(mutasi.jumlah) - matchedPOs.reduce((total, po) => total + Number(po.total_estimasi || 0), 0)))}
+                        </div>
+                      )}
                     </div>
-                    <button className="btn btn-ghost btn-sm" onClick={() => handleUnmatch(mutasi.id)}>Batalkan pencocokan</button>
+                    {matchedTransactions.some(transaction => transaction.po_receipt_confirmed) ? (
+                      <div style={{ fontSize: 12, color: "var(--color-muted)", maxWidth: 280 }}>
+                        Receipt PO dan pembayaran sudah dikonfirmasi; tautan rekonsiliasi tidak dapat dibatalkan di sini.
+                      </div>
+                    ) : (
+                      <button className="btn btn-ghost btn-sm" onClick={() => handleUnmatch(mutasi.id)}>Batalkan pencocokan</button>
+                    )}
                   </div>
                 ) : isCredit ? null : (
                   <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap", marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--color-border)" }}>
@@ -364,8 +496,62 @@ export default function RekonsiliasiKasPage() {
                           {" "}Pastikan item dan nominal sesuai sebelum mencocokkan.
                         </div>
                       )}
-                      {!hasCandidates && !search && (
-                        <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 5 }}>Belum ada kandidat otomatis. Cari transaksi berdasarkan supplier, nomor transaksi, atau nama item.</div>
+                      {!hasRelevantTransaction && !search && (
+                        <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 5 }}>Belum ada transaksi dengan kecocokan kuat. Periksa referensi PO minggu ini atau cari transaksi berdasarkan supplier, nomor, maupun item.</div>
+                      )}
+                      {poCandidates.length > 0 && (
+                        <div style={{ marginTop: 14, padding: 12, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 8 }}>
+                          <strong style={{ fontSize: 13 }}>PO minggu ini per supplier</strong>
+                          <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
+                            Tidak ada transaksi aktual yang cukup relevan. Persetujuan akan memakai transaksi estimasi yang sudah dibuat dari PO, mengonfirmasi qty dan harga sesuai PO, lalu mencatat pembayaran mutasi. Pilih PO dari satu supplier saja; jika transfer kurang, sisa hutang tetap terbuka.
+                          </div>
+                          <div style={{ maxHeight: 260, overflowY: "auto" }}>
+                            {poCandidates.map(po => {
+                              const key = `${po.po_id}:${po.supplier_id}`;
+                              return (
+                                <label key={key} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "8px 0", borderTop: "1px solid #f1f5f9", cursor: "pointer", fontSize: 12 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedPOIds.includes(key)}
+                                    disabled={selectedPOSupplierIds.length > 0 && !selectedPOSupplierIds.includes(String(po.supplier_id))}
+                                    onChange={event => setSelectedPOs(previous => ({
+                                      ...previous,
+                                      [mutasi.id]: event.target.checked
+                                        ? [...(previous[mutasi.id] || []), key]
+                                        : (previous[mutasi.id] || []).filter(id => id !== key),
+                                    }))}
+                                  />
+                                  <span>
+                                    <strong>{po.supplier_nama}</strong> • {po.nomor_po} • {formatDate(po.tanggal_po)} • {po.dapur} • Status {po.status}
+                                    <div style={{ color: "var(--color-muted)", marginTop: 2 }}>
+                                      {po.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
+                                    </div>
+                                    <div style={{ fontWeight: 700, marginTop: 2 }}>
+                                      Estimasi {formatRupiah(po.total_estimasi)} • {formatSelisihTransfer(mutasi.jumlah, po.total_estimasi)}
+                                    </div>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          {selectedPOIds.length > 0 && (
+                            <div style={{ fontSize: 12, marginTop: 8, color: "var(--color-muted)" }}>
+                              {selectedPOIds.length} referensi PO dipilih • Estimasi gabungan {formatRupiah(
+                                poCandidates
+                                  .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
+                                  .reduce((total, po) => total + Number(po.total_estimasi || 0), 0)
+                              )} • Bandingkan dengan transfer {formatRupiah(mutasi.jumlah)}.
+                            </div>
+                          )}
+                          <button
+                            className="btn btn-primary btn-sm"
+                            style={{ marginTop: 8 }}
+                            disabled={!selectedPOIds.length}
+                            onClick={() => handleMatchPO(mutasi.id)}
+                          >
+                            Setujui & buat transaksi aktual
+                          </button>
+                        </div>
                       )}
                     </div>
                     <button className="btn btn-primary" disabled={!selectedIds.length} onClick={() => handleMatch(mutasi.id)}>Cocokkan</button>

@@ -148,7 +148,7 @@ Semua router di bawah didaftarkan oleh `backend/main.py`. Prefix endpoint dituli
 | `/api/tren-harga` | `routers/tren_harga.py` | Riwayat dan dashboard harga, HET, impor Excel, forecast, serta harga item tunggal/batch. |
 | `/api/config` | `routers/config.py` | Baca dan ubah konfigurasi sistem yang tersimpan di database. |
 | `/api/belanja` | `routers/belanja.py` | Transaksi pembelian, pencocokan item ke PO, alokasi ke PO, pembayaran, ringkasan harian, dan konsolidasi hutang. |
-| `/api/rekonsiliasi-kas` | `routers/rekonsiliasi_kas.py` | Impor mutasi bank/kas, auto-match, kandidat pencocokan, match/unmatch, dan ringkasan arus kas. |
+| `/api/rekonsiliasi-kas` | `routers/rekonsiliasi_kas.py` | Impor mutasi bank/kas, auto-match, kandidat transaksi belanja, referensi PO per supplier dalam minggu mutasi jika transaksi tidak ditemukan, match/unmatch, dan ringkasan arus kas. |
 | `/api/reimbursement` | `routers/reimbursement.py` | Reimbursement dan unggah bukti. |
 | `/api` | `routers/database_backup.py` | Ekspor dan impor backup database melalui `/export` dan `/import`. |
 | `/api/analitik-dapur` | `routers/analitik_dapur.py` | Analisis dapur, overbudget, bahan baku, dan komparasi antar dapur. |
@@ -316,6 +316,7 @@ Endpoint pencarian/match dan CRUD belanja menggunakan dependency admin pada rout
 - `/belanja/[id]` menampilkan detail/alokasi transaksi dan aksi pembayaran sesuai status/role.
 - `/belanja/edit/[id]` memungkinkan koreksi baris dan pembagian qty ke PO.
 - `rekonsiliasi_kas.py` tidak berada di router belanja, tetapi menghubungkan transaksi belanja dengan mutasi kas melalui pencocokan bank; relasi ini ikut menjadi proteksi penghapusan PO tertentu.
+- Rekonsiliasi menampilkan kandidat transaksi belanja dari rentang 9 hari sebelum pembayaran. Jika tidak ada kandidat transaksi dengan kecocokan kuat, sistem juga menampilkan PO minggu yang sama per supplier dan dapur, beserta rincian item serta estimasi nilai `qty × harga PO`. PO dapat ditautkan sebagai referensi pencocokan; estimasi PO bukan bukti nominal pembayaran aktual, sehingga selisih terhadap transfer perlu diperiksa.
 
 ### 3.4.3 Invoice secara rinci
 
@@ -406,7 +407,7 @@ Status dan kategori seperti status PO/invoice, jenis PO, status hutang/piutang, 
 | `services/marketlist_generator.py` | Penyusunan PDF marketlist dari data PO/pembelian. |
 | `services/rekap_pembelanjaan_generator.py` | Pembuatan dokumen PDF rekap pembelanjaan. |
 | `services/sj_generator.py` | Pembuatan PDF surat jalan. |
-| `services/mutasi_kas.py` | Parsing data mutasi kas dari XLSX/PDF; normalisasi tanggal, waktu, nominal, deskripsi, dan kolom. |
+| `services/mutasi_kas.py` | Parsing data mutasi kas dari XLSX/PDF; normalisasi tanggal, waktu, nominal, deskripsi, dan kolom, termasuk penyambungan deskripsi/baris PDF lintas halaman. |
 | `services/kepokmas_scraper.py` | Pengambilan harga komoditas/HET, pencocokan fuzzy nama komoditas, dan penggunaan cache HET. |
 | `services/price_service.py` | Logika layanan data harga. |
 | `services/tren_harga_service.py` | Pengolahan tren dan analitik harga. |
@@ -552,8 +553,11 @@ Dockerfile:
 ### Kas dan pelaporan
 
 1. Mutasi kas/bank diimpor dari spreadsheet atau PDF.
-2. Sistem menyediakan kandidat pencocokan dan auto-match transaksi; pengguna dapat match/unmatch.
-3. Data transaksi, pembayaran, hutang/piutang, operasional dan PO menjadi sumber laporan keuangan, arus kas, margin, dan analitik dapur.
+2. Parser PDF mempertahankan konteks transaksi yang terpotong di akhir halaman dan menyambungkannya dengan halaman berikutnya; PDF hasil scan berbasis gambar tetap memerlukan OCR sebelum diimpor.
+3. Halaman rekonsiliasi menampilkan ringkasan mutasi per minggu, kandidat transaksi, serta PO yang disaring per minggu dan supplier bila transaksi aktual belum cocok.
+4. Persetujuan PO pada rekonsiliasi mengonfirmasi transaksi estimasi PO yang sudah ada, mencatat qty/harga aktual sesuai alokasi PO, lalu mencatat pembayaran sebesar mutasi. Kekurangan pembayaran tetap menjadi hutang; transfer yang melebihi hutang PO terpilih ditolak.
+5. Setelah receipt dan pembayaran PO dikonfirmasi, tautan rekonsiliasi tidak dapat dibatalkan dari halaman ini karena itu tidak akan membatalkan receipt maupun pembayaran.
+6. Data transaksi, pembayaran, hutang/piutang, operasional dan PO menjadi sumber laporan keuangan, arus kas, margin, dan analitik dapur.
 
 ### Harga
 
