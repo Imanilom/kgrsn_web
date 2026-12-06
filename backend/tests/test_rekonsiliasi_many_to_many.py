@@ -4,7 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 import models
@@ -127,6 +127,25 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             ))
         self.db.commit()
         return transaction, debt
+
+    def test_empty_period_does_not_load_purchase_transactions(self):
+        transaction_queries = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def capture_transaction_queries(connection, cursor, statement, parameters, context, executemany):
+            if "FROM transaksi_belanja" in statement.lower():
+                transaction_queries.append(statement)
+
+        result = list_mutasi(
+            date(2026, 11, 1),
+            date(2026, 11, 7),
+            None,
+            self.db,
+            object(),
+        )
+
+        self.assertEqual(result, [])
+        self.assertEqual(transaction_queries, [])
 
     def _match(self, mutasi, transaction_ids):
         return cocokkan_mutasi(

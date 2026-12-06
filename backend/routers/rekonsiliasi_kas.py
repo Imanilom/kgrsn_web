@@ -102,11 +102,25 @@ def _serialize_po_supplier(
     po: models.PurchaseOrder,
     supplier_id: int,
     db: Session,
+    supplier_data=None,
 ) -> dict:
-    selected_supplier = db.get(models.Supplier, supplier_id)
+    if supplier_data:
+        supplier_by_detail, canonical_by_key = supplier_data
+        selected_supplier = next(
+            (
+                supplier for supplier in canonical_by_key.values()
+                if supplier.id == supplier_id
+            ),
+            None,
+        )
+        if selected_supplier is None:
+            selected_supplier = db.get(models.Supplier, supplier_id)
+    else:
+        selected_supplier = db.get(models.Supplier, supplier_id)
     if selected_supplier:
         supplier_key = _po_supplier_key(selected_supplier.nama)
-        supplier_by_detail, canonical_by_key, _ = _po_supplier_group_data(db, po)
+        if not supplier_data:
+            supplier_by_detail, canonical_by_key, _ = _po_supplier_group_data(db, po)
         supplier = canonical_by_key.get(supplier_key, selected_supplier)
         supplier_details = [
             detail for detail in po.details
@@ -152,14 +166,26 @@ def _rank_po_candidates(
     mutasi: models.MutasiKas,
     purchase_orders: list[models.PurchaseOrder],
     db: Session,
+    supplier_data_by_po=None,
 ) -> list[dict]:
     candidates = []
     for po in purchase_orders:
-        _, canonical_by_key, _ = _po_supplier_group_data(db, po)
+        supplier_data = (
+            supplier_data_by_po.get(po.id)
+            if supplier_data_by_po is not None else None
+        )
+        if supplier_data is None:
+            supplier_by_detail, canonical_by_key, _ = _po_supplier_group_data(db, po)
+            supplier_data = (supplier_by_detail, canonical_by_key)
+            if supplier_data_by_po is not None:
+                supplier_data_by_po[po.id] = supplier_data
+        _, canonical_by_key = supplier_data
         for supplier_id in {
             supplier.id for supplier in canonical_by_key.values()
         }:
-            candidate = _serialize_po_supplier(po, supplier_id, db)
+            candidate = _serialize_po_supplier(
+                po, supplier_id, db, supplier_data=supplier_data
+            )
             candidate["kemiripan_supplier"] = _text_similarity(
                 candidate["supplier_nama"], mutasi.deskripsi
             )
@@ -630,14 +656,21 @@ def ringkasan_arus_kas(
 
     daily = {}
     mutasis = query.order_by(models.MutasiKas.tanggal, models.MutasiKas.id).all()
-    matched_mutasi_ids = {
-        mutasi_id
-        for (mutasi_id,) in db.query(models.MutasiKasTransaksi.mutasi_kas_id).all()
-    }
-    matched_mutasi_ids.update(
-        mutasi_id
-        for (mutasi_id,) in db.query(models.MutasiKasPO.mutasi_kas_id).all()
-    )
+    mutasi_ids = [mutasi.id for mutasi in mutasis]
+    matched_mutasi_ids = set()
+    if mutasi_ids:
+        matched_mutasi_ids.update(
+            mutasi_id
+            for (mutasi_id,) in db.query(models.MutasiKasTransaksi.mutasi_kas_id)
+            .filter(models.MutasiKasTransaksi.mutasi_kas_id.in_(mutasi_ids))
+            .all()
+        )
+        matched_mutasi_ids.update(
+            mutasi_id
+            for (mutasi_id,) in db.query(models.MutasiKasPO.mutasi_kas_id)
+            .filter(models.MutasiKasPO.mutasi_kas_id.in_(mutasi_ids))
+            .all()
+        )
     for mutasi in mutasis:
         row = daily.setdefault(mutasi.tanggal, {
             "tanggal": mutasi.tanggal.isoformat(),
@@ -699,34 +732,81 @@ def list_mutasi(
         query = query.filter(models.MutasiKas.tanggal >= tanggal_mulai)
     if tanggal_selesai:
         query = query.filter(models.MutasiKas.tanggal <= tanggal_selesai)
-    matched_mutasi_ids = {
-        mutasi_id
-        for (mutasi_id,) in db.query(models.MutasiKasTransaksi.mutasi_kas_id).all()
-    }
-    matched_mutasi_ids.update(
-        mutasi_id
-        for (mutasi_id,) in db.query(models.MutasiKas.id)
-        .filter(models.MutasiKas.transaksi_belanja_id.isnot(None))
-        .all()
-    )
-    matched_mutasi_ids.update(
-        mutasi_id
-        for (mutasi_id,) in db.query(models.MutasiKasPO.mutasi_kas_id).all()
+    has_transaction_link = db.query(
+        models.MutasiKasTransaksi.mutasi_kas_id
+    ).filter(
+        models.MutasiKasTransaksi.mutasi_kas_id == models.MutasiKas.id
+    ).exists()
+    has_po_link = db.query(models.MutasiKasPO.mutasi_kas_id).filter(
+        models.MutasiKasPO.mutasi_kas_id == models.MutasiKas.id
+    ).exists()
+    is_matched = or_(
+        models.MutasiKas.transaksi_belanja_id.isnot(None),
+        has_transaction_link,
+        has_po_link,
     )
     if status == "cocok":
-        if matched_mutasi_ids:
-            query = query.filter(models.MutasiKas.id.in_(matched_mutasi_ids))
-        else:
-            query = query.filter(models.MutasiKas.id == -1)
+        query = query.filter(is_matched)
     elif status == "arus_masuk":
         query = query.filter(models.MutasiKas.jenis == "kredit")
     elif status in ("belum_cocok", "tidak_cocok"):
         query = query.filter(models.MutasiKas.jenis == "debit")
-        if matched_mutasi_ids:
-            query = query.filter(~models.MutasiKas.id.in_(matched_mutasi_ids))
+        query = query.filter(~is_matched)
     mutasis = query.order_by(models.MutasiKas.tanggal.desc(), models.MutasiKas.id.desc()).all()
 
-    all_transactions = db.query(models.TransaksiBelanja).options(
+    if not mutasis:
+        return []
+
+    mutasi_ids = [mutasi.id for mutasi in mutasis]
+    linked_transactions = {}
+    transaction_ids = set()
+    for mutasi_id, transaksi_id in db.query(
+        models.MutasiKasTransaksi.mutasi_kas_id,
+        models.MutasiKasTransaksi.transaksi_belanja_id,
+    ).filter(
+        models.MutasiKasTransaksi.mutasi_kas_id.in_(mutasi_ids)
+    ).all():
+        linked_transactions.setdefault(mutasi_id, []).append(transaksi_id)
+        transaction_ids.add(transaksi_id)
+    for mutasi in mutasis:
+        if mutasi.transaksi_belanja_id is not None:
+            transaction_ids.add(mutasi.transaksi_belanja_id)
+            if not linked_transactions.get(mutasi.id):
+                linked_transactions[mutasi.id] = [mutasi.transaksi_belanja_id]
+
+    linked_po_rows = db.query(
+        models.MutasiKasPO.mutasi_kas_id,
+        models.MutasiKasPO.po_id,
+        models.MutasiKasPO.supplier_id,
+    ).filter(
+        models.MutasiKasPO.mutasi_kas_id.in_(mutasi_ids)
+    ).all()
+    linked_po_ids = {po_id for _, po_id, _ in linked_po_rows}
+
+    candidate_mutasis = [
+        mutasi for mutasi in mutasis
+        if mutasi.jenis == "debit" and not linked_transactions.get(mutasi.id)
+    ]
+    candidate_transaction_ids = set()
+    if candidate_mutasis:
+        candidate_start = min(mutasi.tanggal for mutasi in candidate_mutasis) - timedelta(days=9)
+        candidate_end = max(mutasi.tanggal for mutasi in candidate_mutasis)
+        candidate_transaction_ids = {
+            transaction_id
+            for (transaction_id,) in db.query(models.TransaksiBelanja.id).filter(
+                models.TransaksiBelanja.tanggal_belanja >= candidate_start,
+                models.TransaksiBelanja.tanggal_belanja < candidate_end,
+                or_(
+                    models.TransaksiBelanja.auto_po_id.is_(None),
+                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                ),
+            ).all()
+        }
+    transaction_ids.update(candidate_transaction_ids)
+
+    all_transactions = db.query(models.TransaksiBelanja).filter(
+        models.TransaksiBelanja.id.in_(transaction_ids)
+    ).options(
         joinedload(models.TransaksiBelanja.supplier),
         selectinload(models.TransaksiBelanja.details)
         .joinedload(models.TransaksiBelanjDetail.item),
@@ -740,19 +820,14 @@ def list_mutasi(
         .joinedload(models.PODetail.item),
     ).all()
     transaction_map = {transaction.id: transaction for transaction in all_transactions}
-    linked_transactions = {}
-    for mutasi_id, transaksi_id in db.query(
-        models.MutasiKasTransaksi.mutasi_kas_id,
-        models.MutasiKasTransaksi.transaksi_belanja_id,
-    ).all():
-        transaksi = transaction_map.get(transaksi_id)
-        if transaksi is not None:
-            linked_transactions.setdefault(mutasi_id, []).append(transaksi)
-    for mutasi in mutasis:
-        if mutasi.transaksi_belanja_id and not linked_transactions.get(mutasi.id):
-            transaksi = transaction_map.get(mutasi.transaksi_belanja_id)
-            if transaksi is not None:
-                linked_transactions[mutasi.id] = [transaksi]
+    linked_transactions = {
+        mutasi_id: [
+            transaction_map[transaction_id]
+            for transaction_id in linked_ids
+            if transaction_id in transaction_map
+        ]
+        for mutasi_id, linked_ids in linked_transactions.items()
+    }
 
     if tanggal_mulai and tanggal_selesai:
         po_start, po_end = tanggal_mulai, tanggal_selesai
@@ -781,16 +856,34 @@ def list_mutasi(
             .joinedload(models.PODetail.item),
         ).all()
     po_map = {po.id: po for po in purchase_orders}
+    missing_linked_po_ids = linked_po_ids - po_map.keys()
+    if missing_linked_po_ids:
+        linked_purchase_orders = db.query(models.PurchaseOrder).filter(
+            models.PurchaseOrder.id.in_(missing_linked_po_ids)
+        ).options(
+            joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.PurchaseOrder.details)
+            .joinedload(models.PODetail.supplier),
+            selectinload(models.PurchaseOrder.details)
+            .joinedload(models.PODetail.item),
+        ).all()
+        po_map.update({po.id: po for po in linked_purchase_orders})
     linked_pos = {}
-    for mutasi_id, po_id, supplier_id in db.query(
-        models.MutasiKasPO.mutasi_kas_id,
-        models.MutasiKasPO.po_id,
-        models.MutasiKasPO.supplier_id,
-    ).all():
+    supplier_data_by_po = {}
+
+    def get_supplier_data(po):
+        if po.id not in supplier_data_by_po:
+            supplier_by_detail, canonical_by_key, _ = _po_supplier_group_data(db, po)
+            supplier_data_by_po[po.id] = (supplier_by_detail, canonical_by_key)
+        return supplier_data_by_po[po.id]
+
+    for mutasi_id, po_id, supplier_id in linked_po_rows:
         po = po_map.get(po_id)
         if po is not None:
             linked_pos.setdefault(mutasi_id, []).append(
-                _serialize_po_supplier(po, supplier_id, db)
+                _serialize_po_supplier(
+                    po, supplier_id, db, supplier_data=get_supplier_data(po)
+                )
             )
 
     result = []
@@ -810,6 +903,7 @@ def list_mutasi(
                 mutasi,
                 [po for po in purchase_orders if start <= po.tanggal_po <= end],
                 db,
+                supplier_data_by_po=supplier_data_by_po,
             )
         relevant_transaction = _has_relevant_transaction_candidate(candidates)
         if status == "belum_cocok" and not (relevant_transaction or po_candidates):
