@@ -380,7 +380,8 @@ export default function CreatePO() {
   recommendationContextRef.current = `${form.dapur_id}|${form.tanggal_po}|${form.jenis_po}`;
   const supplierRecommendationContextRef = useRef("");
   supplierRecommendationContextRef.current = `${form.dapur_id}|${form.tanggal_po}`;
-  const canManageSupplierMapping = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
+  const canSelectSupplier = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"].includes(user?.role);
+  const canCreateSupplier = ["super_admin", "admin", "admin_koperasi", "finance"].includes(user?.role);
 
   // Load user & catalog
   useEffect(() => {
@@ -388,7 +389,7 @@ export default function CreatePO() {
       try {
         let u = null;
         try { u = JSON.parse(localStorage.getItem("user")); setUser(u); setIsAdmin(["super_admin", "admin", "admin_koperasi"].includes(u?.role)); } catch { }
-        if (["super_admin", "admin", "admin_koperasi", "finance"].includes(u?.role)) {
+        if (["super_admin", "admin", "admin_koperasi", "finance", "akuntan"].includes(u?.role)) {
           supplierApi.list({ is_active: true })
             .then(r => setSupplierList(r.data))
             .catch(err => setError(getApiErrorMessage(err, "Gagal memuat daftar supplier")));
@@ -1326,7 +1327,7 @@ export default function CreatePO() {
                   💡 Harga Jual dihitung otomatis dari margin katalog aktif.
                 </div>
               )}
-              {canManageSupplierMapping && (
+              {canSelectSupplier && (
                 <div>
                   <label className="form-label" style={{ fontSize: 11, marginBottom: 4 }}>Supplier (Opsional)</label>
                   <SupplierPicker
@@ -1335,6 +1336,7 @@ export default function CreatePO() {
                     value={manualItem.supplier_id}
                     fallbackName={manualItem.supplier_name}
                     placeholder="Pilih atau tambah supplier baru..."
+                    allowCreate={canCreateSupplier}
                     onChange={(supplierId, supplierObj) =>
                       setManualItem(prev => ({
                         ...prev,
@@ -1429,7 +1431,7 @@ export default function CreatePO() {
               <div style={{ color: "var(--color-muted)", fontSize: 13 }}>Belum ada item dipilih. Masukkan qty di tabel katalog untuk mulai menyusun PO.</div>
             ) : (
               <>
-                {canManageSupplierMapping && (
+                {canSelectSupplier && (
                   <div className="po-supplier-bulk">
                     <div style={{ fontSize: 11, fontWeight: 700, color: "#334155", marginBottom: 6 }}>
                       Atur supplier cepat (atau tambah supplier baru)
@@ -1439,6 +1441,7 @@ export default function CreatePO() {
                       suppliers={supplierList}
                       value={bulkSupplierId}
                       placeholder="Cari / buat supplier baru..."
+                      allowCreate={canCreateSupplier}
                       onChange={(supplierId) => setBulkSupplierId(supplierId)}
                       onSupplierCreated={handleSupplierCreated}
                     />
@@ -1544,8 +1547,8 @@ export default function CreatePO() {
                           suppliers={supplierList}
                           value={item.supplier_id}
                           fallbackName={item.supplier_name}
-                          disabled={!canManageSupplierMapping}
-                          allowCreate={canManageSupplierMapping}
+                          disabled={!canSelectSupplier}
+                          allowCreate={canCreateSupplier}
                           placeholder="Pilih atau tambah supplier baru..."
                           onChange={(supplierId, supplierObj) => handleSupplierChange(k, supplierId, supplierObj)}
                           onSupplierCreated={handleSupplierCreated}
