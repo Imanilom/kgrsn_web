@@ -3,11 +3,24 @@ import { poApi, dapurApi } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 
+const getTodayDateInputValue = () => {
+  const today = new Date();
+  const month = String(today.getMonth() + 1).padStart(2, "0");
+  const day = String(today.getDate()).padStart(2, "0");
+  return `${today.getFullYear()}-${month}-${day}`;
+};
+
 export default function POPage() {
   const [pos, setPos] = useState([]);
   const [dapur, setDapur] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState({ dapur_id: "", status: "", search: "", jenis_po: "" });
+  const [filter, setFilter] = useState({
+    tanggal_po: getTodayDateInputValue(),
+    dapur_id: "",
+    status: "",
+    search: "",
+    jenis_po: "",
+  });
   const [error, setError] = useState("");
   const [user, setUser] = useState(null);
   const [syncingAll, setSyncingAll] = useState(false);
@@ -31,11 +44,15 @@ export default function POPage() {
   const canInputPO = ["admin_koperasi"].includes(user?.role);
   const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewHealth = ["super_admin", "admin", "finance"].includes(user?.role);
+  const canManageSupplierReceipts = [
+    "super_admin", "admin", "admin_koperasi", "finance", "akuntan",
+  ].includes(user?.role);
 
   const load = async (page = currentPage) => {
     setLoading(true);
     try {
       const params = { page, limit: 50 };
+      if (filter.tanggal_po) params.tanggal_po = filter.tanggal_po;
       if (filter.dapur_id) params.dapur_id = filter.dapur_id;
       if (filter.status) params.status = filter.status;
       if (filter.jenis_po) params.jenis_po = filter.jenis_po;
@@ -60,7 +77,17 @@ export default function POPage() {
     dapurApi.list({ is_active: true }).then(r => setDapur(r.data)).catch(console.error);
   }, []);
 
-  useEffect(() => { setCurrentPage(1); load(1); }, [filter.dapur_id, filter.status, filter.jenis_po, filter.search, canViewHealth]);
+  useEffect(() => {
+    setCurrentPage(1);
+    load(1);
+  }, [
+    filter.tanggal_po,
+    filter.dapur_id,
+    filter.status,
+    filter.jenis_po,
+    filter.search,
+    canViewHealth,
+  ]);
 
   const handleApprove = async (id) => {
     if (!confirm("Approve PO ini?")) return;
@@ -97,6 +124,10 @@ export default function POPage() {
       if (filter.dapur_id) params.dapur_id = filter.dapur_id;
       if (filter.status) params.status = filter.status;
       if (filter.jenis_po) params.jenis_po = filter.jenis_po;
+      if (filter.tanggal_po) {
+        params.tanggal_dari = filter.tanggal_po;
+        params.tanggal_sampai = filter.tanggal_po;
+      }
       const res = await poApi.downloadRekapPDF(params);
       const blob = new Blob([res.data], { type: "application/pdf" });
       const url = URL.createObjectURL(blob);
@@ -191,7 +222,12 @@ export default function POPage() {
       <div className="page-header">
         <div>
           <h1 className="page-title">Daftar Purchase Order</h1>
-          <p className="page-subtitle">{filtered.length} PO ditemukan</p>
+          <p className="page-subtitle">
+            {pagination.total} PO ditemukan
+            {filter.tanggal_po
+              ? ` · Tanggal ${formatDate(filter.tanggal_po)}`
+              : " · Semua tanggal"}
+          </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           {isAdmin && (
@@ -300,7 +336,7 @@ export default function POPage() {
 
       <div className="card">
         {/* Filter Bar */}
-        <div className="filter-bar">
+        <div className="filter-bar" style={{ flexWrap: "wrap", gap: 10 }}>
           <div className="search-box">
             <span className="search-box-icon">🔍</span>
             <input
@@ -309,6 +345,30 @@ export default function POPage() {
               onChange={e => setFilter({ ...filter, search: e.target.value })}
             />
           </div>
+          <label className="form-group" style={{ margin: 0, minWidth: 170 }}>
+            <span className="form-label" style={{ marginBottom: 4 }}>Tanggal PO</span>
+            <input
+              type="date"
+              className="form-control"
+              value={filter.tanggal_po}
+              onChange={e => setFilter({ ...filter, tanggal_po: e.target.value })}
+              aria-label="Filter tanggal PO"
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setFilter({ ...filter, tanggal_po: getTodayDateInputValue() })}
+          >
+            Hari ini
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setFilter({ ...filter, tanggal_po: "" })}
+          >
+            Semua tanggal
+          </button>
           {(!user || user.role !== 'operator') && (
             <select
               className="form-control"
@@ -344,14 +404,30 @@ export default function POPage() {
             <option value="ops">⚙️ Operasional / OPS</option>
           </select>
         </div>
+        <div style={{
+          margin: "0 0 16px",
+          padding: "10px 12px",
+          borderRadius: 8,
+          background: "#f8fafc",
+          color: "var(--color-muted)",
+          fontSize: 12,
+        }}>
+          Pemetaan supplier mengikuti dapur pada PO. Buka <strong>Supplier &amp; nota</strong> untuk memetakan item dan mencatat nota aktual per supplier.
+        </div>
 
         {loading ? (
           <div className="loading-overlay"><div className="spinner" style={{ width: 32, height: 32 }}></div></div>
         ) : filtered.length === 0 ? (
           <div className="empty-state">
             <div className="empty-state-icon">📋</div>
-            <div className="empty-state-title">Belum ada PO</div>
-            <div className="empty-state-sub">Buat PO manual atau import dari tabel untuk memulai</div>
+            <div className="empty-state-title">
+              {filter.tanggal_po ? "Belum ada PO pada tanggal ini" : "Tidak ada PO yang cocok"}
+            </div>
+            <div className="empty-state-sub">
+              {filter.tanggal_po
+                ? "Pilih tanggal lain atau tampilkan semua tanggal untuk melihat PO lainnya."
+                : "Coba ubah filter atau buat PO baru."}
+            </div>
           </div>
         ) : (
           <div className="table-wrapper">
@@ -409,7 +485,13 @@ export default function POPage() {
                     <td><StatusBadge status={po.status} /></td>
                     <td>
                       <div style={{ display: "flex", gap: 6 }}>
-                        <Link href={`/po/${po.id}`} className="btn btn-ghost btn-sm">👁 Detail</Link>
+                        {canManageSupplierReceipts ? (
+                          <Link href={`/po/${po.id}#supplier-receipts`} className="btn btn-primary btn-sm">
+                            🧾 Supplier &amp; nota
+                          </Link>
+                        ) : (
+                          <Link href={`/po/${po.id}`} className="btn btn-ghost btn-sm">👁 Detail</Link>
+                        )}
                         {po.status === "draft" && canApprove && (
                           <button className="btn btn-success btn-sm" onClick={() => handleApprove(po.id)} title="Approve PO">
                             ✓ Approve

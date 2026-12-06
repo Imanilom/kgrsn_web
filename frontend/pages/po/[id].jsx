@@ -148,6 +148,21 @@ export default function PODetail() {
   }, [canManageSupplierReceipts]);
 
   useEffect(() => {
+    if (
+      !router.isReady
+      || !router.asPath.includes("#supplier-receipts")
+      || !supplierReceiptStatus
+    ) return undefined;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("supplier-receipts")?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [router.asPath, router.isReady, supplierReceiptStatus]);
+
+  useEffect(() => {
     if (receiptSupplierId == null) return undefined;
     const frame = requestAnimationFrame(() => {
       document.getElementById("supplier-receipt-form")?.scrollIntoView({
