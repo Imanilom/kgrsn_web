@@ -874,6 +874,11 @@ class SupplierMergeRequest(BaseModel):
     target_supplier_id: int
 
 
+class SupplierMergeGroupRequest(BaseModel):
+    source_supplier_ids: List[int] = Field(min_length=1)
+    target_supplier_id: int = Field(gt=0)
+
+
 class SupplierOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

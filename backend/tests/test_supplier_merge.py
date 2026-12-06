@@ -14,6 +14,7 @@ from routers.supplier import (
     _supplier_merge_integrity_detail,
     merge_duplicate_suppliers,
     merge_supplier,
+    merge_supplier_group,
 )
 
 
@@ -366,6 +367,54 @@ class SupplierMergeTests(unittest.TestCase):
         self.assertEqual(len(transactions), 1)
         self.assertEqual(transactions[0].supplier_id, primary.id)
         self.assertEqual(transactions[0].total, Decimal("300.00"))
+
+    def test_manual_group_merge_combines_multiple_same_po_transactions_atomically(self):
+        primary = models.Supplier(kode="SUP-GROUP-PRIMARY", nama="Supplier Utama")
+        sources = [
+            models.Supplier(kode="SUP-GROUP-SOURCE-1", nama="Nama Lama Satu"),
+            models.Supplier(kode="SUP-GROUP-SOURCE-2", nama="Nama Lama Dua"),
+        ]
+        self.db.add_all([primary, *sources])
+        po = models.PurchaseOrder(
+            nomor_po="PO-MERGE-GROUP",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 1, 1),
+        )
+        self.db.add(po)
+        self.db.flush()
+        transactions = [
+            models.TransaksiBelanja(
+                nomor_transaksi=f"BLJ-MERGE-GROUP-{index}",
+                tanggal_belanja=date(2026, 1, 1),
+                supplier_id=supplier.id,
+                total=Decimal(str(index * 100)),
+                status=models.BelanjaStatus.draft,
+                auto_po_id=po.id,
+                receipt_status="pending",
+            )
+            for index, supplier in enumerate([primary, *sources], start=1)
+        ]
+        self.db.add_all(transactions)
+        self.db.commit()
+
+        result = merge_supplier_group(
+            schemas.SupplierMergeGroupRequest(
+                source_supplier_ids=[supplier.id for supplier in sources],
+                target_supplier_id=primary.id,
+            ),
+            self.db,
+            None,
+        )
+
+        self.assertEqual(result["merged_count"], 2)
+        self.assertEqual(result["target_supplier_id"], primary.id)
+        self.assertTrue(all(not self.db.get(models.Supplier, source.id).is_active for source in sources))
+        merged_transactions = self.db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.auto_po_id == po.id
+        ).all()
+        self.assertEqual(len(merged_transactions), 1)
+        self.assertEqual(merged_transactions[0].supplier_id, primary.id)
+        self.assertEqual(merged_transactions[0].total, Decimal("600.00"))
 
 
 if __name__ == "__main__":

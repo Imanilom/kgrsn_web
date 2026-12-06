@@ -23,6 +23,8 @@ export default function SupplierPage() {
   const [manualMergeSourceId, setManualMergeSourceId] = useState("");
   const [manualMergeTargetId, setManualMergeTargetId] = useState("");
   const [mergingManual, setMergingManual] = useState(false);
+  const [mergeTargetByGroup, setMergeTargetByGroup] = useState({});
+  const [mergingGroupKey, setMergingGroupKey] = useState("");
   const [showImport, setShowImport] = useState(false);
   const [editId, setEditId] = useState(null);
   const [form, setForm] = useState({
@@ -72,6 +74,42 @@ export default function SupplierPage() {
       setError(err.response?.data?.detail || "Gagal menggabungkan supplier.");
     } finally {
       setMergingManual(false);
+    }
+  };
+
+  const handleMergeGroup = async (group, targetId) => {
+    const targetSupplierId = Number(targetId);
+    const target = group.find(supplier => supplier.id === targetSupplierId);
+    const sourceSupplierIds = group
+      .filter(supplier => supplier.id !== targetSupplierId)
+      .map(supplier => supplier.id);
+    if (!target || sourceSupplierIds.length === 0) {
+      setError("Pilih supplier utama untuk kelompok ini.");
+      return;
+    }
+    if (!confirm(
+      `Gabungkan ${sourceSupplierIds.length} supplier lain ke "${target.nama}"? Riwayat dan transaksi yang sedang berlangsung akan dialihkan. Transaksi pada PO yang sama, nota, hutang, serta pembayaran akan digabung agar tidak bentrok.`
+    )) return;
+
+    const groupKey = group.map(supplier => supplier.id).join("-");
+    setMergingGroupKey(groupKey);
+    setError("");
+    try {
+      const response = await supplierApi.mergeGroup({
+        source_supplier_ids: sourceSupplierIds,
+        target_supplier_id: targetSupplierId,
+      });
+      setSuccess(response.data.message);
+      setMergeTargetByGroup(current => {
+        const updated = { ...current };
+        delete updated[groupKey];
+        return updated;
+      });
+      await load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menggabungkan kelompok supplier.");
+    } finally {
+      setMergingGroupKey("");
     }
   };
 
@@ -303,28 +341,61 @@ export default function SupplierPage() {
               Duplikat nama: {duplicateCandidates.length} kelompok · {duplicateSupplierCount} supplier
             </h2>
             {canMergeSuppliers && (
-              <button className="btn btn-primary" onClick={handleMergeDuplicates} disabled={merging}>
+              <button className="btn btn-primary" onClick={handleMergeDuplicates} disabled={merging || !!mergingGroupKey}>
                 {merging ? "Menggabungkan..." : `Gabungkan Otomatis (${duplicateCandidates.reduce((sum, group) => sum + group.length - 1, 0)})`}
               </button>
             )}
           </div>
           <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
-            Nama dicocokkan tanpa membedakan huruf besar-kecil, spasi, tanda baca, atau aksen. Sistem mempertahankan supplier dengan riwayat terbanyak; jika sama, memilih profil paling lengkap.
+            Nama dikelompokkan tanpa membedakan huruf besar-kecil, spasi, tanda baca, atau aksen. Pilih supplier utama pada tiap kelompok untuk menggabungkan supplier lainnya secara manual, atau gunakan penggabungan otomatis.
           </p>
           <div style={{ display: "grid", gap: 8 }}>
-            {duplicateCandidates.map(group => (
-              <div key={group.map(s => s.id).join("-")} style={{
+            {duplicateCandidates.map(group => {
+              const groupKey = group.map(supplier => supplier.id).join("-");
+              const targetId = mergeTargetByGroup[groupKey] || "";
+              return (
+              <div key={groupKey} style={{
                 display: "flex", alignItems: "center", justifyContent: "space-between",
-                gap: 12, padding: "10px 12px", background: "#f8fafc", borderRadius: 8,
+                gap: 12, flexWrap: "wrap", padding: "10px 12px", background: "#f8fafc", borderRadius: 8,
               }}>
                 <span style={{ fontSize: 13 }}>
-                  <strong>{group[0].nama}</strong> · {group.length} supplier
+                  <strong>{group[0].nama}</strong> · {group.length} supplier dengan nama serupa
                   <span style={{ color: "var(--text-secondary)" }}>
-                    {" "}({group.slice(0, 4).map(s => s.kode).join(", ")}{group.length > 4 ? `, +${group.length - 4} lainnya` : ""})
+                    {" "}({group.slice(0, 4).map(s => `${s.nama} · ${s.kode}`).join(", ")}{group.length > 4 ? `, +${group.length - 4} lainnya` : ""})
                   </span>
                 </span>
+                {canMergeSuppliers && (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <select
+                      className="form-control"
+                      aria-label={`Pilih supplier utama untuk ${group[0].nama}`}
+                      value={targetId}
+                      disabled={!!mergingGroupKey}
+                      onChange={event => setMergeTargetByGroup(current => ({
+                        ...current,
+                        [groupKey]: event.target.value,
+                      }))}
+                      style={{ minWidth: 220 }}
+                    >
+                      <option value="">Pilih supplier utama...</option>
+                      {group.map(supplier => (
+                        <option key={supplier.id} value={supplier.id}>
+                          {supplier.nama} · {supplier.kode}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={!targetId || !!mergingGroupKey}
+                      onClick={() => handleMergeGroup(group, targetId)}
+                    >
+                      {mergingGroupKey === groupKey ? "Menggabungkan..." : `Gabungkan ${group.length - 1} lainnya`}
+                    </button>
+                  </div>
+                )}
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

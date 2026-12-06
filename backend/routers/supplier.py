@@ -357,6 +357,63 @@ def merge_supplier(
         raise
 
 
+@router.post("/merge-group")
+def merge_supplier_group(
+    payload: schemas.SupplierMergeGroupRequest,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin
+    )),
+):
+    source_ids = payload.source_supplier_ids
+    if len(source_ids) != len(set(source_ids)):
+        raise HTTPException(status_code=400, detail="Supplier sumber tidak boleh dipilih lebih dari sekali.")
+    if payload.target_supplier_id in source_ids:
+        raise HTTPException(status_code=400, detail="Supplier utama tidak boleh menjadi supplier sumber.")
+
+    suppliers = db.query(models.Supplier).filter(
+        models.Supplier.id.in_([*source_ids, payload.target_supplier_id])
+    ).with_for_update().all()
+    suppliers_by_id = {supplier.id: supplier for supplier in suppliers}
+    if len(suppliers_by_id) != len(source_ids) + 1:
+        raise HTTPException(status_code=404, detail="Satu atau lebih supplier tidak ditemukan.")
+    if any(not suppliers_by_id[supplier_id].is_active for supplier_id in source_ids):
+        raise HTTPException(status_code=400, detail="Supplier sumber harus berstatus aktif.")
+    if not suppliers_by_id[payload.target_supplier_id].is_active:
+        raise HTTPException(status_code=400, detail="Supplier utama harus berstatus aktif.")
+
+    try:
+        for source_id in source_ids:
+            _merge_supplier_records(source_id, payload.target_supplier_id, db)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        logger.exception(
+            "Supplier group merge failed during commit (source_ids=%s, target_id=%s)",
+            source_ids,
+            payload.target_supplier_id,
+        )
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_supplier_merge_integrity_detail(
+                exc,
+                db,
+                [*source_ids, payload.target_supplier_id],
+            ),
+        ) from exc
+
+    return {
+        "message": f"{len(source_ids)} supplier berhasil digabung.",
+        "merged_count": len(source_ids),
+        "source_supplier_ids": source_ids,
+        "target_supplier_id": payload.target_supplier_id,
+        "target_supplier_nama": suppliers_by_id[payload.target_supplier_id].nama,
+    }
+
+
 @router.post("/merge-duplicates")
 def merge_duplicate_suppliers(
     db: Session = Depends(get_db),
