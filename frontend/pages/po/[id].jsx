@@ -333,6 +333,19 @@ export default function PODetail() {
       setError("Simpan perubahan supplier terlebih dahulu. Setelah pemetaan diperbarui, buka supplier yang benar untuk mencatat nota.");
       return;
     }
+    const overReceivedDetail = receiptForm.details.find(detail => (
+      detail.po_detail_id
+      && Number(detail.qty_diterima || 0) > Number(detail.qty_sisa ?? detail.qty_rencana ?? 0)
+    ));
+    if (overReceivedDetail) {
+      setError(
+        `Qty nota ${overReceivedDetail.qty_diterima} ${overReceivedDetail.satuan || ""} untuk `
+        + `${overReceivedDetail.nama_item} melebihi sisa PO ${overReceivedDetail.qty_sisa ?? 0} `
+        + `${overReceivedDetail.satuan || ""}. Qty yang sudah diterima (${overReceivedDetail.qty_diterima_sebelumnya ?? 0}) `
+        + "tidak perlu dimasukkan lagi."
+      );
+      return;
+    }
     const missingActualPrice = receiptForm.details.find(detail => (
       Number(detail.qty_diterima) > 0 && String(detail.harga_satuan).trim() === ""
     ));
@@ -1069,7 +1082,7 @@ export default function PODetail() {
                             <td>{detail.po_detail_id ? formatRupiah(detail.harga_rencana ?? detail.harga_satuan) : "—"}</td>
                             <td>{detail.qty_diterima_sebelumnya ?? "—"}</td>
                             <td>{detail.qty_sisa ?? "—"} {detail.satuan || ""}</td>
-                            <td><input className="form-control" type="number" min="0" step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
+                            <td><input className="form-control" type="number" min="0" max={detail.qty_sisa ?? detail.qty_rencana} step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
                               onChange={event => updateReceiptDetail(index, {
                                 qty_diterima: event.target.value,
                                 shortage_action: "",
