@@ -231,6 +231,11 @@ def migrate_po_supplier_shortage_tracking(connection):
                 "ALTER TABLE po_supplier_receipt_detail "
                 "ADD COLUMN qty_kurang DECIMAL(10, 3) NOT NULL DEFAULT 0"
             ))
+        if "faktor_konversi" not in columns:
+            connection.execute(text(
+                "ALTER TABLE po_supplier_receipt_detail "
+                "ADD COLUMN faktor_konversi DECIMAL(15, 9) NOT NULL DEFAULT 1"
+            ))
         if "shortage_action" not in columns:
             connection.execute(text(
                 "ALTER TABLE po_supplier_receipt_detail ADD COLUMN shortage_action VARCHAR(20) NULL"

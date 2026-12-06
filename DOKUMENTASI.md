@@ -547,8 +547,9 @@ Dockerfile:
 
 1. Transaksi belanja dicatat dengan item, supplier, tanggal, dan bukti bila relevan.
 2. Item dapat dicocokkan terhadap PO dan dialokasikan; transaksi dapat memperbarui status pembelian PO/invoice melalui helper sinkronisasi.
-3. Pembayaran belanja dan konsolidasi hutang mencatat penyelesaian kewajiban supplier.
-4. Status hutang belanja tertentu disinkronkan saat startup aplikasi.
+3. Nota supplier dapat memakai satuan invoice yang berbeda dari satuan PO. Qty nota dikalikan faktor konversi untuk memenuhi qty PO, sedangkan total aktual dihitung dari qty nota dikali harga per satuan invoice.
+4. Pembayaran belanja dan konsolidasi hutang mencatat penyelesaian kewajiban supplier.
+5. Status hutang belanja tertentu disinkronkan saat startup aplikasi.
 
 ### Kas dan pelaporan
 

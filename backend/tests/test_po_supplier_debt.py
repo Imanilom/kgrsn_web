@@ -461,6 +461,62 @@ class POSupplierDebtTests(unittest.TestCase):
 
         self.assertTrue(transaction.nomor_nota_supplier.startswith("AUTO-NOTA/"))
 
+    def test_receipt_unit_conversion_keeps_note_total_and_po_quantity_consistent(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.qty = Decimal("5957")
+        self.po_detail.satuan = "pcs"
+        self.po_detail.harga_satuan = Decimal("20000")
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-KULIT-DIMSUM",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("43"),
+                    satuan="kg",
+                    faktor_konversi=Decimal("138.534883721"),
+                    harga_satuan=Decimal("20000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        transaction_detail = self.db.query(models.TransaksiBelanjDetail).filter_by(
+            transaksi_id=transaction.id
+        ).one()
+        allocation = self.db.query(models.BelanjaPOAlokasi).filter_by(
+            po_detail_id=self.po_detail.id
+        ).one()
+        receipt_detail = self.db.query(models.POSupplierReceiptDetail).one()
+        debt = self.db.get(models.HutangSupplier, transaction.hutang_id)
+        status = get_po_supplier_receipt_status(self.db, self.po)
+        supplier_status = next(
+            row for row in status["suppliers"]
+            if row["supplier_id"] == self.supplier.id
+        )
+
+        self.assertEqual(transaction.total, Decimal("860000.00"))
+        self.assertEqual(transaction_detail.qty_beli, Decimal("43.000"))
+        self.assertEqual(transaction_detail.satuan, "kg")
+        self.assertEqual(transaction_detail.harga_satuan, Decimal("20000.00"))
+        self.assertEqual(allocation.qty_alokasi, Decimal("5957.000"))
+        self.assertEqual(allocation.subtotal, Decimal("860000.00"))
+        self.assertEqual(receipt_detail.faktor_konversi, Decimal("138.534883721"))
+        self.assertEqual(receipt_detail.satuan, "kg")
+        self.assertEqual(debt.jumlah, Decimal("860000.00"))
+        self.assertEqual(supplier_status["details"][0]["qty_diterima"], 5957)
+        self.assertEqual(supplier_status["details"][0]["qty_sisa"], 0)
+        self.assertEqual(supplier_status["details"][0]["satuan_nota_terakhir"], "kg")
+        self.assertEqual(supplier_status["details"][0]["faktor_konversi_terakhir"], 138.534883721)
+
     def test_raw_po_item_supplier_mapping_updates_existing_estimate_and_debt(self):
         self.po_detail.supplier_id = self.supplier.id
         create_provisional_supplier_purchases(self.db, self.po, user_id=1)
@@ -1541,6 +1597,7 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertIn("status", allocation_columns)
         self.assertIn("keterangan", allocation_columns)
         self.assertIn("qty_kurang", receipt_columns)
+        self.assertIn("faktor_konversi", receipt_columns)
         self.assertIn("shortage_action", receipt_columns)
         self.assertIn("target_po_id", receipt_columns)
 

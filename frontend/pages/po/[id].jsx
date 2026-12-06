@@ -240,9 +240,12 @@ export default function PODetail() {
       nomor_nota: "",
       details: supplier.details.map(detail => ({
         ...detail,
+        satuan_po: detail.satuan,
         supplier_id: String(supplier.supplier_id),
         supplier_nama: supplier.supplier_nama,
         qty_diterima: "",
+        satuan: detail.satuan_nota_terakhir || detail.satuan,
+        faktor_konversi: String(detail.faktor_konversi_terakhir || 1),
         qty_diterima_sebelumnya: detail.qty_diterima,
         harga_satuan: "",
       })),
@@ -298,6 +301,8 @@ export default function PODetail() {
       details: current.details.map(detail => ({
         ...detail,
         qty_diterima: String(detail.qty_sisa ?? detail.qty_rencana ?? 0),
+        satuan: detail.satuan_po || detail.satuan,
+        faktor_konversi: "1",
         harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan ?? 0),
         shortage_action: "",
         target_po_id: "",
@@ -305,8 +310,42 @@ export default function PODetail() {
     }));
   };
 
+  const getReceiptQtyInPoUnit = (detail) => {
+    const qty = Number(detail.qty_diterima) || 0;
+    const factor = Number(detail.faktor_konversi) || 0;
+    return detail.po_detail_id ? qty * factor : qty;
+  };
+
+  const fillConversionToRemaining = (index) => {
+    const detail = receiptForm.details[index];
+    const qty = Number(detail.qty_diterima) || 0;
+    const remaining = Number(detail.qty_sisa) || 0;
+    if (qty <= 0 || remaining <= 0) {
+      setError("Isi qty nota dan pastikan sisa PO masih lebih dari 0 untuk menghitung konversi.");
+      return;
+    }
+    updateReceiptDetail(index, {
+      faktor_konversi: (remaining / qty).toFixed(9),
+      shortage_action: "",
+      target_po_id: "",
+    });
+    setError("");
+  };
+
   const getReceiptShortage = (detail) => Math.max(
-    Number(detail.qty_sisa || 0) - (Number(detail.qty_diterima) || 0),
+    Number(detail.qty_sisa || 0) - getReceiptQtyInPoUnit(detail),
+    0,
+  );
+
+  const getReceiptPriceDifference = (detail) => {
+    const factor = Number(detail.faktor_konversi) || 0;
+    if (!detail.po_detail_id || !factor || detail.harga_satuan === "") return "—";
+    const actualPriceInPoUnit = Number(detail.harga_satuan || 0) / factor;
+    return formatRupiah(actualPriceInPoUnit - Number(detail.harga_rencana ?? 0));
+  };
+
+  const receiptTotal = receiptForm.details.reduce(
+    (total, detail) => total + (Number(detail.qty_diterima) || 0) * (Number(detail.harga_satuan) || 0),
     0,
   );
 
@@ -319,6 +358,7 @@ export default function PODetail() {
         nama_item: "",
         satuan: "pcs",
         qty_diterima: "",
+        faktor_konversi: "1",
         harga_satuan: "",
       }],
     }));
@@ -333,16 +373,27 @@ export default function PODetail() {
       setError("Simpan perubahan supplier terlebih dahulu. Setelah pemetaan diperbarui, buka supplier yang benar untuk mencatat nota.");
       return;
     }
+    const invalidConversion = receiptForm.details.find(detail => (
+      detail.po_detail_id
+      && Number(detail.qty_diterima || 0) > 0
+      && (Number(detail.faktor_konversi) <= 0 || getReceiptQtyInPoUnit(detail) <= 0)
+    ));
+    if (invalidConversion) {
+      setError(`Isi faktor konversi lebih dari 0 untuk ${invalidConversion.nama_item}.`);
+      return;
+    }
     const overReceivedDetail = receiptForm.details.find(detail => (
       detail.po_detail_id
-      && Number(detail.qty_diterima || 0) > Number(detail.qty_sisa ?? detail.qty_rencana ?? 0)
+      && Math.round(getReceiptQtyInPoUnit(detail) * 1000) / 1000
+        > Math.round(Number(detail.qty_sisa ?? detail.qty_rencana ?? 0) * 1000) / 1000
     ));
     if (overReceivedDetail) {
       setError(
-        `Qty nota ${overReceivedDetail.qty_diterima} ${overReceivedDetail.satuan || ""} untuk `
-        + `${overReceivedDetail.nama_item} melebihi sisa PO ${overReceivedDetail.qty_sisa ?? 0} `
-        + `${overReceivedDetail.satuan || ""}. Qty yang sudah diterima (${overReceivedDetail.qty_diterima_sebelumnya ?? 0}) `
-        + "tidak perlu dimasukkan lagi."
+        `Qty nota ${overReceivedDetail.qty_diterima} ${overReceivedDetail.satuan || ""} `
+        + `setara ${getReceiptQtyInPoUnit(overReceivedDetail).toFixed(3)} ${overReceivedDetail.satuan_po || ""}, `
+        + `melebihi sisa PO ${overReceivedDetail.qty_sisa ?? 0} ${overReceivedDetail.satuan_po || ""}. `
+        + `Qty PO yang sudah diterima (${overReceivedDetail.qty_diterima_sebelumnya ?? 0}) `
+        + `${overReceivedDetail.satuan_po || ""} tidak perlu dimasukkan lagi.`
       );
       return;
     }
@@ -377,6 +428,7 @@ export default function PODetail() {
           nama_item: detail.nama_item,
           satuan: detail.satuan,
           qty_diterima: Number(detail.qty_diterima) || 0,
+          faktor_konversi: Number(detail.faktor_konversi) || 1,
           harga_satuan: Number(detail.harga_satuan) || 0,
           ...(final ? {
             shortage_action: detail.shortage_action || null,
@@ -1014,7 +1066,7 @@ export default function PODetail() {
               {receiptSupplierId === supplier.supplier_id && (
                 <div id="supplier-receipt-form" style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
                   <div className="alert alert-info" style={{ marginBottom: 10 }}>
-                    Isi qty dan harga sesuai nota yang diterima. Nilai estimasi PO tidak otomatis dianggap pembelian.
+                    Isi qty, satuan, dan harga sesuai nota. Jika satuan nota berbeda dari PO, masukkan faktor konversi ke satuan PO; total nota dihitung dari qty nota × harga per satuan nota. Nilai estimasi PO bukan nilai pembelian aktual.
                     Gunakan “Sesuai rencana semua” hanya jika qty dan harga pada nota memang sama dengan rencana.
                   </div>
                   <div className="alert alert-warning" style={{ marginBottom: 10 }}>
@@ -1034,7 +1086,7 @@ export default function PODetail() {
                   </div>
                   <div className="table-wrapper">
                     <table>
-                      <thead><tr><th>Item</th><th>Qty rencana</th><th>Harga rencana</th><th>Diterima</th><th>Sisa</th><th>Qty nota ini</th><th>Harga aktual</th><th>Selisih harga</th><th>Status</th><th>Keputusan sisa</th></tr></thead>
+                      <thead><tr><th>Item</th><th>Qty rencana PO</th><th>Harga rencana / unit PO</th><th>Diterima PO</th><th>Sisa PO</th><th>Qty & satuan nota</th><th>Konversi ke unit PO</th><th>Harga / unit nota</th><th>Selisih / unit PO</th><th>Status</th><th>Keputusan sisa</th></tr></thead>
                       <tbody>
                         {receiptForm.details.map((detail, index) => (
                           <tr key={`${detail.po_detail_id || "extra"}-${index}`}>
@@ -1078,26 +1130,60 @@ export default function PODetail() {
                                   onChange={event => updateReceiptDetail(index, { nama_item: event.target.value })} />
                               )}
                             </td>
-                            <td>{detail.qty_rencana ?? "—"} {detail.satuan || ""}</td>
+                            <td>{detail.qty_rencana ?? "—"} {detail.satuan_po || detail.satuan || ""}</td>
                             <td>{detail.po_detail_id ? formatRupiah(detail.harga_rencana ?? detail.harga_satuan) : "—"}</td>
-                            <td>{detail.qty_diterima_sebelumnya ?? "—"}</td>
-                            <td>{detail.qty_sisa ?? "—"} {detail.satuan || ""}</td>
-                            <td><input className="form-control" type="number" min="0" max={detail.qty_sisa ?? detail.qty_rencana} step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
-                              onChange={event => updateReceiptDetail(index, {
-                                qty_diterima: event.target.value,
-                                shortage_action: "",
-                                target_po_id: "",
-                              })} /></td>
+                            <td>{detail.qty_diterima_sebelumnya ?? "—"} {detail.po_detail_id ? detail.satuan_po || detail.satuan || "" : ""}</td>
+                            <td>{detail.qty_sisa ?? "—"} {detail.satuan_po || detail.satuan || ""}</td>
+                            <td style={{ minWidth: 155 }}>
+                              <input className="form-control" type="number" min="0"
+                                max={detail.po_detail_id && Number(detail.faktor_konversi) > 0
+                                  ? Number(detail.qty_sisa || 0) / Number(detail.faktor_konversi)
+                                  : undefined}
+                                step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
+                                onChange={event => updateReceiptDetail(index, {
+                                  qty_diterima: event.target.value,
+                                  shortage_action: "",
+                                  target_po_id: "",
+                                })} />
+                              <input className="form-control" type="text" maxLength="20" placeholder="Satuan nota"
+                                value={detail.satuan || ""}
+                                onChange={event => updateReceiptDetail(index, { satuan: event.target.value })}
+                                style={{ marginTop: 4 }} />
+                              {detail.po_detail_id && (
+                                <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
+                                  Setara {getReceiptQtyInPoUnit(detail).toFixed(3)} {detail.satuan_po || ""}
+                                </small>
+                              )}
+                            </td>
+                            <td style={{ minWidth: 150 }}>
+                              {detail.po_detail_id ? (
+                                <>
+                                  <input className="form-control" type="number" min="0.000000001" step="0.000000001"
+                                    aria-label={`Faktor konversi untuk ${detail.nama_item}`}
+                                    value={detail.faktor_konversi}
+                                    onChange={event => updateReceiptDetail(index, {
+                                      faktor_konversi: event.target.value,
+                                      shortage_action: "",
+                                      target_po_id: "",
+                                    })} />
+                                  <button type="button" className="btn btn-ghost btn-sm" style={{ marginTop: 4 }}
+                                    onClick={() => fillConversionToRemaining(index)}>
+                                    Konversi ke sisa PO
+                                  </button>
+                                  <small style={{ display: "block", color: "var(--color-muted)", marginTop: 3 }}>
+                                    unit PO per 1 {detail.satuan || "unit nota"}
+                                  </small>
+                                </>
+                              ) : "—"}
+                            </td>
                             <td><input className="form-control" type="number" min="0" step="0.01" placeholder="Harga aktual" value={detail.harga_satuan}
                               onChange={event => updateReceiptDetail(index, { harga_satuan: event.target.value })} /></td>
-                            <td>{detail.po_detail_id && detail.harga_satuan !== ""
-                              ? formatRupiah((Number(detail.harga_satuan) || 0) - (Number(detail.harga_rencana ?? detail.harga_satuan) || 0))
-                              : "—"}</td>
+                            <td>{getReceiptPriceDifference(detail)}</td>
                             <td>{!detail.po_detail_id
                               ? "Tambahan"
                               : Number(detail.qty_diterima) <= 0
                                 ? "Belum"
-                                : Number(detail.qty_diterima) < Number(detail.qty_sisa || 0)
+                                : getReceiptQtyInPoUnit(detail) < Number(detail.qty_sisa || 0)
                                   ? "Sebagian"
                                   : "Selesai"}</td>
                             <td>
@@ -1129,11 +1215,11 @@ export default function PODetail() {
                                     </select>
                                   )}
                                   <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
-                                    Kurang {getReceiptShortage(detail)} {detail.satuan || ""}
+                                    Kurang {getReceiptShortage(detail)} {detail.satuan_po || detail.satuan || ""}
                                   </small>
                                   {detail.shortage_action === "stock" && (
                                     <small style={{ display: "block", color: "#166534", marginTop: 4 }}>
-                                      Qty PO tetap {detail.qty_rencana}; pembelian aktual {detail.qty_diterima}.
+                                      Qty PO tetap {detail.qty_rencana} {detail.satuan_po || detail.satuan}; pembelian aktual {detail.qty_diterima} {detail.satuan}.
                                     </small>
                                   )}
                                 </div>
@@ -1143,6 +1229,12 @@ export default function PODetail() {
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginTop: 12, padding: 12, borderRadius: 8, background: "#f8fafc" }}>
+                    <span style={{ fontSize: 13, color: "var(--color-muted)" }}>
+                      Total nota sementara · qty nota × harga satuan nota
+                    </span>
+                    <strong style={{ fontSize: 18 }}>{formatRupiah(receiptTotal)}</strong>
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
                     {changedReceiptSupplierCount > 0 && (

@@ -401,8 +401,9 @@ class POSupplierReceiptDetail(BaseModel):
     po_detail_id: Optional[int] = None
     item_id: Optional[int] = None
     nama_item: Optional[str] = None
-    satuan: Optional[str] = None
+    satuan: Optional[str] = Field(default=None, max_length=20)
     qty_diterima: Decimal = Field(ge=0)
+    faktor_konversi: Decimal = Field(default=Decimal("1"), gt=0, allow_inf_nan=False)
     harga_satuan: Decimal = Field(ge=0)
     shortage_action: Optional[Literal["cancel", "follow_up", "transfer", "stock"]] = None
     target_po_id: Optional[int] = Field(default=None, gt=0)

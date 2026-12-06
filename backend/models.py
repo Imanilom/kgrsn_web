@@ -1003,6 +1003,7 @@ class POSupplierReceiptDetail(Base):
     nama_item = Column(String(200), nullable=False)
     satuan = Column(String(20), nullable=True)
     qty_diterima = Column(Numeric(10, 3), nullable=False, default=0)
+    faktor_konversi = Column(Numeric(15, 9), nullable=False, default=1, server_default="1")
     harga_satuan = Column(Numeric(15, 2), nullable=False, default=0)
     subtotal = Column(Numeric(15, 2), nullable=False, default=0)
     tambahan = Column(Boolean, nullable=False, default=False)

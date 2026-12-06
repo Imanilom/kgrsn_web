@@ -146,7 +146,13 @@ export default function BelanjaDetail() {
         </div>
         {data.details?.map((d, idx) => {
           const totalAlokasiQty = d.alokasi?.reduce((s, a) => s + a.qty_alokasi, 0) || 0;
-          const sisaQty = d.qty_beli - totalAlokasiQty;
+          const hasUnitConversion = d.alokasi?.some(a => (
+            a.po_detail_id
+            && a.satuan_po
+            && d.satuan
+            && a.satuan_po.trim().toLocaleLowerCase() !== d.satuan.trim().toLocaleLowerCase()
+          ));
+          const sisaQty = hasUnitConversion ? null : d.qty_beli - totalAlokasiQty;
           return (
             <div key={d.id} style={{
               border: "1px solid var(--color-border)", borderRadius: 10, marginBottom: 12,
@@ -167,7 +173,9 @@ export default function BelanjaDetail() {
                   <div style={{ fontWeight: 800, fontSize: 16 }} className="rupiah">{formatRupiah(d.subtotal)}</div>
                   {d.alokasi?.length > 0 && (
                     <div style={{ fontSize: 11, color: sisaQty > 0 ? "#f59e0b" : "#22c55e", marginTop: 2 }}>
-                      {sisaQty > 0
+                      {hasUnitConversion
+                        ? "✓ Nota dikonversi ke satuan PO"
+                        : sisaQty > 0
                         ? `⚠️ ${sisaQty} ${d.satuan} belum dialokasi`
                         : `✓ Semua ${isEstimate ? "rencana " : ""}dialokasi ke ${d.alokasi.length} PO`}
                     </div>
@@ -256,7 +264,7 @@ export default function BelanjaDetail() {
                         </td>
                         <td style={{ padding: "8px 16px", color: "var(--color-muted)" }}>{formatDate(a.tanggal_po)}</td>
                         <td style={{ padding: "8px 16px" }}>{a.dapur || "—"}</td>
-                        <td style={{ padding: "8px 16px", textAlign: "right", fontWeight: 700 }}>{a.qty_alokasi} {d.satuan}</td>
+                        <td style={{ padding: "8px 16px", textAlign: "right", fontWeight: 700 }}>{a.qty_alokasi} {a.satuan_po || d.satuan}</td>
                         <td style={{ padding: "8px 16px", textAlign: "right" }} className="rupiah">{formatRupiah(a.subtotal)}</td>
                         <td style={{ padding: "8px 16px", textAlign: "center" }}>
                           <Link href={`/po/${a.po_id}#supplier-receipts`} className="btn btn-ghost btn-sm" style={{ fontSize: 11 }}>
