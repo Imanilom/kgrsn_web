@@ -1239,10 +1239,30 @@ export default function PODetail() {
                         Sisa belum dibeli: {remainingQty} {item.satuan || ""}
                       </div>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-                        {canManageSupplierReceipts && receiptSupplier?.has_remaining_qty && (
+                        {canManageSupplierReceipts
+                          && receiptSupplier?.has_remaining_qty
+                          && receiptSupplier.receipt_status !== "confirmed" && (
                           <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
                             Catat nota
                           </button>
+                        )}
+                        {receiptSupplier?.receipt_status === "confirmed"
+                          && receiptSupplier.has_remaining_qty
+                          && isAdmin && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => openTransactionEdit(receiptSupplier.transaksi_id)}
+                          >
+                            Edit qty nota final
+                          </button>
+                        )}
+                        {receiptSupplier?.receipt_status === "confirmed"
+                          && receiptSupplier.has_remaining_qty
+                          && !isAdmin && (
+                          <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
+                            Nota final sudah dicatat; hubungi admin untuk koreksi qty
+                          </span>
                         )}
                         {isAdmin && (
                           <Link

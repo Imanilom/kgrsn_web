@@ -130,7 +130,29 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
             harga_jual=Decimal("650"),
             subtotal=Decimal("260"),
         )
+        receipt = models.POSupplierReceipt(
+            transaksi_id=self.transaction.id,
+            po_id=self.po.id,
+            supplier_id=self.supplier_awal.id,
+            nomor_nota="NOTA-DAUN-SALAM",
+            tanggal_nota=date(2026, 12, 1),
+            is_final=True,
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        receipt_detail = models.POSupplierReceiptDetail(
+            receipt_id=receipt.id,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            satuan="kg",
+            qty_diterima=Decimal("0.4"),
+            harga_satuan=Decimal("500"),
+            subtotal=Decimal("200"),
+            harga_rencana=Decimal("500"),
+            qty_kurang=Decimal("0"),
+        )
         self.db.add(invoice_detail)
+        self.db.add(receipt_detail)
         self.db.commit()
 
         with patch("routers.invoice._generate_and_save_pdf"):
@@ -149,6 +171,8 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.assertEqual(self.po_detail.qty, Decimal("0.5"))
         self.assertEqual(self.detail.qty_beli, Decimal("0.500"))
         self.assertEqual(self.allocation.qty_alokasi, Decimal("0.500"))
+        self.assertEqual(receipt_detail.qty_diterima, Decimal("0.500"))
+        self.assertEqual(receipt_detail.subtotal, Decimal("250.00"))
         self.assertEqual(invoice_detail.qty, Decimal("0.5"))
         self.assertEqual(invoice_detail.qty_po, Decimal("0.5"))
         self.assertEqual(invoice_detail.subtotal, Decimal("325.00"))

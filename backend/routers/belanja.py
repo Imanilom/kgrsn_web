@@ -1071,8 +1071,40 @@ def adjust_po_transaction(
             detail="Qty hanya dapat diubah pada transaksi nota aktual yang sudah dikonfirmasi.",
         )
 
+    receipt_audit_by_detail = {}
+    if transaction.receipt_confirmed_at:
+        for detail_id, new_qty in quantity_updates.items():
+            detail = details_by_id[detail_id]
+            if new_qty == Decimal(str(detail.qty_beli or 0)):
+                continue
+            po_detail_ids = {
+                allocation.po_detail_id
+                for allocation in detail.alokasi
+                if allocation.status != "superseded"
+            }
+            if not po_detail_ids:
+                continue
+            receipt_rows = db.query(models.POSupplierReceiptDetail).join(
+                models.POSupplierReceipt,
+                models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+            ).filter(
+                models.POSupplierReceipt.transaksi_id == transaction.id,
+                models.POSupplierReceiptDetail.po_detail_id.in_(po_detail_ids),
+            ).with_for_update().all()
+            if len(receipt_rows) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Qty {detail.nama_item} tercatat pada beberapa nota. "
+                        "Koreksi harus dilakukan pada nota yang sesuai."
+                    ),
+                )
+            if receipt_rows:
+                receipt_audit_by_detail[detail_id] = receipt_rows[0]
+
     updated_allocation_qty = {}
     touched_po_detail_ids = set()
+    remaining_qty_by_po_detail = {}
     for detail in transaction.details:
         old_qty = Decimal(str(detail.qty_beli or 0))
         new_qty = quantity_updates.get(detail.id)
@@ -1125,7 +1157,8 @@ def adjust_po_transaction(
                 - Decimal(str(other_allocated or 0)),
                 Decimal(0),
             )
-            if allocated_by_po_detail.get(po_detail_id, Decimal(0)) > remaining_qty:
+            allocated_qty = allocated_by_po_detail.get(po_detail_id, Decimal(0))
+            if allocated_qty > remaining_qty:
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -1133,6 +1166,10 @@ def adjust_po_transaction(
                         f"{po_detail.nama_item_raw or 'item PO'} ({remaining_qty} {po_detail.satuan or 'unit'})."
                     ),
                 )
+            remaining_qty_by_po_detail[po_detail_id] = max(
+                remaining_qty - allocated_qty,
+                Decimal(0),
+            )
 
     proposed_total = sum(
         [
@@ -1236,6 +1273,18 @@ def adjust_po_transaction(
                 Decimal(str(allocation.qty_alokasi or 0))
                 * Decimal(str(allocation.harga_satuan or 0))
             ).quantize(Decimal("0.01"))
+
+    for detail_id, receipt_detail in receipt_audit_by_detail.items():
+        detail = details_by_id[detail_id]
+        receipt_detail.qty_diterima = detail.qty_beli
+        receipt_detail.harga_satuan = detail.harga_satuan
+        receipt_detail.subtotal = detail.subtotal
+        po_detail = db.get(models.PODetail, receipt_detail.po_detail_id)
+        if po_detail:
+            receipt_detail.qty_kurang = remaining_qty_by_po_detail.get(
+                po_detail.id,
+                Decimal(str(receipt_detail.qty_kurang or 0)),
+            )
 
     supplier_changed = transaction.supplier_id != supplier.id
     transaction.total = proposed_total
