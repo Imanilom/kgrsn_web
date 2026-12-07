@@ -29,6 +29,10 @@ function monthDateRange(month) {
   };
 }
 
+function currentMonthDateRange() {
+  return monthDateRange(currentMonthValue());
+}
+
 function normalizeSupplierName(name) {
   return (name || "")
     .normalize("NFKD")
@@ -45,7 +49,7 @@ export default function BelanjaIndex() {
     dapur_id: "",
     supplier_id: "",
     status: "",
-    bulan: currentMonthValue(),
+    ...currentMonthDateRange(),
   }));
   const [selected, setSelected] = useState([]); // for konsolidasi
   const [showKonsolidasi, setShowKonsolidasi] = useState(false);
@@ -59,9 +63,25 @@ export default function BelanjaIndex() {
   const [loadingSummary, setLoadingSummary] = useState(false);
 
   const load = useCallback(() => {
+    if (
+      filter.tanggal_mulai
+      && filter.tanggal_selesai
+      && filter.tanggal_mulai > filter.tanggal_selesai
+    ) {
+      setList([]);
+      setSummaryHarian([]);
+      setError("Tanggal mulai tidak boleh melewati tanggal sampai.");
+      setLoading(false);
+      setLoadingSummary(false);
+      return;
+    }
+
+    setError("");
     setLoading(true);
-    const dateRange = monthDateRange(filter.bulan || currentMonthValue());
-    const params = { ...dateRange };
+    const params = {
+      tanggal_mulai: filter.tanggal_mulai || undefined,
+      tanggal_selesai: filter.tanggal_selesai || undefined,
+    };
     
     // Load belanja list
     belanjaApi.list(params)
@@ -71,11 +91,14 @@ export default function BelanjaIndex() {
 
     // Load summary harian
     setLoadingSummary(true);
-    belanjaHarianApi.summary({ dari: dateRange.tanggal_mulai, sampai: dateRange.tanggal_selesai })
+    belanjaHarianApi.summary({
+      dari: params.tanggal_mulai,
+      sampai: params.tanggal_selesai,
+    })
       .then(r => setSummaryHarian(r.data))
       .catch(() => {})
       .finally(() => setLoadingSummary(false));
-  }, [filter.bulan]);
+  }, [filter.tanggal_mulai, filter.tanggal_selesai]);
 
   useEffect(() => {
     load();
@@ -504,7 +527,7 @@ export default function BelanjaIndex() {
           </div>
         ) : (
           <div style={{ display: "flex", gap: 12, overflowX: "auto", paddingBottom: 8 }}>
-            {visibleSummaryHarian.slice(0, 7).map(item => (
+            {visibleSummaryHarian.map(item => (
               <div key={item.tanggal} style={{
                 background: "white", minWidth: 200, padding: "12px 16px", borderRadius: 10,
                 border: "1px solid var(--color-border)", borderTop: "3px solid var(--color-primary)", flexShrink: 0
@@ -524,16 +547,33 @@ export default function BelanjaIndex() {
       <div className="card" style={{ marginBottom: 16, padding: "14px 16px" }}>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, alignItems: "end" }}>
           <div>
-            <label className="form-label">Bulan Transaksi</label>
+            <label className="form-label">Tanggal Mulai</label>
             <input
-              type="month"
+              type="date"
               className="form-control"
-              value={filter.bulan}
-              onChange={e => {
+              value={filter.tanggal_mulai}
+              onChange={event => {
                 setSelected([]);
-                setFilter(p => ({ ...p, bulan: e.target.value, dapur_id: "" }));
+                setFilter(current => ({
+                  ...current,
+                  tanggal_mulai: event.target.value,
+                }));
               }}
-              required
+            />
+          </div>
+          <div>
+            <label className="form-label">Tanggal Sampai</label>
+            <input
+              type="date"
+              className="form-control"
+              value={filter.tanggal_selesai}
+              onChange={event => {
+                setSelected([]);
+                setFilter(current => ({
+                  ...current,
+                  tanggal_selesai: event.target.value,
+                }));
+              }}
             />
           </div>
           <div>
@@ -576,7 +616,7 @@ export default function BelanjaIndex() {
               dapur_id: "",
               supplier_id: "",
               status: "",
-              bulan: currentMonthValue(),
+              ...currentMonthDateRange(),
             });
           }}>Reset</button>
         </div>
