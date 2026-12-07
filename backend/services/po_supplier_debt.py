@@ -391,6 +391,7 @@ def _transfer_recorded_po_item_supplier(
     transaction_amounts = defaultdict(Decimal)
     allocations_by_transaction = {}
     source_detail_totals = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    orphaned_receipt_rows = []
     for transaction_id, rows in transfer_rows_by_transaction.items():
         transaction = rows[0][2]
         cash_link = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
@@ -435,6 +436,13 @@ def _transfer_recorded_po_item_supplier(
             ), None)
             if match_index is None:
                 item_id = receipt_detail.item_id or _resolve_item_id(db, detail)
+                transaction_details = db.query(
+                    models.TransaksiBelanjDetail
+                ).filter(
+                    models.TransaksiBelanjDetail.transaksi_id == transaction_id
+                ).order_by(
+                    models.TransaksiBelanjDetail.id,
+                ).all()
                 candidate_details = db.query(
                     models.TransaksiBelanjDetail
                 ).filter(
@@ -444,6 +452,16 @@ def _transfer_recorded_po_item_supplier(
                 ).order_by(
                     models.TransaksiBelanjDetail.id,
                 ).all()
+                same_item_details = [
+                    transaction_detail
+                    for transaction_detail in transaction_details
+                    if (
+                        transaction_detail.item_id == item_id
+                        if item_id
+                        else _supplier_key(transaction_detail.nama_item)
+                        == _supplier_key(receipt_detail.nama_item)
+                    )
+                ]
                 candidates = []
                 for candidate in candidate_details:
                     same_item = (
@@ -464,11 +482,7 @@ def _transfer_recorded_po_item_supplier(
                     detail_total = sum(
                         (
                             Decimal(str(transaction_detail.subtotal or 0))
-                            for transaction_detail in db.query(
-                                models.TransaksiBelanjDetail
-                            ).filter(
-                                models.TransaksiBelanjDetail.transaksi_id == transaction_id
-                            ).all()
+                            for transaction_detail in transaction_details
                         ),
                         Decimal(0),
                     )
@@ -490,6 +504,22 @@ def _transfer_recorded_po_item_supplier(
                         db.flush()
                         candidates.append(transaction_detail)
                 if len(candidates) != 1:
+                    detail_total = sum(
+                        (
+                            Decimal(str(transaction_detail.subtotal or 0))
+                            for transaction_detail in transaction_details
+                        ),
+                        Decimal(0),
+                    )
+                    if (
+                        not candidates
+                        and not same_item_details
+                        and Decimal(str(transaction.total or 0)) == detail_total
+                    ):
+                        orphaned_receipt_rows.append(
+                            (receipt_detail, receipt, transaction)
+                        )
+                        continue
                     raise ValueError(
                         f"Nota {receipt.nomor_nota} pada transaksi {transaction.nomor_transaksi} "
                         f"tidak cocok dengan alokasi pembelian {detail.nama_item_raw or 'item PO'}; "
@@ -539,7 +569,8 @@ def _transfer_recorded_po_item_supplier(
                 f"{transaction.nomor_transaksi} tidak cocok dengan riwayat nota; "
                 "data perlu direkonsiliasi sebelum supplier dipindahkan."
             )
-        allocations_by_transaction[transaction_id] = matched_rows
+        if matched_rows:
+            allocations_by_transaction[transaction_id] = matched_rows
 
     for transaction_detail_id, (qty, amount) in source_detail_totals.items():
         transaction_detail = db.get(models.TransaksiBelanjDetail, transaction_detail_id)
@@ -552,7 +583,12 @@ def _transfer_recorded_po_item_supplier(
                 f"{detail.nama_item_raw or 'item PO'}."
             )
 
-    moved_total = sum(transaction_amounts.values(), Decimal(0))
+    orphaned_total = sum(
+        (Decimal(str(receipt_detail.subtotal or 0))
+         for receipt_detail, _, _ in orphaned_receipt_rows),
+        Decimal(0),
+    )
+    moved_total = sum(transaction_amounts.values(), Decimal(0)) + orphaned_total
     if moved_total <= 0:
         raise ValueError("Nilai nota item harus lebih dari nol untuk memindahkan supplier.")
 
@@ -614,6 +650,12 @@ def _transfer_recorded_po_item_supplier(
 
     from routers.belanja import _nomor_hutang, _nomor_transaksi
 
+    source_transaction_numbers = sorted({
+        transaction.nomor_transaksi for _, _, transaction in receipt_rows
+    })
+    source_receipt_numbers = sorted({
+        receipt.nomor_nota for _, receipt, _ in receipt_rows
+    })
     target_transaction = models.TransaksiBelanja(
         nomor_transaksi=_nomor_transaksi(db),
         tanggal_belanja=min(
@@ -626,7 +668,9 @@ def _transfer_recorded_po_item_supplier(
         status=models.BelanjaStatus.lunas,
         catatan=(
             f"Koreksi supplier item PO {po.nomor_po}; dipindahkan dari "
-            f"{source_supplier.nama} ke {target_supplier.nama}."
+            f"{source_supplier.nama} ke {target_supplier.nama}. "
+            f"Transaksi sumber: {', '.join(source_transaction_numbers)}; "
+            f"nota: {', '.join(source_receipt_numbers)}."
         ),
         receipt_status=(
             "confirmed"
@@ -724,6 +768,52 @@ def _transfer_recorded_po_item_supplier(
             moved_receipt_ids_by_source[receipt.id].add(receipt_detail.id)
             moved_receipt_rows_by_id[receipt.id].append(receipt_detail)
 
+    orphaned_source_transactions = {}
+    for receipt_detail, receipt, source_transaction in orphaned_receipt_rows:
+        row_qty = Decimal(str(receipt_detail.qty_diterima or 0))
+        row_amount = Decimal(str(receipt_detail.subtotal or 0))
+        po_qty = row_qty * Decimal(str(receipt_detail.faktor_konversi or 1))
+        orphaned_source_transactions[source_transaction.id] = source_transaction
+        target_detail = models.TransaksiBelanjDetail(
+            transaksi_id=target_transaction.id,
+            item_id=receipt_detail.item_id or _resolve_item_id(db, detail),
+            nama_item=receipt_detail.nama_item,
+            satuan=receipt_detail.satuan,
+            qty_beli=row_qty,
+            harga_satuan=receipt_detail.harga_satuan,
+            subtotal=row_amount,
+        )
+        db.add(target_detail)
+        db.flush()
+        db.add(models.BelanjaPOAlokasi(
+            detail_id=target_detail.id,
+            po_id=po.id,
+            po_detail_id=detail.id,
+            qty_alokasi=po_qty,
+            harga_satuan=(
+                (row_amount / po_qty).quantize(Decimal("0.01"))
+                if po_qty > 0 else Decimal(0)
+            ),
+            subtotal=row_amount,
+        ))
+        moved_receipt_ids_by_source[receipt.id].add(receipt_detail.id)
+        moved_receipt_rows_by_id[receipt.id].append(receipt_detail)
+
+    for source_transaction in orphaned_source_transactions.values():
+        source_notes = sorted({
+            receipt.nomor_nota
+            for _, receipt, transaction in orphaned_receipt_rows
+            if transaction.id == source_transaction.id
+        })
+        source_transaction.catatan = "\n".join(
+            value for value in (
+                source_transaction.catatan,
+                f"Nota {', '.join(source_notes)} untuk "
+                f"{detail.nama_item_raw or 'item PO'} dipindahkan ke "
+                f"{target_transaction.nomor_transaksi} berdasarkan koreksi supplier.",
+            ) if value
+        )
+
     for transaction_detail_id in source_detail_totals:
         source_detail = db.get(models.TransaksiBelanjDetail, transaction_detail_id)
         if (
@@ -763,6 +853,18 @@ def _transfer_recorded_po_item_supplier(
         else:
             source_receipt.transaksi_id = target_transaction.id
             source_receipt.supplier_id = target_supplier.id
+
+    for source_transaction in orphaned_source_transactions.values():
+        has_receipts = db.query(models.POSupplierReceipt.id).filter(
+            models.POSupplierReceipt.transaksi_id == source_transaction.id
+        ).first()
+        has_details = db.query(models.TransaksiBelanjDetail.id).filter(
+            models.TransaksiBelanjDetail.transaksi_id == source_transaction.id
+        ).first()
+        if not has_receipts and not has_details:
+            source_transaction.receipt_status = "pending"
+            source_transaction.receipt_confirmed_at = None
+            source_transaction.receipt_finalized_at = None
 
     for debt_id, debt in source_debts.items():
         amount = sum(
@@ -812,6 +914,21 @@ def _transfer_recorded_po_item_supplier(
                 f"Riwayat pembayaran hutang {debt.nomor_hutang} tidak cukup untuk "
                 "memindahkan nilai item."
             )
+
+    for receipt_detail, receipt, _ in orphaned_receipt_rows:
+        db.add(models.PembayaranHutang(
+            hutang_id=target_debt.id,
+            tanggal_bayar=receipt.tanggal_nota,
+            jumlah_bayar=receipt_detail.subtotal,
+            metode="Koreksi supplier",
+            referensi=receipt.nomor_nota,
+            catatan=(
+                f"Pembayaran item {detail.nama_item_raw or 'item PO'} sudah dilakukan "
+                f"kepada {target_supplier.nama}; dicatat melalui koreksi PO "
+                f"{po.nomor_po}."
+            ),
+            created_by=user_id,
+        ))
 
     for source_transaction in {
         row[2].id: row[2] for row in receipt_rows
