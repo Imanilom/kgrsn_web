@@ -418,7 +418,7 @@ def reassign_po_supplier_details(
                     f"{detail.nama_item_raw or 'Item PO'} sudah memiliki qty nota aktual; "
                     "supplier untuk transaksi yang sudah dicatat tidak dapat dipindahkan."
                 )
-            has_receipt_history = db.query(
+            has_actual_receipt = db.query(
                 models.POSupplierReceiptDetail.id
             ).join(
                 models.POSupplierReceipt,
@@ -426,8 +426,9 @@ def reassign_po_supplier_details(
             ).filter(
                 models.POSupplierReceipt.po_id == po.id,
                 models.POSupplierReceiptDetail.po_detail_id == po_detail_id,
+                models.POSupplierReceiptDetail.qty_diterima > 0,
             ).first()
-            if has_receipt_history:
+            if has_actual_receipt:
                 raise ValueError(
                     f"{detail.nama_item_raw or 'Item PO'} sudah tercatat pada nota; "
                     "supplier untuk transaksi yang sudah dicatat tidak dapat dipindahkan."
@@ -455,18 +456,6 @@ def reassign_po_supplier_details(
                 ).with_for_update().all()
                 if not allocation_rows:
                     continue
-                if (
-                    (transaction.receipt_status or "pending") != "pending"
-                    or transaction.receipt_confirmed_at is not None
-                    or db.query(models.POSupplierReceipt.id).filter(
-                        models.POSupplierReceipt.transaksi_id == transaction.id
-                    ).first()
-                ):
-                    raise ValueError(
-                        f"Nota supplier untuk {detail.nama_item_raw or 'item PO'} "
-                        "sudah mulai dicatat; pemetaan saat ini tidak dapat dipindahkan."
-                    )
-
                 debt = db.get(models.HutangSupplier, transaction.hutang_id) if transaction.hutang_id else None
                 if debt and (
                     Decimal(str(debt.jumlah_terbayar or 0)) > 0
@@ -1464,8 +1453,6 @@ def record_po_supplier_receipt(
     ).with_for_update().first()
     if not transaction:
         raise ValueError("Transaksi estimasi untuk supplier ini tidak ditemukan.")
-    if transaction.receipt_status == "confirmed":
-        raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi final.")
     if not transaction.hutang_id:
         raise ValueError("Hutang supplier otomatis tidak ditemukan.")
     nomor_nota = _resolve_supplier_receipt_number(
@@ -1488,6 +1475,21 @@ def record_po_supplier_receipt(
     }
     if not supplier_detail_ids:
         raise ValueError("Tidak ada detail PO yang terhubung ke supplier ini.")
+
+    recorded_detail_ids = {
+        row[0]
+        for row in db.query(models.POSupplierReceiptDetail.po_detail_id).join(
+            models.POSupplierReceipt,
+            models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+        ).filter(
+            models.POSupplierReceipt.transaksi_id == transaction.id,
+            models.POSupplierReceipt.po_id == locked_po.id,
+            models.POSupplierReceiptDetail.po_detail_id.in_(supplier_detail_ids),
+        ).all()
+    }
+    late_receipt = transaction.receipt_status == "confirmed"
+    if late_receipt and supplier_detail_ids.issubset(recorded_detail_ids):
+        raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi final.")
 
     submitted_ids = [row.po_detail_id for row in payload.details if row.po_detail_id is not None]
     if len(submitted_ids) != len(set(submitted_ids)):
@@ -1520,6 +1522,13 @@ def record_po_supplier_receipt(
                 f"Satuan nota untuk {po_detail.nama_item_raw or 'item PO'} harus "
                 f"sama dengan satuan PO ({po_detail.satuan}). Sistem tidak melakukan konversi."
             )
+
+        if late_receipt and po_detail.id in recorded_detail_ids:
+            if row.qty_diterima > 0:
+                raise ValueError(
+                    f"{po_detail.nama_item_raw or 'Item PO'} sudah dicatat pada nota final."
+                )
+            continue
 
         current_received = db.query(
             func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
@@ -1829,6 +1838,8 @@ def record_po_supplier_receipt(
         transaction.receipt_confirmed_at = datetime.now()
     if effective_final:
         transaction.receipt_finalized_at = datetime.now()
+    else:
+        transaction.receipt_finalized_at = None
     transaction.catatan = (
         f"Nota supplier {nomor_nota} "
         f"{'dikonfirmasi final' if effective_final else 'dicatat sebagian'} dari PO {locked_po.nomor_po}."

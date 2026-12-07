@@ -40,6 +40,7 @@ from services.po_supplier_debt import (
     get_po_supplier_receipt_status,
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
+    reassign_po_supplier_details,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
 )
@@ -1024,6 +1025,152 @@ class POSupplierDebtTests(unittest.TestCase):
             date(2026, 12, 7),
         )
 
+    def test_final_supplier_allows_mapping_and_receipt_for_unreceived_item(self):
+        second_supplier = models.Supplier(
+            kode="SUP-PO-SECOND",
+            nama="Supplier Sayur",
+            terms_pembayaran=3,
+        )
+        second_item = models.MasterItem(
+            kode_item="ITEM-PO-SECOND",
+            nama_item="Wortel",
+            satuan="kg",
+        )
+        third_item = models.MasterItem(
+            kode_item="ITEM-PO-THIRD",
+            nama_item="Daun Bawang",
+            satuan="kg",
+        )
+        self.db.add_all([second_supplier, second_item, third_item])
+        self.db.flush()
+        second_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=second_item.id,
+            supplier_id=self.supplier.id,
+            nama_item_raw="Wortel",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("2000"),
+        )
+        third_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=third_item.id,
+            supplier_id=second_supplier.id,
+            nama_item_raw="Daun Bawang",
+            qty=Decimal("1"),
+            satuan="kg",
+            harga_satuan=Decimal("2500"),
+        )
+        self.db.add_all([
+            models.DapurItemSupplier(
+                dapur_id=self.po.dapur_id,
+                item_id=second_item.id,
+                supplier_id=self.supplier.id,
+            ),
+            models.DapurItemSupplier(
+                dapur_id=self.po.dapur_id,
+                item_id=third_item.id,
+                supplier_id=second_supplier.id,
+            ),
+            second_detail,
+            third_detail,
+        ])
+        self.po.status = models.POStatus.approved
+        self.db.flush()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        def submission(supplier_id, details, note):
+            return schemas.POSupplierReceiptSubmit(
+                supplier_id=supplier_id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota=note,
+                details=details,
+            )
+
+        source_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(self.supplier.id, [
+                schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1000"),
+                ),
+                schemas.POSupplierReceiptDetail(
+                    po_detail_id=second_detail.id,
+                    qty_diterima=Decimal("0"),
+                    harga_satuan=Decimal("2000"),
+                    shortage_action="stock",
+                ),
+            ], "NOTA-SOURCE"),
+            user_id=1,
+            final=True,
+        )
+        target_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(second_supplier.id, [
+                schemas.POSupplierReceiptDetail(
+                    po_detail_id=third_detail.id,
+                    qty_diterima=Decimal("1"),
+                    harga_satuan=Decimal("2500"),
+                ),
+            ], "NOTA-TARGET"),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        self.assertEqual(source_transaction.receipt_status, "confirmed")
+        self.assertEqual(target_transaction.receipt_status, "confirmed")
+
+        reassign_po_supplier_details(
+            self.db,
+            self.po,
+            [(second_detail.id, second_supplier.id)],
+            user_id=1,
+        )
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "sudah memiliki qty nota aktual"):
+            reassign_po_supplier_details(
+                self.db,
+                self.po,
+                [(self.po_detail.id, second_supplier.id)],
+                user_id=1,
+            )
+
+        updated_transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            submission(second_supplier.id, [
+                schemas.POSupplierReceiptDetail(
+                    po_detail_id=third_detail.id,
+                    qty_diterima=Decimal("0"),
+                    harga_satuan=Decimal("2500"),
+                ),
+                schemas.POSupplierReceiptDetail(
+                    po_detail_id=second_detail.id,
+                    qty_diterima=Decimal("2"),
+                    harga_satuan=Decimal("3000"),
+                ),
+            ], "NOTA-TARGET-2"),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        self.assertEqual(updated_transaction.total, Decimal("8500"))
+        self.assertEqual(updated_transaction.receipt_status, "confirmed")
+        self.assertEqual(
+            self.db.query(models.POSupplierReceiptDetail)
+            .filter_by(
+                po_detail_id=second_detail.id,
+                qty_diterima=Decimal("2"),
+            )
+            .one()
+            .qty_diterima,
+            Decimal("2"),
+        )
+
     def test_pending_receipts_report_and_invoice_require_explicit_override(self):
         self.po.status = models.POStatus.approved
         create_provisional_supplier_purchases(self.db, self.po, user_id=1)
@@ -1729,7 +1876,7 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual([transaction.supplier_id for transaction in transactions], [new_supplier.id])
         self.assertEqual([debt.supplier_id for debt in debts], [new_supplier.id])
 
-    def test_receipt_mapping_reassignment_rejects_started_receipt(self):
+    def test_receipt_mapping_reassignment_allows_unreceived_item_after_receipt_started(self):
         new_supplier = models.Supplier(
             kode="SUP-PO-RECEIPT-LOCK",
             nama="Supplier Pengganti",
@@ -1745,23 +1892,20 @@ class POSupplierDebtTests(unittest.TestCase):
         transaction.receipt_status = "partial"
         self.db.commit()
 
-        with self.assertRaises(HTTPException) as raised:
-            reassign_po_supplier_mappings(
-                self.po.id,
-                schemas.POSupplierReassignmentRequest(mappings=[
-                    schemas.POSupplierMappingCreate(
-                        po_detail_id=self.po_detail.id,
-                        supplier_id=new_supplier.id,
-                    ),
-                ]),
-                self.db,
-                SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
-            )
-
-        self.assertEqual(raised.exception.status_code, 400)
+        reassign_po_supplier_mappings(
+            self.po.id,
+            schemas.POSupplierReassignmentRequest(mappings=[
+                schemas.POSupplierMappingCreate(
+                    po_detail_id=self.po_detail.id,
+                    supplier_id=new_supplier.id,
+                ),
+            ]),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
         self.assertEqual(
             self.db.get(models.PODetail, self.po_detail.id).supplier_id,
-            self.supplier.id,
+            new_supplier.id,
         )
 
     def test_receipt_mapping_reassignment_rejects_debt_with_payment(self):

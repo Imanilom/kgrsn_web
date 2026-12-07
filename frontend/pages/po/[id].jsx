@@ -1035,7 +1035,6 @@ export default function PODetail() {
                                       className="form-control"
                                       value={String(detail.supplier_id || "")}
                                       disabled={savingReceiptMappings
-                                        || (supplier.receipt_status || "pending") !== "pending"
                                         || Number(detail.qty_diterima_sebelumnya || 0) > 0}
                                       onChange={event => updateReceiptDetail(index, {
                                         supplier_id: event.target.value,
@@ -1053,10 +1052,9 @@ export default function PODetail() {
                                       ))}
                                     </select>
                                   </label>
-                                  {((supplier.receipt_status || "pending") !== "pending"
-                                    || Number(detail.qty_diterima_sebelumnya || 0) > 0) && (
+                                  {Number(detail.qty_diterima_sebelumnya || 0) > 0 && (
                                     <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
-                                      Supplier dikunci karena pencatatan nota untuk supplier ini sudah dimulai.
+                                      Supplier dikunci karena qty aktual item ini sudah tercatat.
                                     </small>
                                   )}
                                 </div>
