@@ -147,7 +147,7 @@ export const poApi = {
   // Ambil status pembelian (qty terbeli) per item di PO
   belanjaStatus: (poId) => api.get(`/po/${poId}/belanja-status`),
   belanjaHealth: (poId) => api.get(`/po/${poId}/health`),
-  healthOverview: () => api.get("/po/health"),
+  healthOverview: (params) => api.get("/po/health", { params }),
   // Sync harga jual dari Master Harga
   syncHarga: (id) => api.post(`/po/${id}/sync-harga`),
   syncAllHarga: () => api.post("/po/sync-all-harga"),

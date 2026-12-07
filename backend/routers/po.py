@@ -1205,7 +1205,12 @@ def get_po_health_overview(
     _: models.User = Depends(auth.require_roles(
         models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
     )),
+    page: int = 1,
+    size: int = 50,
+    search: Optional[str] = None,
 ):
+    page = max(1, page)
+    size = min(200, max(1, size))
     active_pos = db.query(models.PurchaseOrder).options(
         joinedload(models.PurchaseOrder.dapur)
     ).filter(
@@ -1356,6 +1361,24 @@ def get_po_health_overview(
                 for allocation in detail.alokasi_tambahan
             ],
         })
+    purchase_gaps.sort(
+        key=lambda gap: (
+            gap["tanggal_belanja"],
+            gap["transaksi_id"],
+            gap["detail_id"],
+        )
+    )
+    total_purchase_gaps = len(purchase_gaps)
+    filtered_purchase_gaps = purchase_gaps
+    search_term = (search or "").strip().casefold()
+    if search_term:
+        filtered_purchase_gaps = [
+            gap for gap in purchase_gaps
+            if any(
+                search_term in str(gap.get(field) or "").casefold()
+                for field in ("nomor_transaksi", "nama_item", "supplier_nama")
+            )
+        ]
 
     po_details = db.query(models.PODetail).join(models.PurchaseOrder).filter(
         models.PurchaseOrder.status != models.POStatus.cancelled
@@ -1399,9 +1422,16 @@ def get_po_health_overview(
             "invoice_total_tidak_cocok": len(invoice_mismatches),
         },
         "po_perlu_invoice": po_without_invoice,
-        "transaksi_perlu_pemetaan": purchase_gaps[:100],
+        "transaksi_perlu_pemetaan": filtered_purchase_gaps[(page - 1) * size:page * size],
         "invoice_total_tidak_cocok": invoice_mismatches,
-        "jumlah_transaksi_perlu_pemetaan": len(purchase_gaps),
+        "jumlah_transaksi_perlu_pemetaan": total_purchase_gaps,
+        "pagination": {
+            "page": page,
+            "size": size,
+            "total": len(filtered_purchase_gaps),
+            "total_pages": max(1, (len(filtered_purchase_gaps) + size - 1) // size),
+            "search": search_term,
+        },
     }
 
 

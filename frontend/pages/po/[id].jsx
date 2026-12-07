@@ -22,6 +22,7 @@ export default function PODetail() {
   const [supplierList, setSupplierList] = useState([]);
   const [editingTransaction, setEditingTransaction] = useState(null);
   const [savingTransaction, setSavingTransaction] = useState(false);
+  const [syncingSupplierReceipts, setSyncingSupplierReceipts] = useState(false);
   const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
@@ -189,6 +190,26 @@ export default function PODetail() {
       showSuccess(`Supplier ${item.nama_item} disimpan untuk dapur ini`);
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal menyimpan pemetaan supplier per dapur");
+    }
+  };
+
+  const handleSyncSupplierReceipts = async () => {
+    setSyncingSupplierReceipts(true);
+    setError("");
+    try {
+      const result = await poApi.syncSupplierReceiptEstimates(id);
+      setSupplierReceiptStatus(result.data);
+      const health = await poApi.belanjaHealth(id);
+      setPurchaseHealth(health.data);
+      if (result.data.unresolved?.length) {
+        setError("Sebagian item belum siap dicatat. Lengkapi pemetaan supplier atau harga pada panel yang ditampilkan.");
+      } else {
+        showSuccess("Pencatatan nota untuk sisa PO sudah disiapkan. Pilih Catat nota pada item terkait.");
+      }
+    } catch (err) {
+      setError(err.response?.data?.detail || "Gagal menyiapkan pencatatan nota untuk PO ini.");
+    } finally {
+      setSyncingSupplierReceipts(false);
     }
   };
 
@@ -703,6 +724,20 @@ export default function PODetail() {
   const hasOpenSupplierReceipt = supplierReceiptRows.some(
     supplier => supplier.receipt_status !== "confirmed" && supplier.has_remaining_qty
   );
+  const receiptSupplierByDetail = new Map(
+    supplierReceiptRows.flatMap(supplier => supplier.details.map(detail => [
+      Number(detail.po_detail_id),
+      supplier,
+    ]))
+  );
+  const hasRemainingUnpurchasedQty = (purchaseHealth?.items || []).some(item => (
+    Number(item.qty_sisa || 0) > Number(item.qty_tidak_dibeli_stok_gudang || 0)
+  ));
+  const canPrepareSupplierReceipts = canManageSupplierReceipts
+    && Boolean(supplierReceiptStatus)
+    && hasRemainingUnpurchasedQty
+    && !hasOpenSupplierReceipt
+    && ["approved", "delivered", "invoiced"].includes(po.status);
   const changedReceiptSupplierCount = receiptForm.details.filter(detail => (
     detail.po_detail_id
     && Number(detail.supplier_id) !== Number(receiptSupplierId)
@@ -713,8 +748,11 @@ export default function PODetail() {
     { label: "PO draft", done: po.status !== "draft" },
     { label: "Approved", done: ["approved", "delivered", "invoiced"].includes(po.status) },
     {
-      label: `Nota (${supplierReceiptFinal}/${supplierReceiptTotal})`,
+      label: hasRemainingUnpurchasedQty && supplierReceiptTotal === 0
+        ? "Nota (belum dicatat)"
+        : `Nota (${supplierReceiptFinal}/${supplierReceiptTotal})`,
       done: Boolean(supplierReceiptStatus)
+        && !hasRemainingUnpurchasedQty
         && (supplierReceiptTotal === 0 || supplierReceiptFinal === supplierReceiptTotal),
     },
     { label: "Invoice", done: invoiceExists || po.status === "invoiced" },
@@ -849,9 +887,9 @@ export default function PODetail() {
             <button className="btn btn-success btn-sm" onClick={handleApprove}>Approve</button>
           )}
           {["approved", "delivered", "invoiced"].includes(po.status) && hasOpenSupplierReceipt && (
-            <button className="btn btn-primary btn-sm" onClick={() => {
-              document.getElementById("supplier-receipts")?.scrollIntoView({ behavior: "smooth" });
-            }}>Catat nota belanja</button>
+            <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(
+              supplierReceiptRows.find(supplier => supplier.receipt_status !== "confirmed" && supplier.has_remaining_qty)
+            )}>Catat nota belanja</button>
           )}
           {["approved", "delivered"].includes(po.status) && !invoiceExists && (
             <button className="btn btn-warning btn-sm" onClick={() => setShowInvoiceModal(true)}>Generate invoice</button>
@@ -1136,6 +1174,16 @@ export default function PODetail() {
       {canViewPurchaseHealth && purchaseHealth && (
         <section className="card" style={{ marginBottom: 16, borderLeft: `4px solid ${purchaseHealth.checks.some(check => check.jenis === "error") ? "#ef4444" : purchaseHealth.checks.length ? "#f59e0b" : "#22c55e"}` }}>
           <div className="card-title" style={{ marginBottom: 12 }}>🔎 Pemeriksaan PO, Invoice & Belanja</div>
+          {canPrepareSupplierReceipts && (
+            <div className="alert alert-warning" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+              <span>
+                Masih ada sisa PO yang belum dicatat. Jika transaksinya sudah pernah diinput, cocokkan transaksi itu terlebih dahulu agar tidak tercatat dua kali.
+              </span>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleSyncSupplierReceipts} disabled={syncingSupplierReceipts}>
+                {syncingSupplierReceipts ? "Menyiapkan..." : "Siapkan pencatatan nota"}
+              </button>
+            </div>
+          )}
           {purchaseHealth.transactions.some(transaction => transaction.estimasi) && (
             <div className="alert alert-info" style={{ marginBottom: 12 }}>
               Transaksi berlabel ESTIMASI adalah sisa rencana yang belum tercatat sebagai pembelian aktual. Nilai estimasi mengikuti qty PO tersisa dan bukan nilai nota supplier.
@@ -1155,25 +1203,54 @@ export default function PODetail() {
           )}
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginBottom: 14 }}>
-            {purchaseHealth.items.map(item => (
-              <div key={item.po_detail_id} style={{ padding: 10, background: ["lengkap", "selesai_stok_gudang"].includes(item.status) ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
-                <div style={{ fontWeight: 700 }}>{item.nama_item}</div>
-                <div style={{ color: "var(--color-muted)", marginTop: 4 }}>
-                  Terbeli {item.qty_terbeli}/{item.qty_rencana} {item.satuan || ""}
+            {purchaseHealth.items.map(item => {
+              const remainingQty = Math.max(
+                Number(item.qty_sisa || 0) - Number(item.qty_tidak_dibeli_stok_gudang || 0),
+                0
+              );
+              const receiptSupplier = receiptSupplierByDetail.get(Number(item.po_detail_id));
+              return (
+                <div key={item.po_detail_id} style={{ padding: 10, background: ["lengkap", "selesai_stok_gudang"].includes(item.status) ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
+                  <div style={{ fontWeight: 700 }}>{item.nama_item}</div>
+                  <div style={{ color: "var(--color-muted)", marginTop: 4 }}>
+                    Terbeli {item.qty_terbeli}/{item.qty_rencana} {item.satuan || ""}
+                  </div>
+                  {item.qty_tidak_dibeli_stok_gudang > 0 && (
+                    <div style={{ color: "#166534" }}>
+                      Tidak dibeli (stok gudang): {item.qty_tidak_dibeli_stok_gudang} {item.satuan || ""}
+                    </div>
+                  )}
+                  {remainingQty > 0 && (
+                    <>
+                      <div style={{ color: "#b45309" }}>
+                        Sisa belum dibeli: {remainingQty} {item.satuan || ""}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                        {canManageSupplierReceipts && receiptSupplier?.has_remaining_qty && (
+                          <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
+                            Catat nota
+                          </button>
+                        )}
+                        {isAdmin && (
+                          <Link
+                            className="btn btn-ghost btn-sm"
+                            href={{ pathname: "/po/pemeriksaan", query: { search: item.nama_item } }}
+                          >
+                            Cocokkan transaksi
+                          </Link>
+                        )}
+                        {!receiptSupplier && canManageSupplierReceipts && (
+                          <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
+                            Supplier perlu dipetakan
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  {item.status === "alokasi_berlebih" && <div style={{ color: "#b91c1c" }}>Pembelian melebihi rencana</div>}
                 </div>
-                {item.qty_tidak_dibeli_stok_gudang > 0 && (
-                  <div style={{ color: "#166534" }}>
-                    Tidak dibeli (stok gudang): {item.qty_tidak_dibeli_stok_gudang} {item.satuan || ""}
-                  </div>
-                )}
-                {item.qty_sisa > item.qty_tidak_dibeli_stok_gudang && (
-                  <div style={{ color: "#b45309" }}>
-                    Sisa belum dibeli: {item.qty_sisa - item.qty_tidak_dibeli_stok_gudang} {item.satuan || ""}
-                  </div>
-                )}
-                {item.status === "alokasi_berlebih" && <div style={{ color: "#b91c1c" }}>Pembelian melebihi rencana</div>}
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {purchaseHealth.nilai_belanja_tambahan > 0 && (

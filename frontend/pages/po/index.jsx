@@ -32,7 +32,6 @@ export default function POPage() {
   const [selectedPos, setSelectedPos] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, total: 0, total_pages: 1, size: 50 });
   const [currentPage, setCurrentPage] = useState(1);
-  const [healthOverview, setHealthOverview] = useState(null);
 
   useEffect(() => {
     try {
@@ -61,11 +60,6 @@ export default function POPage() {
       const body = res.data;
       setPos(body.data || []);
       setPagination({ page: body.page, total: body.total, total_pages: body.total_pages, size: body.size });
-      if (canViewHealth) {
-        poApi.healthOverview()
-          .then(r => setHealthOverview(r.data))
-          .catch(err => setError(err.response?.data?.detail || "Gagal memuat ringkasan kesehatan PO"));
-      }
     } catch (err) {
       setError("Gagal memuat data PO");
     } finally {
@@ -246,6 +240,11 @@ export default function POPage() {
           <button className="btn btn-outline" style={{ color: "#059669", borderColor: "#059669" }} onClick={() => setShowMarketlist(true)}>
             📄 Print Marketlist
           </button>
+          {canViewHealth && (
+            <Link href="/po/pemeriksaan" className="btn btn-outline">
+              🔎 Pemeriksaan PO
+            </Link>
+          )}
           {user?.role !== "auditor" && (
             <>
               <Link href="/po/create" className="btn btn-outline">
@@ -260,79 +259,6 @@ export default function POPage() {
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
-
-      {canViewHealth && healthOverview && (
-        <section className="card" style={{ marginBottom: 16 }}>
-          <div className="card-title" style={{ marginBottom: 12 }}>🔎 Ringkasan Kesehatan PO & Pembelian</div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginBottom: 14 }}>
-            {[
-              ["PO aktif", healthOverview.summary.jumlah_po_aktif],
-              ["PO tanpa invoice aktif", healthOverview.summary.po_perlu_invoice],
-              ["Baris PO belum dibeli", healthOverview.summary.baris_po_belum_dibelanjakan],
-              ["Belanja belum terpetakan", healthOverview.summary.baris_transaksi_perlu_pemetaan],
-              ["Alokasi belanja berlebih", healthOverview.summary.baris_transaksi_alokasi_berlebih],
-              ["Invoice total tidak cocok", healthOverview.summary.invoice_total_tidak_cocok],
-            ].map(([label, count]) => (
-              <div key={label} style={{ padding: 10, borderRadius: 8, background: count > 0 && label !== "PO aktif" ? "#fffbeb" : "#f8fafc" }}>
-                <div style={{ fontSize: 11, color: "var(--color-muted)" }}>{label}</div>
-                <div style={{ fontSize: 20, fontWeight: 800 }}>{count}</div>
-              </div>
-            ))}
-          </div>
-          {(healthOverview.po_perlu_invoice.length > 0 || healthOverview.invoice_total_tidak_cocok.length > 0) && (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12, marginBottom: 14 }}>
-              {healthOverview.po_perlu_invoice.length > 0 && (
-                <div style={{ padding: 10, background: "#fffbeb", borderRadius: 8 }}>
-                  <strong style={{ fontSize: 12 }}>PO tanpa invoice aktif</strong>
-                  {healthOverview.po_perlu_invoice.slice(0, 5).map(po => (
-                    <div key={po.id} style={{ marginTop: 6, fontSize: 12 }}>
-                      <Link href={`/po/${po.id}`}>{po.nomor_po}</Link> · {po.status} · {po.dapur}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {healthOverview.invoice_total_tidak_cocok.length > 0 && (
-                <div style={{ padding: 10, background: "#fef2f2", borderRadius: 8 }}>
-                  <strong style={{ fontSize: 12 }}>Invoice dengan total detail berbeda</strong>
-                  {healthOverview.invoice_total_tidak_cocok.slice(0, 5).map(invoice => (
-                    <div key={invoice.invoice_id} style={{ marginTop: 6, fontSize: 12 }}>
-                      <Link href={`/invoice/${invoice.invoice_id}`}>{invoice.nomor_invoice}</Link>
-                      {" · "}Header {formatRupiah(invoice.total)} / detail {formatRupiah(invoice.total_detail)}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          {healthOverview.transaksi_perlu_pemetaan.length > 0 ? (
-            <div className="table-wrapper">
-              <table>
-                <thead><tr><th>Transaksi</th><th>Item</th><th>Qty belum terpetakan</th><th>PO terhubung</th><th>Aksi</th></tr></thead>
-                <tbody>
-                  {healthOverview.transaksi_perlu_pemetaan.slice(0, 10).map(gap => (
-                    <tr key={gap.detail_id}>
-                      <td>{isAdmin ? <Link href={`/belanja/${gap.transaksi_id}`}>{gap.nomor_transaksi}</Link> : gap.nomor_transaksi}<div style={{ fontSize: 11, color: "var(--color-muted)" }}>{formatDate(gap.tanggal_belanja)}</div></td>
-                      <td>{gap.nama_item}</td>
-                      <td style={{ color: gap.status === "alokasi_berlebih" ? "#b91c1c" : "#b45309" }}>
-                        {gap.status === "alokasi_berlebih" ? `Lebih ${Math.abs(gap.qty_belum_terpetakan)}` : gap.qty_belum_terpetakan}
-                      </td>
-                      <td>{gap.po_terkait.map(po => po.nomor_po).filter(Boolean).join(", ") || "—"}</td>
-                      <td>{isAdmin ? <Link className="btn btn-ghost btn-sm" href={`/belanja/edit/${gap.transaksi_id}`}>Perbaiki</Link> : "Perlu ditangani admin"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {healthOverview.jumlah_transaksi_perlu_pemetaan > 10 && (
-                <div style={{ padding: "8px 12px", fontSize: 12, color: "var(--color-muted)" }}>
-                  Menampilkan 10 dari {healthOverview.jumlah_transaksi_perlu_pemetaan} baris yang perlu diperiksa.
-                </div>
-              )}
-            </div>
-          ) : (
-            <div style={{ color: "#166534", fontSize: 13 }}>✓ Semua baris belanja sudah dialokasikan penuh ke PO.</div>
-          )}
-        </section>
-      )}
 
       <div className="card">
         {/* Filter Bar */}

@@ -54,9 +54,9 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
             }],
         }
 
-    def _existing_transaction(self, qty):
+    def _existing_transaction(self, qty, nomor_transaksi="BLJ-TEST"):
         transaction = models.TransaksiBelanja(
-            nomor_transaksi="BLJ-TEST",
+            nomor_transaksi=nomor_transaksi,
             tanggal_belanja=date(2026, 11, 9),
             total=Decimal(str(qty)) * Decimal("1000"),
         )
@@ -183,6 +183,43 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(overview["jumlah_transaksi_perlu_pemetaan"], 1)
         self.assertEqual(overview["transaksi_perlu_pemetaan"][0]["transaksi_id"], transaction_id)
         self.assertEqual(overview["summary"]["baris_transaksi_perlu_pemetaan"], 1)
+
+    def test_health_overview_paginates_unmapped_purchases(self):
+        transaction_ids = []
+        for index in range(3):
+            transaction_ids.append(
+                self._existing_transaction(Decimal("2"), f"BLJ-TEST-{index}")
+            )
+        self.db.query(models.BelanjaPOAlokasi).delete(synchronize_session=False)
+        self.db.commit()
+
+        overview = get_po_health_overview(
+            self.db,
+            SimpleNamespace(id=None),
+            page=2,
+            size=1,
+        )
+
+        self.assertEqual(overview["pagination"], {
+            "page": 2,
+            "size": 1,
+            "total": 3,
+            "total_pages": 3,
+            "search": "",
+        })
+        self.assertEqual(len(overview["transaksi_perlu_pemetaan"]), 1)
+        self.assertEqual(
+            overview["transaksi_perlu_pemetaan"][0]["transaksi_id"],
+            transaction_ids[1],
+        )
+        filtered = get_po_health_overview(
+            self.db,
+            SimpleNamespace(id=None),
+            search="blj-test-1",
+        )
+        self.assertEqual(filtered["pagination"]["total"], 1)
+        self.assertEqual(filtered["pagination"]["search"], "blj-test-1")
+        self.assertEqual(filtered["summary"]["baris_transaksi_perlu_pemetaan"], 3)
 
     def test_health_reports_invoice_header_detail_mismatch(self):
         invoice = models.Invoice(

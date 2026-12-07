@@ -19,6 +19,7 @@ const menuGroups = [
       { href: "/jadwal-pm", icon: "📅", label: "Jadwal PM & Pagu", roles: ["admin_koperasi", "auditor"] },
       { href: "/jadwal-pm/weekly", icon: "📊", label: "Rekap Pagu Mingguan", roles: ["admin_koperasi", "auditor"] },
       { href: "/po", icon: "📋", label: "Daftar PO", roles: ["admin", "super_admin", "admin_koperasi", "finance", "akuntan", "auditor"] },
+      { href: "/po/pemeriksaan", icon: "🔎", label: "Pemeriksaan PO", roles: ["admin", "super_admin", "finance"] },
       { href: "/po/create", icon: "➕", label: "Buat PO Manual", roles: ["admin_koperasi"] },
       { href: "/po/import", icon: "📥", label: "Import PO dari Tabel", roles: ["admin_koperasi"] },
       { href: "/realisasi", icon: "✅", label: "PO Realisasi", roles: ["admin_koperasi", "auditor"] },
