@@ -53,6 +53,15 @@ class MarketlistPDF(FPDF):
         self.set_text_color(150, 150, 150)
         self.cell(0, 10, f"Halaman {self.page_no()} | Marketlist ini digenerate secara otomatis", align="C")
 
+
+class SupplierOrderRecapPDF(MarketlistPDF):
+    def footer(self):
+        self.set_y(-15)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(150, 150, 150)
+        self.cell(0, 10, f"Halaman {self.page_no()} | Rekap PO digenerate secara otomatis", align="C")
+
+
 def _draw_table_header(pdf):
     pdf.set_fill_color(226, 232, 240)  # Slate 200
     pdf.rect(10, pdf.get_y(), 190, 8, "F")
@@ -184,6 +193,103 @@ def generate_marketlist_pdf(marketlist_data: dict, output_dir: str = None) -> st
     # Simpan PDF
     tanggal_str = str(marketlist_data.get("tanggal", "unknown"))
     filename = f"Marketlist_{tanggal_str}.pdf"
+    filepath = os.path.join(output_dir, filename)
+    pdf.output(filepath)
+    return filepath
+
+
+def generate_supplier_order_recap_pdf(
+    recap_data: dict,
+    output_dir: str = None,
+) -> str:
+    if output_dir is None:
+        output_dir = os.path.join(settings.GENERATED_DIR, "marketlist")
+    os.makedirs(output_dir, exist_ok=True)
+
+    pdf = SupplierOrderRecapPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=20)
+    pdf.add_page()
+
+    pdf.set_fill_color(15, 23, 42)
+    pdf.rect(0, 0, 210, 37, "F")
+    pdf.set_xy(10, 7)
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(190, 8, settings.COMPANY_NAME)
+    pdf.set_xy(10, 16)
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(190, 7, "REKAP PESANAN SUPPLIER")
+    pdf.set_xy(10, 25)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(203, 213, 225)
+    if recap_data["mode"] == "supplier_week":
+        subtitle = (
+            f"{recap_data['supplier_nama']} | "
+            f"{format_tanggal(recap_data['tanggal_mulai'])} - "
+            f"{format_tanggal(recap_data['tanggal_selesai'])}"
+        )
+    else:
+        subtitle = f"Semua supplier | {format_tanggal(recap_data['tanggal'])}"
+    pdf.cell(190, 6, subtitle)
+    pdf.set_y(44)
+
+    def add_section(title, color=(226, 232, 240)):
+        if pdf.get_y() + 12 > pdf.page_break_trigger:
+            pdf.add_page()
+        pdf.set_fill_color(*color)
+        pdf.set_text_color(30, 41, 59)
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_x(10)
+        pdf.cell(190, 8, f"  {title}", fill=True)
+        pdf.ln(10)
+
+    def add_kitchen(kitchen):
+        add_section(kitchen["nama"], (241, 245, 249))
+        if not kitchen["items"]:
+            pdf.set_font("Helvetica", "I", 9)
+            pdf.set_x(15)
+            pdf.cell(180, 6, "Tidak ada item.")
+            pdf.ln(7)
+            return
+        pdf.set_font("Helvetica", "", 9)
+        for index, item in enumerate(kitchen["items"], start=1):
+            line = (
+                f"{index}. {item['nama_item']} - "
+                f"{format_qty(item['qty_total'])} {item['satuan']}"
+            )
+            if item.get("catatan"):
+                line += f" ({item['catatan']})"
+            pdf.set_x(15)
+            pdf.multi_cell(180, 6, line)
+        pdf.ln(2)
+
+    if recap_data["mode"] == "supplier_week":
+        if not recap_data["days"]:
+            pdf.set_font("Helvetica", "I", 10)
+            pdf.cell(190, 8, "Tidak ada PO supplier pada minggu ini.", align="C")
+        for day in recap_data["days"]:
+            add_section(
+                f"{day['nama_hari']} - {format_tanggal(day['tanggal'])}",
+                (219, 234, 254),
+            )
+            for kitchen in day["dapurs"]:
+                add_kitchen(kitchen)
+    else:
+        if not recap_data["suppliers"]:
+            pdf.set_font("Helvetica", "I", 10)
+            pdf.cell(190, 8, "Tidak ada PO supplier pada tanggal ini.", align="C")
+        for supplier in recap_data["suppliers"]:
+            add_section(supplier["supplier_nama"], (219, 234, 254))
+            for kitchen in supplier["dapurs"]:
+                add_kitchen(kitchen)
+
+    if recap_data["mode"] == "supplier_week":
+        file_date = (
+            f"{recap_data['tanggal_mulai']}_{recap_data['tanggal_selesai']}"
+        )
+    else:
+        file_date = recap_data["tanggal"]
+    filename = f"Rekap_PO_Supplier_{file_date}.pdf"
     filepath = os.path.join(output_dir, filename)
     pdf.output(filepath)
     return filepath

@@ -1702,6 +1702,9 @@ def list_mutasi(
         .joinedload(models.PODetail.item),
     ).all()
     transaction_map = {transaction.id: transaction for transaction in all_transactions}
+    transactions_by_date = {}
+    for transaction in all_transactions:
+        transactions_by_date.setdefault(transaction.tanggal_belanja, []).append(transaction)
     balance_by_transaction = _transaction_balance_map(db, all_transactions)
     linked_transactions = {
         mutasi_id: [
@@ -1783,9 +1786,17 @@ def list_mutasi(
             and not mutasi.non_pembelian_kategori
             and not linked_transactions.get(mutasi.id)
         ):
+            window_transactions = []
+            for days_before in range(1, 10):
+                window_transactions.extend(
+                    transactions_by_date.get(
+                        mutasi.tanggal - timedelta(days=days_before),
+                        (),
+                    )
+                )
             candidates = _rank_candidates(
                 mutasi,
-                all_transactions,
+                window_transactions,
                 supplier_aliases=supplier_aliases,
                 balance_by_transaction=balance_by_transaction,
             )

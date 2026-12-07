@@ -171,6 +171,29 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(transaction_queries, [])
 
+    def test_candidate_ranking_only_receives_transactions_in_nine_day_window(self):
+        earliest = self._transaction(
+            "TRX-EARLIEST", "Supplier A", 1000, date(2026, 10, 31)
+        )
+        self._transaction("TRX-TOO_OLD", "Supplier A", 1000, date(2026, 10, 30))
+        latest = self._transaction(
+            "TRX-LATEST", "Supplier A", 1000, date(2026, 11, 8)
+        )
+        self._transaction("TRX-SAME_DAY", "Supplier A", 1000, date(2026, 11, 9))
+        self._transaction("TRX-FUTURE", "Supplier A", 1000, date(2026, 11, 10))
+        mutasi = self._mutasi(1000)
+
+        result = list_mutasi(
+            date(2026, 11, 9),
+            date(2026, 11, 9),
+            None,
+            self.db,
+            object(),
+        )
+
+        candidate_ids = {item["id"] for item in result[0]["kandidat"]}
+        self.assertEqual(candidate_ids, {earliest.id, latest.id})
+
     def test_duplicate_tracking_migration_can_be_rolled_back(self):
         engine = create_engine("sqlite:///:memory:")
         with engine.begin() as connection:

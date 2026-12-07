@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { poApi, dapurApi } from "@/lib/api";
+import { poApi, dapurApi, supplierApi } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 
@@ -25,7 +25,16 @@ export default function POPage() {
   const [user, setUser] = useState(null);
   const [syncingAll, setSyncingAll] = useState(false);
   const [showMarketlist, setShowMarketlist] = useState(false);
-  const [mlForm, setMlForm] = useState({ tanggal: new Date().toISOString().slice(0, 10), dapur_id: "" });
+  const [mlForm, setMlForm] = useState({
+    tanggal: new Date().toISOString().slice(0, 10),
+    dapur_id: "",
+    mode: "marketlist",
+    supplier_id: "",
+  });
+  const [supplierList, setSupplierList] = useState([]);
+  const [supplierListLoaded, setSupplierListLoaded] = useState(false);
+  const [supplierLoadError, setSupplierLoadError] = useState("");
+  const [marketlistError, setMarketlistError] = useState("");
   const [downloading, setDownloading] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [printingBulk, setPrintingBulk] = useState(false);
@@ -46,6 +55,22 @@ export default function POPage() {
   const canManageSupplierReceipts = [
     "super_admin", "admin", "admin_koperasi", "finance", "akuntan",
   ].includes(user?.role);
+  const canGenerateSupplierWeek = [
+    "super_admin", "admin", "admin_koperasi", "finance", "akuntan",
+  ].includes(user?.role);
+
+  useEffect(() => {
+    if (
+      !showMarketlist
+      || mlForm.mode !== "supplier_week"
+      || supplierListLoaded
+      || !canGenerateSupplierWeek
+    ) return;
+    supplierApi.list({ is_active: true })
+      .then(response => setSupplierList(response.data))
+      .catch(err => setSupplierLoadError(err.response?.data?.detail || "Gagal memuat daftar supplier"))
+      .finally(() => setSupplierListLoaded(true));
+  }, [showMarketlist, mlForm.mode, supplierListLoaded, canGenerateSupplierWeek]);
 
   const load = async (page = currentPage) => {
     setLoading(true);
@@ -153,23 +178,31 @@ export default function POPage() {
 
   const handleDownloadMarketlist = async (e) => {
     e.preventDefault();
+    if (mlForm.mode === "supplier_week" && !mlForm.supplier_id) {
+      setMarketlistError("Pilih supplier untuk membuat rekap mingguan.");
+      return;
+    }
     setDownloading(true);
+    setMarketlistError("");
     try {
       const params = { ...mlForm };
       if (!params.dapur_id) delete params.dapur_id;
+      if (!params.supplier_id) delete params.supplier_id;
       const res = await poApi.downloadMarketlist(params);
       const blob = new Blob([res.data], { type: "application/pdf" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `Marketlist_${mlForm.tanggal}.pdf`;
+      a.download = mlForm.mode === "marketlist"
+        ? `Marketlist_${mlForm.tanggal}.pdf`
+        : `Rekap_PO_${mlForm.mode}_${mlForm.tanggal}.pdf`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       setShowMarketlist(false);
     } catch (err) {
-      alert("Gagal download PDF Marketlist (Pastikan ada PO di tanggal tersebut)");
+      setMarketlistError(err.response?.data?.detail || "Gagal membuat PDF rekap PO");
     } finally {
       setDownloading(false);
     }
@@ -237,8 +270,8 @@ export default function POPage() {
           <button className="btn btn-outline" style={{ color: "#7c3aed", borderColor: "#7c3aed" }} onClick={handleExportRekapPDF} disabled={exportingPdf}>
             {exportingPdf ? "⏳..." : "📄 Export Rekap"}
           </button>
-          <button className="btn btn-outline" style={{ color: "#059669", borderColor: "#059669" }} onClick={() => setShowMarketlist(true)}>
-            📄 Print Marketlist
+          <button className="btn btn-outline" style={{ color: "#059669", borderColor: "#059669" }} onClick={() => { setMarketlistError(""); setShowMarketlist(true); }}>
+            📄 Generate Rekap PO
           </button>
           {canViewHealth && (
             <Link href="/po/pemeriksaan" className="btn btn-outline">
@@ -475,13 +508,61 @@ export default function POPage() {
 
       {showMarketlist && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <div style={{ background: "white", padding: 24, borderRadius: 12, width: 400, animation: "slideUp 0.2s ease" }}>
-            <h2 style={{ fontSize: 18, fontWeight: 800, marginBottom: 16 }}>📄 Print Marketlist</h2>
+          <div style={{ background: "white", padding: 24, borderRadius: 12, width: "min(460px, calc(100vw - 32px))", animation: "slideUp 0.2s ease" }}>
+            <h2 style={{ fontSize: 18, fontWeight: 800, marginBottom: 16 }}>📄 Generate Rekap PO</h2>
+            {marketlistError && <div className="alert alert-error">{marketlistError}</div>}
             <form onSubmit={handleDownloadMarketlist}>
               <div className="form-group">
-                <label className="form-label">Tanggal PO (Belanja)</label>
-                <input type="date" className="form-control" value={mlForm.tanggal} onChange={e => setMlForm({...mlForm, tanggal: e.target.value})} required />
+                <label className="form-label">Jenis rekap</label>
+                <select
+                  className="form-control"
+                  value={mlForm.mode}
+                  onChange={e => setMlForm({ ...mlForm, mode: e.target.value, supplier_id: "" })}
+                >
+                  <option value="marketlist">Marketlist harian (gabungan item)</option>
+                  <option value="supplier_day">Rekap harian semua supplier</option>
+                  {canGenerateSupplierWeek && (
+                    <option value="supplier_week">Rekap mingguan satu supplier</option>
+                  )}
+                </select>
               </div>
+              <div className="form-group">
+                <label className="form-label">
+                  {mlForm.mode === "supplier_week" ? "Pilih tanggal dalam minggu PO" : "Tanggal PO"}
+                </label>
+                <input type="date" className="form-control" value={mlForm.tanggal} onChange={e => setMlForm({...mlForm, tanggal: e.target.value})} required />
+                <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>
+                  {mlForm.mode === "supplier_week"
+                    ? "Rekap mencakup Minggu sampai Sabtu dan hanya supplier terpilih."
+                    : mlForm.mode === "supplier_day"
+                      ? "Semua supplier pada tanggal ini dikelompokkan per dapur dan item."
+                      : "Item yang sama dari dapur berbeda akan otomatis digabung."}
+                </div>
+              </div>
+              {mlForm.mode === "supplier_week" && (
+                <div className="form-group" style={{ marginTop: 12 }}>
+                  <label className="form-label">Supplier</label>
+                  <select
+                    className="form-control"
+                    value={mlForm.supplier_id}
+                    onChange={e => setMlForm({ ...mlForm, supplier_id: e.target.value })}
+                    required
+                    disabled={!supplierListLoaded}
+                  >
+                    <option value="">
+                      {supplierListLoaded ? "Pilih supplier..." : "Memuat supplier..."}
+                    </option>
+                    {supplierList.map(supplier => (
+                      <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
+                    ))}
+                  </select>
+                  {supplierLoadError && (
+                    <div className="alert alert-error" style={{ marginTop: 8 }}>
+                      {supplierLoadError}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="form-group" style={{ marginTop: 12 }}>
                 <label className="form-label">Filter Dapur (Opsional)</label>
                 <select className="form-control" value={mlForm.dapur_id} onChange={e => setMlForm({...mlForm, dapur_id: e.target.value})}>
@@ -489,7 +570,7 @@ export default function POPage() {
                   {dapur.map(d => <option key={d.id} value={d.id}>{d.nama}</option>)}
                 </select>
                 <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>
-                  Item yang sama dari dapur berbeda akan otomatis digabung. Termasuk PO yang masih Draft.
+                  Kosongkan untuk mencakup semua dapur. PO draft tetap ikut direkap.
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 24, justifyContent: "flex-end" }}>

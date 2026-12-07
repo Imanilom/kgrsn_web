@@ -80,45 +80,43 @@ export default function PODetail() {
       .then(r => {
         setPo(r.data);
         setInvoiceForm(prev => ({ ...prev, tanggal_invoice: r.data.tanggal_po }));
+        setLoading(false);
         
-        const promises = [];
         // load pagu
         if (r.data?.dapur_id && r.data?.tanggal_po) {
-          promises.push(jadwalPMApi.paguCheck(r.data.dapur_id, r.data.tanggal_po)
+          jadwalPMApi.paguCheck(r.data.dapur_id, r.data.tanggal_po)
             .then(p => setPaguInfo(p.data))
-            .catch(() => setPaguInfo(null)));
+            .catch(() => setPaguInfo(null));
         } else {
           setPaguInfo(null);
         }
         
         // Load belanja status (only for admin)
         if (isAdmin) {
-          promises.push(poApi.belanjaStatus(id)
+          poApi.belanjaStatus(id)
             .then(bs => {
               const map = {};
               bs.data.forEach(b => { map[b.po_detail_id] = b; });
               setBelanjaStatus(map);
             })
-            .catch(() => {}));
+            .catch(() => {});
         }
         if (canViewPurchaseHealth) {
-          promises.push(poApi.supplierReceipts(id)
+          poApi.supplierReceipts(id)
             .then(r => setSupplierReceiptStatus(r.data))
             .catch(err => {
               setSupplierReceiptStatus(null);
               setError(err.response?.data?.detail || "Gagal memuat status nota supplier");
-            }));
+            });
         }
         if (canViewPurchaseHealth) {
-          promises.push(poApi.belanjaHealth(id)
+          poApi.belanjaHealth(id)
             .then(health => setPurchaseHealth(health.data))
             .catch(err => {
               setPurchaseHealth(null);
               setError(err.response?.data?.detail || "Gagal memuat pemeriksaan kesehatan PO");
-            }));
+            });
         }
-          
-        Promise.all(promises).finally(() => setLoading(false));
       })
       .catch(() => { setError("PO tidak ditemukan"); setLoading(false); });
   }, [id, canViewPurchaseHealth, canManageSupplierReceipts, isAdmin]);

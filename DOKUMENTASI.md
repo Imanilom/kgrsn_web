@@ -211,7 +211,7 @@ Status yang didefinisikan model: `draft`, `approved`, `delivered`, `invoiced`, `
 | `GET /api/po/pending-receipts` | Daftar PO approved dengan supplier yang belum final, termasuk umur nota dan nilai estimasi; filter dapur/tanggal tersedia. |
 | `POST /api/po/price-impact/apply` | Admin/super-admin menerapkan harga beli aktual ke PO berikutnya yang dipilih, hanya untuk baris yang masih terbuka; hutang estimasi dihitung ulang dan perubahan diaudit. |
 | `POST /api/po/{po_id}/sync-sales-prices` | Admin/super-admin secara eksplisit menyinkronkan harga jual item terpilih dari Master Harga; tidak dijalankan otomatis dari harga beli. |
-| `GET /api/po/marketlist/pdf`, `GET /api/po/rekap/pdf`, `POST /api/po/bulk-pdf` | Membuat/unduh marketlist atau rekap PDF PO. |
+| `GET /api/po/marketlist/pdf`, `GET /api/po/rekap/pdf`, `POST /api/po/bulk-pdf` | Membuat/unduh marketlist harian, rekap PO per supplier/hari atau supplier/minggu, dan rekap PDF PO. |
 | `DELETE /api/po/{po_id}?permanent={true\|false}` | Batalkan atau hapus permanen dengan pemeriksaan dependensi transaksi. |
 
 **Konfirmasi supplier setelah approval**
@@ -227,7 +227,8 @@ Status yang didefinisikan model: `draft`, `approved`, `delivered`, `invoiced`, `
 
 **Frontend PO**
 
-- `/po` menampilkan daftar/status, filter dan unduhan rekap/marketlist; `/po/[id]` menampilkan stepper, progres nota per supplier, input nota sebagian/final, keputusan qty kurang termasuk stok gudang dengan qty PO tetap, dan dialog dampak perubahan harga.
+- `/po` menampilkan daftar/status, filter dan generator PDF: marketlist harian, rekap supplier per hari (supplier → dapur → item), atau rekap mingguan satu supplier (hari → dapur → item). Rekap menggunakan tanggal PO dan minggu Minggu–Sabtu; PO cancelled dikecualikan.
+- `/po/[id]` menampilkan stepper, progres nota per supplier, input nota sebagian/final, keputusan qty kurang termasuk stok gudang dengan qty PO tetap, dan dialog dampak perubahan harga.
 - Di `/po/[id]`, supplier default item dapat diubah khusus untuk dapur tersebut; pemetaan ini menjadi prioritas rekomendasi supplier untuk PO baru tanpa mengubah PO/transaksi yang sedang berjalan.
 - `/po/create` membuat PO manual, memilih item/supplier, menampilkan data harga dan rekomendasi, serta mengirim request pembuatan PO. Pagu mingguan/Jadwal PM ditampilkan live bersama nilai sisa setelah keranjang PO; sistem memberi peringatan sebelum submit bila pagu terlampaui.
 - `/po/import` memproses input tabel menjadi PO berdasarkan tanggal/dapur dan mengecek jadwal sebelum membuat PO.

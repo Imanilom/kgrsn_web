@@ -23,6 +23,7 @@ export default function RekonsiliasiKasPage() {
   const [mutasis, setMutasis] = useState([]);
   const [dailySummary, setDailySummary] = useState([]);
   const [unmatchedTransactions, setUnmatchedTransactions] = useState([]);
+  const [unmatchedLoading, setUnmatchedLoading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
@@ -90,20 +91,15 @@ export default function RekonsiliasiKasPage() {
       if (filter.status) params.status = filter.status;
       params.tanggal_mulai = period.start;
       params.tanggal_selesai = period.end;
-      const [response, summaryResponse, unmatchedResponse] = await Promise.all([
+      const [response, summaryResponse] = await Promise.all([
         rekonsiliasiKasApi.list(params),
         rekonsiliasiKasApi.dailySummary({
-          tanggal_mulai: period.start,
-          tanggal_selesai: period.end,
-        }),
-        rekonsiliasiKasApi.unmatchedTransactions({
           tanggal_mulai: period.start,
           tanggal_selesai: period.end,
         }),
       ]);
       setMutasis(response.data);
       setDailySummary(summaryResponse.data);
-      setUnmatchedTransactions(unmatchedResponse.data);
       setSelected(Object.fromEntries(
         response.data
           .filter(item => !item.transaksi_belanja && item.kandidat?.length)
@@ -119,6 +115,14 @@ export default function RekonsiliasiKasPage() {
           .filter(item => !item.transaksi_belanja && item.po_kandidat?.length)
           .map(item => [item.id, []])
       ));
+      setUnmatchedLoading(true);
+      rekonsiliasiKasApi.unmatchedTransactions({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+      })
+        .then(unmatchedResponse => setUnmatchedTransactions(unmatchedResponse.data))
+        .catch(e => setError(e.response?.data?.detail || "Gagal memuat sisa transaksi belanja."))
+        .finally(() => setUnmatchedLoading(false));
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal memuat mutasi kas.");
     } finally {
@@ -138,22 +142,18 @@ export default function RekonsiliasiKasPage() {
     params.tanggal_mulai = period.start;
     params.tanggal_selesai = period.end;
 
+    setUnmatchedLoading(true);
     Promise.all([
       rekonsiliasiKasApi.list(params),
       rekonsiliasiKasApi.dailySummary({
         tanggal_mulai: period.start,
         tanggal_selesai: period.end,
       }),
-      rekonsiliasiKasApi.unmatchedTransactions({
-        tanggal_mulai: period.start,
-        tanggal_selesai: period.end,
-      }),
     ])
-      .then(([response, summaryResponse, unmatchedResponse]) => {
+      .then(([response, summaryResponse]) => {
         if (!active) return;
         setMutasis(response.data);
         setDailySummary(summaryResponse.data);
-        setUnmatchedTransactions(unmatchedResponse.data);
         setSelected(Object.fromEntries(
           response.data
             .filter(item => !item.transaksi_belanja && item.kandidat?.length)
@@ -175,6 +175,19 @@ export default function RekonsiliasiKasPage() {
       })
       .finally(() => {
         if (active) setLoading(false);
+      });
+    rekonsiliasiKasApi.unmatchedTransactions({
+      tanggal_mulai: period.start,
+      tanggal_selesai: period.end,
+    })
+      .then(response => {
+        if (active) setUnmatchedTransactions(response.data);
+      })
+      .catch(e => {
+        if (active) setError(e.response?.data?.detail || "Gagal memuat sisa transaksi belanja.");
+      })
+      .finally(() => {
+        if (active) setUnmatchedLoading(false);
       });
 
     return () => { active = false; };
@@ -900,7 +913,9 @@ export default function RekonsiliasiKasPage() {
         <summary style={{ cursor: "pointer", fontWeight: 700 }}>
           BLJ dengan sisa belum dibayar pada periode • {jumlahSisaBLJ} transaksi • {formatRupiah(nominalSisaBLJ)}
         </summary>
-        {unmatchedTransactions.length === 0 ? (
+        {unmatchedLoading ? (
+          <div style={{ marginTop: 10, fontSize: 12, color: "var(--color-muted)" }}>Memuat sisa transaksi belanja...</div>
+        ) : unmatchedTransactions.length === 0 ? (
           <div style={{ marginTop: 10, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada sisa BLJ dalam jendela tanggal periode ini.</div>
         ) : (
           <div style={{ overflowX: "auto", marginTop: 10 }}>

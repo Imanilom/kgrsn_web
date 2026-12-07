@@ -34,6 +34,8 @@ from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_har
 from routers.config import get_margin_persen
 from services.rekap_pembelanjaan_generator import generate_rekap_pembelanjaan_pdf
 from services.marketlist_generator import generate_marketlist_pdf
+from services.marketlist_generator import generate_supplier_order_recap_pdf
+from services.supplier_order_recap import build_supplier_order_recap_data
 
 logger = logging.getLogger(__name__)
 
@@ -234,29 +236,89 @@ def generate_nomor_po(db: Session) -> str:
 def get_marketlist_pdf(
     tanggal: date,
     dapur_id: Optional[int] = None,
+    mode: str = "marketlist",
+    supplier_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance, models.UserRole.operator, models.UserRole.akuntan, models.UserRole.dapur
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.admin_koperasi,
+        models.UserRole.finance, models.UserRole.operator, models.UserRole.akuntan,
+        models.UserRole.dapur
     )),
 ):
+    if mode not in ("marketlist", "supplier_week", "supplier_day"):
+        raise HTTPException(status_code=400, detail="Mode rekap PO tidak valid.")
+
+    start_date = tanggal
+    end_date = tanggal
+    selected_supplier = None
+    if mode == "supplier_week":
+        if supplier_id is None:
+            raise HTTPException(status_code=422, detail="Pilih supplier untuk rekap mingguan.")
+        if current_user.role not in (
+            models.UserRole.admin,
+            models.UserRole.super_admin,
+            models.UserRole.admin_koperasi,
+            models.UserRole.finance,
+            models.UserRole.akuntan,
+        ):
+            raise HTTPException(status_code=403, detail="Akses rekap mingguan supplier ditolak.")
+        selected_supplier = db.query(models.Supplier).filter(
+            models.Supplier.id == supplier_id,
+            models.Supplier.is_active.is_(True),
+        ).first()
+        if not selected_supplier:
+            raise HTTPException(status_code=404, detail="Supplier tidak ditemukan atau tidak aktif.")
+        start_date = tanggal - timedelta(days=(tanggal.weekday() + 1) % 7)
+        end_date = start_date + timedelta(days=6)
+
     query = (
         db.query(models.PurchaseOrder)
         .options(
             joinedload(models.PurchaseOrder.dapur),
-            joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item)
+            selectinload(models.PurchaseOrder.details).joinedload(models.PODetail.item),
+            selectinload(models.PurchaseOrder.details).joinedload(models.PODetail.supplier),
         )
         .filter(
-            models.PurchaseOrder.tanggal_po == tanggal,
+            models.PurchaseOrder.tanggal_po >= start_date,
+            models.PurchaseOrder.tanggal_po <= end_date,
             models.PurchaseOrder.status != models.POStatus.cancelled
         )
     )
-    if dapur_id:
+    if dapur_id is not None:
         query = query.filter(models.PurchaseOrder.dapur_id == dapur_id)
         
     po_list = query.all()
     
     if not po_list:
-        raise HTTPException(status_code=400, detail="Tidak ada PO pada tanggal tersebut.")
+        raise HTTPException(status_code=400, detail="Tidak ada PO pada tanggal atau minggu tersebut.")
+
+    if mode != "marketlist":
+        recap_data = build_supplier_order_recap_data(
+            db,
+            po_list,
+            mode,
+            selected_supplier.id if selected_supplier else None,
+        )
+        if (
+            mode == "supplier_week" and not recap_data["days"]
+        ) or (
+            mode == "supplier_day" and not recap_data["suppliers"]
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Tidak ada item PO dengan supplier yang dapat direkap pada periode tersebut.",
+            )
+        recap_data["tanggal_mulai"] = start_date.isoformat()
+        recap_data["tanggal_selesai"] = end_date.isoformat()
+        pdf_path = generate_supplier_order_recap_pdf(recap_data)
+        if not os.path.exists(pdf_path):
+            raise HTTPException(status_code=500, detail="Gagal generate PDF rekap PO supplier")
+        return FileResponse(
+            pdf_path,
+            media_type="application/pdf",
+            filename=os.path.basename(pdf_path),
+            headers={"Content-Disposition": f"attachment; filename={os.path.basename(pdf_path)}"},
+        )
 
     grouped_items = {}
     
