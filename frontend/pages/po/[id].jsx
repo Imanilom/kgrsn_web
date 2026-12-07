@@ -252,15 +252,29 @@ export default function PODetail() {
         supplier_id: Number(detail.supplier_id),
       }));
     if (!mappings.length) return;
+      const hasRecordedReceipt = mappings.some(mapping => (
+        receiptDetailByPoDetail.get(Number(mapping.po_detail_id))?.has_positive_receipt_record
+      ));
+      if (
+        hasRecordedReceipt
+        && !window.confirm(
+          "Item ini sudah tercatat pada nota. Koreksi ini akan memindahkan baris nota dan nilai pembayaran item ke supplier baru; item lain tetap pada supplier lama. Lanjutkan?"
+        )
+      ) return;
 
     setSavingReceiptMappings(true);
     setError("");
     try {
-      const result = await poApi.reassignSupplierMappings(id, { mappings });
+        const result = await poApi.reassignSupplierMappings(id, {
+          mappings,
+          confirmed_recorded_transfer: hasRecordedReceipt,
+        });
       setSupplierReceiptStatus(result.data);
       setReceiptSupplierId(null);
       showSuccess(
-        `Pemetaan ${mappings.length} item diperbarui untuk PO ini dan disimpan sebagai default supplier per dapur/item. Buka supplier yang sesuai untuk mencatat notanya.`
+          hasRecordedReceipt
+            ? `Pemetaan ${mappings.length} item diperbarui; baris nota dan porsi pembayaran item tercatat dipindahkan ke supplier baru.`
+            : `Pemetaan ${mappings.length} item diperbarui untuk PO ini dan disimpan sebagai default supplier per dapur/item. Buka supplier yang sesuai untuk mencatat notanya.`
       );
       try {
         const health = await poApi.belanjaHealth(id);

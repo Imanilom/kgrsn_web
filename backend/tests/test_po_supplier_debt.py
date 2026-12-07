@@ -1216,7 +1216,7 @@ class POSupplierDebtTests(unittest.TestCase):
             user_id=1,
         )
         self.db.commit()
-        with self.assertRaisesRegex(ValueError, "sudah memiliki qty nota aktual"):
+        with self.assertRaisesRegex(ValueError, "Konfirmasikan pemindahan"):
             reassign_po_supplier_details(
                 self.db,
                 self.po,
@@ -1840,6 +1840,171 @@ class POSupplierDebtTests(unittest.TestCase):
             response["item_supplier_preferences"][0]["supplier_id"],
             new_supplier.id,
         )
+
+    def test_confirmed_supplier_reassignment_splits_receipt_and_paid_amount_by_item(self):
+        target_supplier = models.Supplier(
+            kode="SUP-PO-TRANSFER",
+            nama="Supplier Baru",
+        )
+        other_item = models.MasterItem(
+            kode_item="ITEM-PO-TRANSFER-OTHER",
+            nama_item="Tepung",
+            satuan="kg",
+        )
+        self.db.add_all([target_supplier, other_item])
+        self.db.flush()
+        other_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=other_item.id,
+            supplier_id=self.supplier.id,
+            nama_item_raw="Tepung",
+            qty=Decimal("2"),
+            satuan="kg",
+            harga_satuan=Decimal("2000"),
+        )
+        self.db.add_all([
+            models.DapurItemSupplier(
+                dapur_id=self.po.dapur_id,
+                item_id=other_item.id,
+                supplier_id=self.supplier.id,
+            ),
+            other_detail,
+        ])
+        self.po.status = models.POStatus.approved
+        self.db.flush()
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-TRANSFER",
+                details=[
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("5"),
+                        harga_satuan=Decimal("1000"),
+                    ),
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=other_detail.id,
+                        qty_diterima=Decimal("2"),
+                        harga_satuan=Decimal("2000"),
+                    ),
+                ],
+            ),
+            user_id=1,
+            final=True,
+        )
+        debt = self.db.get(models.HutangSupplier, transaction.hutang_id)
+        debt.jumlah_terbayar = Decimal("9000")
+        debt.sisa = Decimal(0)
+        debt.status = models.HutangStatus.lunas
+        transaction.status = models.BelanjaStatus.lunas
+        self.db.add(models.PembayaranHutang(
+            hutang_id=debt.id,
+            tanggal_bayar=date(2026, 12, 2),
+            jumlah_bayar=Decimal("9000"),
+            metode="transfer",
+            referensi="TRF-TRANSFER",
+            catatan="Pembayaran nota",
+            created_by=1,
+        ))
+        self.db.commit()
+        stale_allocation = self.db.query(models.BelanjaPOAlokasi).filter(
+            models.BelanjaPOAlokasi.po_detail_id == self.po_detail.id,
+            models.BelanjaPOAlokasi.po_id == self.po.id,
+        ).one()
+        stale_transaction_detail = stale_allocation.detail
+        self.db.delete(stale_allocation)
+        self.db.delete(stale_transaction_detail)
+        self.db.commit()
+
+        with self.assertRaisesRegex(ValueError, "Konfirmasikan pemindahan"):
+            reassign_po_supplier_details(
+                self.db,
+                self.po,
+                [(self.po_detail.id, target_supplier.id)],
+                user_id=1,
+            )
+
+        reassign_po_supplier_details(
+            self.db,
+            self.po,
+            [(self.po_detail.id, target_supplier.id)],
+            user_id=1,
+            confirmed_recorded_transfer=True,
+        )
+        self.db.commit()
+
+        self.assertEqual(self.po_detail.supplier_id, target_supplier.id)
+        target_transaction = self.db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.supplier_id == target_supplier.id,
+            models.TransaksiBelanja.auto_po_id.is_(None),
+        ).one()
+        self.assertEqual(target_transaction.total, Decimal("5000"))
+        target_allocation = self.db.query(models.BelanjaPOAlokasi).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).filter(
+            models.BelanjaPOAlokasi.po_detail_id == self.po_detail.id,
+            models.TransaksiBelanjDetail.transaksi_id == target_transaction.id,
+        ).one()
+        self.assertEqual(target_allocation.qty_alokasi, Decimal("5"))
+
+        source_transaction = self.db.query(models.TransaksiBelanja).filter(
+            models.TransaksiBelanja.id == transaction.id
+        ).one()
+        self.assertEqual(source_transaction.total, Decimal("4000"))
+        self.assertEqual(
+            self.db.query(models.BelanjaPOAlokasi).filter(
+                models.BelanjaPOAlokasi.po_detail_id == other_detail.id,
+                models.BelanjaPOAlokasi.detail_id.in_(
+                    self.db.query(models.TransaksiBelanjDetail.id).filter(
+                        models.TransaksiBelanjDetail.transaksi_id == source_transaction.id
+                    )
+                ),
+            ).count(),
+            1,
+        )
+
+        target_debt = self.db.get(models.HutangSupplier, target_transaction.hutang_id)
+        self.assertEqual(target_debt.jumlah, Decimal("5000"))
+        self.assertEqual(target_debt.jumlah_terbayar, Decimal("5000"))
+        self.assertEqual(
+            sum(
+                (payment.jumlah_bayar for payment in target_debt.pembayaran_list),
+                Decimal(0),
+            ),
+            Decimal("5000"),
+        )
+        self.assertEqual(debt.jumlah, Decimal("4000"))
+        self.assertEqual(debt.jumlah_terbayar, Decimal("4000"))
+        self.assertEqual(
+            sum(
+                (payment.jumlah_bayar for payment in debt.pembayaran_list),
+                Decimal(0),
+            ),
+            Decimal("4000"),
+        )
+        moved_receipt = self.db.query(models.POSupplierReceipt).filter(
+            models.POSupplierReceipt.transaksi_id == target_transaction.id
+        ).one()
+        self.assertEqual(moved_receipt.supplier_id, target_supplier.id)
+        self.assertEqual(
+            self.db.query(models.POSupplierReceiptDetail).filter(
+                models.POSupplierReceiptDetail.receipt_id == moved_receipt.id,
+                models.POSupplierReceiptDetail.po_detail_id == self.po_detail.id,
+            ).count(),
+            1,
+        )
+
+        health = _po_purchase_health(self.db, self.po)
+        purchased = next(
+            item for item in health["items"]
+            if item["po_detail_id"] == self.po_detail.id
+        )
+        self.assertEqual(purchased["qty_terbeli"], 5)
 
     def test_receipt_form_can_reassign_one_item_and_save_default_for_future_pos(self):
         other_item = models.MasterItem(

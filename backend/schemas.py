@@ -441,6 +441,7 @@ class POSupplierMappingCreate(BaseModel):
 
 class POSupplierReassignmentRequest(BaseModel):
     mappings: List[POSupplierMappingCreate] = Field(min_length=1)
+    confirmed_recorded_transfer: bool = False
 
 
 class POListOut(BaseModel):

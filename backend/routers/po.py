@@ -2178,6 +2178,7 @@ def reassign_po_supplier_mappings(
                 for mapping in payload.mappings
             ],
             current_user.id,
+            confirmed_recorded_transfer=payload.confirmed_recorded_transfer,
         )
     except ValueError as exc:
         db.rollback()
