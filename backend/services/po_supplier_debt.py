@@ -12,23 +12,6 @@ from sqlalchemy.orm import Session, joinedload
 import models
 from services.supplier_purchase_merge import merge_automatic_purchase
 
-
-def _today_for_po_receipt() -> date:
-    return date.today()
-
-
-def ensure_po_receipt_date_not_past(
-    po: models.PurchaseOrder,
-    today: date | None = None,
-) -> None:
-    cutoff = today or _today_for_po_receipt()
-    if po.tanggal_po and po.tanggal_po < cutoff:
-        raise ValueError(
-            f"PO {po.nomor_po} sudah melewati tanggal {po.tanggal_po}. "
-            "Nota hanya dapat dicatat pada PO yang tanggalnya hari ini atau mendatang."
-        )
-
-
 def _supplier_key(value):
     normalized = unicodedata.normalize("NFKD", value or "")
     return re.sub(r"[^a-z0-9]", "", normalized.encode("ascii", "ignore").decode("ascii").lower())
@@ -1471,7 +1454,6 @@ def record_po_supplier_receipt(
     ).with_for_update().first()
     if not locked_po:
         raise ValueError("PO tidak ditemukan.")
-    ensure_po_receipt_date_not_past(locked_po)
     reconcile_po_supplier_transactions(db, locked_po)
     selected_supplier = db.get(models.Supplier, payload.supplier_id)
     if not selected_supplier:
@@ -1889,7 +1871,6 @@ def confirm_po_supplier_receipt(
     payload,
     user_id: int,
 ):
-    ensure_po_receipt_date_not_past(po)
     reconcile_po_supplier_transactions(db, po)
     selected_supplier = db.get(models.Supplier, payload.supplier_id)
     if not selected_supplier:

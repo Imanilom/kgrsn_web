@@ -29,7 +29,6 @@ from services.po_supplier_debt import (
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
     set_future_dapur_item_supplier,
-    ensure_po_receipt_date_not_past,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
 from routers.config import get_margin_persen
@@ -2133,7 +2132,6 @@ def confirm_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota supplier dikonfirmasi")
     try:
-        ensure_po_receipt_date_not_past(po)
         confirm_po_supplier_receipt(db, po, payload, current_user.id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2169,7 +2167,6 @@ def save_partial_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dicatat")
     try:
-        ensure_po_receipt_date_not_past(po)
         transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=False)
     except ValueError as exc:
         db.rollback()
@@ -2206,7 +2203,6 @@ def finalize_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dikonfirmasi")
     try:
-        ensure_po_receipt_date_not_past(po)
         transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=True)
     except ValueError as exc:
         db.rollback()

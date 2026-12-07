@@ -4,7 +4,6 @@ import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 import SupplierPicker from "@/components/SupplierPicker";
-import { getLocalDateString } from "@/lib/weekRange";
 
 export default function PODetail() {
   const router = useRouter();
@@ -71,7 +70,6 @@ export default function PODetail() {
   const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance", "akuntan"].includes(user?.role);
   const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"].includes(user?.role);
-  const localToday = getLocalDateString();
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
 
   const load = useCallback(() => {
@@ -195,14 +193,6 @@ export default function PODetail() {
   };
 
   const openSupplierReceipt = (supplier) => {
-    if (!localToday) {
-      setError("Tanggal lokal belum siap. Muat ulang halaman sebelum mencatat nota.");
-      return;
-    }
-    if (po?.tanggal_po && po.tanggal_po < localToday) {
-      setError(`Tanggal PO ${po.tanggal_po} sudah lewat. Nota tidak dapat dicatat pada PO ini.`);
-      return;
-    }
     if (!supplier.has_remaining_qty) {
       setError("Sisa PO untuk supplier ini sudah 0. Nota tidak dapat dicatat ulang.");
       return;
@@ -316,14 +306,6 @@ export default function PODetail() {
   };
 
   const handleSubmitSupplierReceipt = async (final) => {
-    if (!localToday) {
-      setError("Tanggal lokal belum siap. Muat ulang halaman sebelum mencatat nota.");
-      return;
-    }
-    if (po?.tanggal_po && po.tanggal_po < localToday) {
-      setError(`Tanggal PO ${po.tanggal_po} sudah lewat. Nota tidak dapat dicatat pada PO ini.`);
-      return;
-    }
     const hasSupplierChanges = receiptForm.details.some(detail => (
       detail.po_detail_id
       && Number(detail.supplier_id) !== Number(receiptSupplierId)
@@ -689,10 +671,6 @@ export default function PODetail() {
   );
 
   const isDraft = po.status === "draft";
-  const poReceiptDateIsPast = Boolean(
-    localToday && po.tanggal_po && po.tanggal_po < localToday
-  );
-  const canRecordSupplierReceipt = Boolean(localToday) && !poReceiptDateIsPast;
   const canEditItems = po.status !== "cancelled" && user?.role !== "auditor";
 
   // Pagu info display
@@ -920,105 +898,62 @@ export default function PODetail() {
         </div>
       )}
 
-      {canViewPurchaseHealth && supplierReceiptStatus && (
-        <section id="supplier-receipts" className="card" style={{ marginBottom: 16 }}>
-          <div className="card-title" style={{ marginBottom: 8 }}>🧾 Nota & Penerimaan</div>
-          <div style={{ color: "var(--color-muted)", fontSize: 12, marginBottom: 12 }}>
-            Estimasi hanya menunjukkan rencana yang masih tersisa, bukan bukti pembelian. Nota dicatat berdasarkan satuan dan harga aktual; qty PO yang sudah terpenuhi tidak dapat dicatat ulang.
-          </div>
-          {poReceiptDateIsPast && (
-            <div className="alert alert-warning" role="alert" style={{ marginBottom: 12 }}>
-              PO ini sudah lewat tanggal {formatDate(po.tanggal_po)}. Nota supplier tidak dapat dicatat pada PO yang tanggalnya sebelum hari ini. Buat PO baru untuk pembelian yang belum tercatat.
+      {canViewPurchaseHealth && supplierReceiptStatus?.unresolved?.length > 0 && (
+        <section className="card" style={{ marginBottom: 16 }}>
+          <div className="card-title" style={{ marginBottom: 8 }}>Pemetaan supplier PO</div>
+          <div className="alert alert-warning" style={{ marginBottom: 0, display: "block" }}>
+            <div style={{ marginBottom: 8 }}>
+              Ada item PO yang perlu ditinjau sebelum nota dapat dicatat.
             </div>
-          )}
-          {supplierReceiptStatus.unresolved?.length > 0 && (
-            <div className="alert alert-warning" style={{ marginBottom: 12, display: "block" }}>
-              <div style={{ marginBottom: 8 }}>
-                Ada item PO yang perlu ditinjau sebelum nota dapat dicatat.
-              </div>
-              <div className="supplier-mapping-list">
-                {supplierReceiptStatus.unresolved.map(item => (
-                  <div key={item.po_detail_id ?? item.nama_item} className="supplier-mapping-card">
-                    <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
-                    {item.alasan ? (
-                      <span style={{ color: "#92400e", fontSize: 12 }}>{item.alasan}</span>
-                    ) : canManageSupplierReceipts && po.status !== "cancelled" ? (
-                      <>
-                        <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
-                          Supplier belum dipetakan. Pemetaan disimpan per dapur dan item.
-                        </span>
-                        {!item.item_id && (
-                          <span style={{ fontSize: 12, color: "var(--color-muted)" }}>
-                            Item ini belum terhubung ke Master Item; supplier tetap disimpan khusus untuk baris PO ini.
-                          </span>
-                        )}
-                        <SupplierPicker
-                          compact
-                          suppliers={supplierList}
-                          value={selectedSupplierByDetail[item.po_detail_id] || ""}
-                          allowCreate={canManageSupplierReceipts}
-                          placeholder="Pilih atau tambah supplier..."
-                          onChange={supplierId => setSelectedSupplierByDetail(current => ({
-                            ...current,
-                            [item.po_detail_id]: supplierId || "",
-                          }))}
-                          onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
-                        />
-                        <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan supplier</button>
-                      </>
-                    ) : canManageSupplierReceipts ? (
-                      <span style={{ fontSize: 12, color: "var(--color-muted)" }}>PO dibatalkan; supplier tidak dapat dipetakan.</span>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          {supplierReceiptStatus.suppliers.length === 0 ? (
-            <div style={{ color: "var(--color-muted)", fontSize: 12 }}>
-              {po.status === "draft"
-                ? "Hutang dan transaksi supplier dibuat setelah PO disetujui."
-                : "Tidak ada sisa PO yang perlu dicatat sebagai nota supplier."}
-            </div>
-          ) : supplierReceiptStatus.suppliers.map(supplier => (
-            <div key={supplier.supplier_id} style={{ borderTop: "1px solid var(--color-border)", paddingTop: 10, marginTop: 10 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-                <div>
-                  <strong>{supplier.supplier_nama}</strong>
-                  <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
-                    Estimasi sisa: {formatRupiah(supplier.estimasi_sisa)}
-                    {supplier.receipt_status === "confirmed"
-                      ? ` · Nota final ${supplier.nomor_nota || ""}`
-                      : supplier.receipt_status === "partial"
-                        ? ` · Nota sebagian ${supplier.nomor_nota ? `(${supplier.nomor_nota})` : ""}`
-                        : " · Nota belum masuk"}
-                  </div>
-                </div>
-                {(canManageSupplierReceipts && supplier.receipt_status !== "confirmed" || isAdmin) && (
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {canManageSupplierReceipts
-                      && canRecordSupplierReceipt
-                      && supplier.receipt_status !== "confirmed"
-                      && supplier.has_remaining_qty && (
-                      <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
-                        {supplier.receipt_status === "partial" ? "Lanjutkan catat nota" : "Catat nota belanja aktual"}
-                      </button>
-                    )}
-                    {supplier.receipt_status !== "confirmed" && !supplier.has_remaining_qty && (
-                      <span style={{ color: "#166534", fontSize: 12 }}>
-                        Sisa PO 0 · tidak dapat dicatat ulang
+            <div className="supplier-mapping-list">
+              {supplierReceiptStatus.unresolved.map(item => (
+                <div key={item.po_detail_id ?? item.nama_item} className="supplier-mapping-card">
+                  <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
+                  {item.alasan ? (
+                    <span style={{ color: "#92400e", fontSize: 12 }}>{item.alasan}</span>
+                  ) : canManageSupplierReceipts && po.status !== "cancelled" ? (
+                    <>
+                      <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
+                        Supplier belum dipetakan. Pemetaan disimpan per dapur dan item.
                       </span>
-                    )}
-                    {isAdmin && supplier.receipt_status !== "pending" && (
-                      <Link className="btn btn-ghost btn-sm" href={`/belanja/${supplier.transaksi_id}`}>
-                        Lihat transaksi aktual
-                      </Link>
-                    )}
-                  </div>
-                )}
-              </div>
-              {receiptSupplierId === supplier.supplier_id && canRecordSupplierReceipt && (
+                      {!item.item_id && (
+                        <span style={{ fontSize: 12, color: "var(--color-muted)" }}>
+                          Item ini belum terhubung ke Master Item; supplier tetap disimpan khusus untuk baris PO ini.
+                        </span>
+                      )}
+                      <SupplierPicker
+                        compact
+                        suppliers={supplierList}
+                        value={selectedSupplierByDetail[item.po_detail_id] || ""}
+                        allowCreate={canManageSupplierReceipts}
+                        placeholder="Pilih atau tambah supplier..."
+                        onChange={supplierId => setSelectedSupplierByDetail(current => ({
+                          ...current,
+                          [item.po_detail_id]: supplierId || "",
+                        }))}
+                        onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
+                      />
+                      <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan supplier</button>
+                    </>
+                  ) : canManageSupplierReceipts ? (
+                    <span style={{ fontSize: 12, color: "var(--color-muted)" }}>PO dibatalkan; supplier tidak dapat dipetakan.</span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {canManageSupplierReceipts && supplierReceiptStatus && receiptSupplierId != null && (
+        <section id="supplier-receipts" className="card" style={{ marginBottom: 16 }}>
+          {supplierReceiptStatus.suppliers.map(supplier => (
+            <div key={supplier.supplier_id}>
+              {receiptSupplierId === supplier.supplier_id && canManageSupplierReceipts && (
                 <div id="supplier-receipt-form" style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 10 }}>
+                    Catat nota aktual · {supplier.supplier_nama}
+                  </div>
                   <div className="alert alert-info" style={{ marginBottom: 10 }}>
                     Isi qty dan harga aktual dengan satuan PO yang tertera. Sistem tidak mengonversi satuan; jika satuan nota berbeda, koreksi PO terlebih dahulu. Total nota dihitung langsung dari qty × harga satuan.
                   </div>

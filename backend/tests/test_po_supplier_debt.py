@@ -39,7 +39,6 @@ from services.po_supplier_debt import (
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
     record_po_supplier_receipt,
-    ensure_po_receipt_date_not_past,
     recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
@@ -48,11 +47,6 @@ from services.po_supplier_debt import (
 
 class POSupplierDebtTests(unittest.TestCase):
     def setUp(self):
-        self.po_receipt_today_patch = patch(
-            "services.po_supplier_debt._today_for_po_receipt",
-            return_value=date(2026, 1, 1),
-        )
-        self.po_receipt_today_patch.start()
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.db = sessionmaker(bind=self.engine)()
@@ -100,33 +94,6 @@ class POSupplierDebtTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
-        self.po_receipt_today_patch.stop()
-
-    def test_receipt_rejects_po_before_today_and_allows_same_day(self):
-        with self.assertRaisesRegex(ValueError, "sudah melewati tanggal"):
-            ensure_po_receipt_date_not_past(
-                self.po,
-                today=date(2026, 12, 2),
-            )
-
-        ensure_po_receipt_date_not_past(
-            self.po,
-            today=date(2026, 12, 1),
-        )
-
-    def test_receipt_service_blocks_past_po_before_creating_purchase(self):
-        with patch(
-            "services.po_supplier_debt._today_for_po_receipt",
-            return_value=date(2026, 12, 2),
-        ):
-            with self.assertRaisesRegex(ValueError, "sudah melewati tanggal"):
-                record_po_supplier_receipt(
-                    self.db,
-                    self.po,
-                    SimpleNamespace(),
-                    1,
-                    final=False,
-                )
 
     def _record_historical_purchase(
         self, dapur_id, supplier, po_suffix, purchase_date=date(2026, 11, 1)
@@ -541,8 +508,9 @@ class POSupplierDebtTests(unittest.TestCase):
 
         self.assertTrue(transaction.nomor_nota_supplier.startswith("AUTO-NOTA/"))
 
-    def test_receipt_uses_po_unit_without_conversion(self):
+    def test_backdated_receipt_uses_po_unit_without_conversion(self):
         self.po.status = models.POStatus.approved
+        self.po.tanggal_po = date.today() - timedelta(days=1)
         self.po_detail.qty = Decimal("43")
         self.po_detail.satuan = "kg"
         self.po_detail.harga_satuan = Decimal("20000")
@@ -554,7 +522,7 @@ class POSupplierDebtTests(unittest.TestCase):
             self.po,
             schemas.POSupplierReceiptSubmit(
                 supplier_id=self.supplier.id,
-                tanggal_nota=date(2026, 12, 2),
+                tanggal_nota=self.po.tanggal_po,
                 nomor_nota="NOTA-KULIT-DIMSUM",
                 details=[schemas.POSupplierReceiptDetail(
                     po_detail_id=self.po_detail.id,
@@ -583,6 +551,7 @@ class POSupplierDebtTests(unittest.TestCase):
         )
 
         self.assertEqual(transaction.total, Decimal("860000.00"))
+        self.assertEqual(transaction.tanggal_belanja, self.po.tanggal_po)
         self.assertEqual(transaction_detail.qty_beli, Decimal("43.000"))
         self.assertEqual(transaction_detail.satuan, "kg")
         self.assertEqual(transaction_detail.harga_satuan, Decimal("20000.00"))

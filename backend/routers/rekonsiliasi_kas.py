@@ -26,7 +26,6 @@ from services.mutasi_kas import (
 from services.po_supplier_debt import (
     _po_supplier_group_data,
     _supplier_key as _po_supplier_key,
-    ensure_po_receipt_date_not_past,
     record_po_supplier_receipt,
     reconcile_po_supplier_transactions,
 )
@@ -2100,8 +2099,6 @@ def cocokkan_mutasi_po(
 
     try:
         transactions = []
-        for po in pos:
-            ensure_po_receipt_date_not_past(po)
         for po_id, supplier_id in sorted(
             selections,
             key=lambda pair: (po_map[pair[0]].tanggal_po, pair[0]),
