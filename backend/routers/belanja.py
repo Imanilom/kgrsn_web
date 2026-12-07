@@ -1060,10 +1060,87 @@ def adjust_po_transaction(
         raise HTTPException(status_code=400, detail="Tidak ada perubahan harga atau supplier")
 
     price_updates = {item.detail_id: item.harga_satuan for item in payload.details}
+    quantity_updates = {
+        item.detail_id: item.qty_beli.quantize(Decimal("0.001"))
+        for item in payload.details
+        if item.qty_beli is not None
+    }
+    if quantity_updates and transaction.auto_po_id and transaction.receipt_confirmed_at is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Qty hanya dapat diubah pada transaksi nota aktual yang sudah dikonfirmasi.",
+        )
+
+    updated_allocation_qty = {}
+    touched_po_detail_ids = set()
+    for detail in transaction.details:
+        old_qty = Decimal(str(detail.qty_beli or 0))
+        new_qty = quantity_updates.get(detail.id)
+        ratio = new_qty / old_qty if new_qty is not None and old_qty > 0 else None
+        for allocation in detail.alokasi:
+            if allocation.status == "superseded":
+                continue
+            allocated_qty = Decimal(str(allocation.qty_alokasi or 0))
+            if new_qty is not None and ratio is not None:
+                allocated_qty = (allocated_qty * ratio).quantize(Decimal("0.001"))
+            updated_allocation_qty[allocation.id] = allocated_qty
+            if new_qty is not None:
+                touched_po_detail_ids.add(allocation.po_detail_id)
+
+    if touched_po_detail_ids:
+        allocated_by_po_detail = {}
+        for detail in transaction.details:
+            for allocation in detail.alokasi:
+                if allocation.status == "superseded":
+                    continue
+                allocated_by_po_detail[allocation.po_detail_id] = (
+                    allocated_by_po_detail.get(allocation.po_detail_id, Decimal(0))
+                    + updated_allocation_qty[allocation.id]
+                )
+        for po_detail_id in touched_po_detail_ids:
+            po_detail = db.query(models.PODetail).filter(
+                models.PODetail.id == po_detail_id
+            ).with_for_update().first()
+            if not po_detail:
+                raise HTTPException(status_code=400, detail="Detail PO untuk alokasi transaksi tidak ditemukan")
+            other_allocated = db.query(
+                func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+            ).join(
+                models.TransaksiBelanjDetail,
+                models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+            ).join(
+                models.TransaksiBelanja,
+                models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+            ).filter(
+                models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
+                models.BelanjaPOAlokasi.status != "superseded",
+                models.TransaksiBelanja.id != transaction.id,
+                or_(
+                    models.TransaksiBelanja.auto_po_id.is_(None),
+                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                ),
+            ).scalar()
+            remaining_qty = max(
+                Decimal(str(po_detail.qty or 0))
+                - Decimal(str(other_allocated or 0)),
+                Decimal(0),
+            )
+            if allocated_by_po_detail.get(po_detail_id, Decimal(0)) > remaining_qty:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Qty transaksi melebihi sisa PO untuk "
+                        f"{po_detail.nama_item_raw or 'item PO'} ({remaining_qty} {po_detail.satuan or 'unit'})."
+                    ),
+                )
+
     proposed_total = sum(
         [
             (
-                Decimal(str(detail.qty_beli or 0))
+                quantity_updates.get(
+                    detail.id,
+                    Decimal(str(detail.qty_beli or 0)),
+                )
                 * Decimal(str(price_updates.get(detail.id, detail.harga_satuan or 0)))
             ).quantize(Decimal("0.01"))
             for detail in transaction.details
@@ -1123,23 +1200,41 @@ def adjust_po_transaction(
         transaction.hutang_id = debt.id
         debt_paid = Decimal(0)
 
-    for detail_id, price in price_updates.items():
-        detail = details_by_id[detail_id]
+    for detail in transaction.details:
+        detail_id = detail.id
+        if detail_id not in price_updates and detail_id not in quantity_updates:
+            continue
+        old_qty = Decimal(str(detail.qty_beli or 0))
+        new_qty = quantity_updates.get(detail_id, old_qty)
+        price = price_updates.get(detail_id, Decimal(str(detail.harga_satuan or 0)))
+        detail.qty_beli = new_qty
         detail.harga_satuan = price
-        detail.subtotal = (
-            Decimal(str(detail.qty_beli or 0)) * Decimal(str(price))
-        ).quantize(Decimal("0.01"))
+        detail.subtotal = (new_qty * Decimal(str(price))).quantize(Decimal("0.01"))
         for allocation in detail.alokasi:
             if allocation.status == "superseded":
                 continue
-            allocation.harga_satuan = price
+            allocation.qty_alokasi = updated_allocation_qty.get(
+                allocation.id,
+                Decimal(str(allocation.qty_alokasi or 0)),
+            )
+            if detail_id in price_updates:
+                allocation.harga_satuan = price
             allocation.subtotal = (
-                Decimal(str(allocation.qty_alokasi or 0)) * Decimal(str(price))
+                Decimal(str(allocation.qty_alokasi or 0))
+                * Decimal(str(allocation.harga_satuan or 0))
             ).quantize(Decimal("0.01"))
         for allocation in detail.alokasi_tambahan:
-            allocation.harga_satuan = price
+            old_detail_qty = old_qty
+            if detail_id in quantity_updates and old_detail_qty > 0:
+                allocation.qty_alokasi = (
+                    Decimal(str(allocation.qty_alokasi or 0))
+                    * new_qty / old_detail_qty
+                ).quantize(Decimal("0.001"))
+            if detail_id in price_updates:
+                allocation.harga_satuan = price
             allocation.subtotal = (
-                Decimal(str(allocation.qty_alokasi or 0)) * Decimal(str(price))
+                Decimal(str(allocation.qty_alokasi or 0))
+                * Decimal(str(allocation.harga_satuan or 0))
             ).quantize(Decimal("0.01"))
 
     supplier_changed = transaction.supplier_id != supplier.id

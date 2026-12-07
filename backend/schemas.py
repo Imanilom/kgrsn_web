@@ -358,6 +358,7 @@ class POUpdate(BaseModel):
 class BelanjaTransactionPriceUpdate(BaseModel):
     detail_id: int
     harga_satuan: Decimal = Field(ge=0, allow_inf_nan=False)
+    qty_beli: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class BelanjaPOTransactionUpdate(BaseModel):

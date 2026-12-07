@@ -1,7 +1,8 @@
 import unittest
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine
@@ -11,6 +12,7 @@ import models
 import schemas
 from database import Base
 from routers.belanja import adjust_po_transaction
+from routers.po import update_po_detail
 
 
 class BelanjaPOAdjustmentTests(unittest.TestCase):
@@ -79,12 +81,13 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def _adjust(self, price, supplier_id=None):
+    def _adjust(self, price, supplier_id=None, qty=None):
         payload = schemas.BelanjaPOTransactionUpdate(
             supplier_id=supplier_id or self.supplier_baru.id,
             details=[schemas.BelanjaTransactionPriceUpdate(
                 detail_id=self.detail.id,
                 harga_satuan=Decimal(str(price)),
+                qty_beli=Decimal(str(qty)) if qty is not None else None,
             )],
         )
         return adjust_po_transaction(
@@ -94,6 +97,84 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
             self.db,
             SimpleNamespace(id=None),
         )
+
+    def test_po_quantity_update_syncs_draft_invoice_quantity_and_total(self):
+        self.po_detail.qty = Decimal("0.4")
+        self.po_detail.subtotal = Decimal("200")
+        self.po.total_nilai = Decimal("200")
+        self.transaction.total = Decimal("200")
+        self.detail.qty_beli = Decimal("0.4")
+        self.detail.subtotal = Decimal("200")
+        self.allocation.qty_alokasi = Decimal("0.4")
+        self.allocation.subtotal = Decimal("200")
+        invoice = models.Invoice(
+            nomor_invoice="INV-PO-EDIT",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=date(2026, 12, 1),
+            subtotal=Decimal("260"),
+            total=Decimal("260"),
+            is_draft=True,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        invoice_detail = models.InvoiceDetail(
+            invoice_id=invoice.id,
+            urutan=0,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("0.4"),
+            qty_po=Decimal("0.4"),
+            satuan="kg",
+            harga_beli=Decimal("500"),
+            harga_jual=Decimal("650"),
+            subtotal=Decimal("260"),
+        )
+        self.db.add(invoice_detail)
+        self.db.commit()
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            update_po_detail(
+                self.po_detail.id,
+                schemas.PODetailUpdate(qty=Decimal("0.5")),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 2)
+        self.transaction.receipt_status = "confirmed"
+        self.db.commit()
+        self._adjust("500", qty="0.5")
+
+        self.assertEqual(self.po_detail.qty, Decimal("0.5"))
+        self.assertEqual(self.detail.qty_beli, Decimal("0.500"))
+        self.assertEqual(self.allocation.qty_alokasi, Decimal("0.500"))
+        self.assertEqual(invoice_detail.qty, Decimal("0.5"))
+        self.assertEqual(invoice_detail.qty_po, Decimal("0.5"))
+        self.assertEqual(invoice_detail.subtotal, Decimal("325.00"))
+        self.assertEqual(invoice.total, Decimal("325.00"))
+
+    def test_po_quantity_update_rejects_already_issued_invoice(self):
+        invoice = models.Invoice(
+            nomor_invoice="INV-PO-ISSUED",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=date(2026, 12, 1),
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as raised:
+            update_po_detail(
+                self.po_detail.id,
+                schemas.PODetailUpdate(qty=Decimal("2.5")),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(self.po_detail.qty, Decimal("2"))
 
     def test_price_and_supplier_update_sync_allocation_po_and_debt(self):
         debt = models.HutangSupplier(
@@ -124,6 +205,45 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.assertEqual(debt.supplier_id, self.supplier_baru.id)
         self.assertEqual(debt.jumlah, Decimal("1200"))
         self.assertEqual(debt.sisa, Decimal("1000"))
+
+    def test_quantity_update_syncs_transaction_and_po_allocation(self):
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 2)
+        self.transaction.receipt_status = "confirmed"
+        self.db.commit()
+
+        self._adjust("500", qty="1.25")
+
+        self.assertEqual(self.detail.qty_beli, Decimal("1.250"))
+        self.assertEqual(self.detail.subtotal, Decimal("625.00"))
+        self.assertEqual(self.transaction.total, Decimal("625.00"))
+        self.assertEqual(self.allocation.qty_alokasi, Decimal("1.250"))
+        self.assertEqual(self.allocation.subtotal, Decimal("625.00"))
+        self.assertEqual(self.po_detail.qty, Decimal("2"))
+
+    def test_quantity_update_cannot_exceed_remaining_po_quantity(self):
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 2)
+        self.transaction.receipt_status = "confirmed"
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as raised:
+            self._adjust("500", qty="2.01")
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("melebihi sisa PO", raised.exception.detail)
+        self.assertEqual(self.detail.qty_beli, Decimal("2"))
+        self.assertEqual(self.transaction.total, Decimal("1000"))
+        self.assertEqual(self.allocation.qty_alokasi, Decimal("2"))
+
+    def test_zero_quantity_removes_the_transaction_from_po_purchase_quantity(self):
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 2)
+        self.transaction.receipt_status = "confirmed"
+        self.db.commit()
+
+        self._adjust("500", qty="0")
+
+        self.assertEqual(self.detail.qty_beli, Decimal("0.000"))
+        self.assertEqual(self.transaction.total, Decimal("0.00"))
+        self.assertEqual(self.allocation.qty_alokasi, Decimal("0.000"))
 
     def test_price_increase_after_paid_transaction_creates_adjustment_debt(self):
         self.transaction.status = models.BelanjaStatus.lunas

@@ -484,6 +484,7 @@ export default function PODetail() {
         supplier_nama: data.supplier_nama || "",
         details: (data.details || []).map(detail => ({
           ...detail,
+          qty_beli: String(detail.qty_beli ?? 0),
           harga_satuan: String(detail.harga_satuan ?? 0),
         })),
       });
@@ -499,8 +500,13 @@ export default function PODetail() {
     }
     const details = editingTransaction.details.map(detail => ({
       detail_id: detail.id,
+      qty_beli: Number(detail.qty_beli),
       harga_satuan: Number(detail.harga_satuan),
     }));
+    if (details.some(detail => !Number.isFinite(detail.qty_beli) || detail.qty_beli < 0)) {
+      setError("Qty item harus berupa angka nol atau lebih");
+      return;
+    }
     if (details.some(detail => !Number.isFinite(detail.harga_satuan) || detail.harga_satuan < 0)) {
       setError("Harga item harus berupa angka nol atau lebih");
       return;
@@ -513,7 +519,7 @@ export default function PODetail() {
         details,
       });
       setEditingTransaction(null);
-      showSuccess("Harga dan supplier transaksi berhasil diperbarui");
+      showSuccess("Qty, harga, dan supplier transaksi berhasil diperbarui");
       load();
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal memperbarui transaksi belanja");
@@ -1356,10 +1362,22 @@ export default function PODetail() {
                                 </select>
                               </label>
                               <div>
-                                <div className="form-label" style={{ marginBottom: 8 }}>Harga beli aktual</div>
+                                <div className="form-label" style={{ marginBottom: 8 }}>Qty dan harga beli aktual</div>
+                                <div style={{ display: "grid", gridTemplateColumns: "minmax(100px, 1fr) minmax(75px, 100px) minmax(85px, 110px)", gap: 8, marginBottom: 6, color: "var(--color-muted)", fontSize: 11 }}>
+                                  <span></span><span>Qty</span><span>Harga satuan</span>
+                                </div>
                                 {editingTransaction.details.map(detail => (
-                                  <label key={detail.id} style={{ display: "grid", gridTemplateColumns: "minmax(160px, 1fr) 150px", alignItems: "center", gap: 12, marginBottom: 8 }}>
-                                    <span>{detail.nama_item} · {detail.qty_beli} {detail.satuan || ""}</span>
+                                  <div key={detail.id} style={{ display: "grid", gridTemplateColumns: "minmax(100px, 1fr) minmax(75px, 100px) minmax(85px, 110px)", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                                    <span>{detail.nama_item} · {detail.satuan || ""}</span>
+                                    <input className="form-control" type="number" min="0" step="0.001"
+                                      aria-label={`Qty ${detail.nama_item}`}
+                                      value={detail.qty_beli}
+                                      onChange={event => setEditingTransaction(current => ({
+                                        ...current,
+                                        details: current.details.map(item => item.id === detail.id
+                                          ? { ...item, qty_beli: event.target.value }
+                                          : item),
+                                      }))} />
                                     <input className="form-control" type="number" min="0" step="0.01"
                                       aria-label={`Harga ${detail.nama_item}`}
                                       value={detail.harga_satuan}
@@ -1369,7 +1387,7 @@ export default function PODetail() {
                                           ? { ...item, harga_satuan: event.target.value }
                                           : item),
                                       }))} />
-                                  </label>
+                                  </div>
                                 ))}
                               </div>
                               <div style={{ fontSize: 12, color: "var(--color-muted)" }}>

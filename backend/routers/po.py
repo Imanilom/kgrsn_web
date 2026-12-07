@@ -2401,13 +2401,40 @@ def update_po_detail(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    detail = db.query(models.PODetail).filter(models.PODetail.id == detail_id).first()
+    detail = db.query(models.PODetail).filter(
+        models.PODetail.id == detail_id
+    ).with_for_update().first()
     if not detail:
         raise HTTPException(status_code=404, detail="Detail tidak ditemukan")
+
+    po = db.query(models.PurchaseOrder).filter(
+        models.PurchaseOrder.id == detail.po_id
+    ).with_for_update().first()
+    if po and po.status == models.POStatus.cancelled:
+        raise HTTPException(status_code=400, detail="PO yang dibatalkan tidak dapat diedit")
+
+    qty_changed = payload.qty is not None and payload.qty != detail.qty
+    invoices = db.query(models.Invoice).options(
+        selectinload(models.Invoice.details)
+    ).filter(
+        models.Invoice.po_id == detail.po_id,
+        models.Invoice.status != models.InvoiceStatus.cancelled,
+    ).all()
+    if qty_changed and any(
+        invoice.status == models.InvoiceStatus.paid or not invoice.is_draft
+        for invoice in invoices
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Qty PO tidak dapat diubah karena invoice sudah diterbitkan atau lunas.",
+        )
     
     old_subtotal = detail.subtotal or Decimal(0)
     old_harga_satuan = detail.harga_satuan
     old_harga_jual = detail.harga_jual
+
+    if "nama_item_raw" in payload.model_fields_set and not (payload.nama_item_raw or "").strip():
+        raise HTTPException(status_code=400, detail="Nama item tidak boleh kosong")
 
     for field, value in payload.model_dump(exclude_none=True).items():
         setattr(detail, field, value)
@@ -2415,13 +2442,6 @@ def update_po_detail(
     new_qty = Decimal(str(detail.qty))
     new_harga = Decimal(str(detail.harga_satuan))
     detail.subtotal = new_qty * new_harga
-    
-    # Update total PO
-    po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.id == detail.po_id).first()
-    if po and po.status == models.POStatus.cancelled:
-        raise HTTPException(status_code=400, detail="PO yang dibatalkan tidak dapat diedit")
-    if "nama_item_raw" in payload.model_fields_set and not (payload.nama_item_raw or "").strip():
-        raise HTTPException(status_code=400, detail="Nama item tidak boleh kosong")
     
     harga_changed = (detail.harga_satuan != old_harga_satuan) or (detail.harga_jual != old_harga_jual)
     
@@ -2483,10 +2503,6 @@ def update_po_detail(
             _sync_po_details_from_master_harga(db, po)
 
     # Sinkronkan invoice terkait jika ada HANYA untuk invoice DRAFT yang belum lunas
-    invoices = db.query(models.Invoice).filter(
-        models.Invoice.po_id == detail.po_id,
-        models.Invoice.status != models.InvoiceStatus.cancelled
-    ).all()
     for inv in invoices:
         # PENTING: Invoice yang sudah LUNAS (paid) atau sudah resmi terbit (bukan draft) TIDAK boleh diubah harganya
         if inv.status == models.InvoiceStatus.paid or not inv.is_draft:
@@ -2495,6 +2511,11 @@ def update_po_detail(
         inv_changed = False
         for inv_d in inv.details:
             if inv_d.po_detail_id == detail.id:
+                planned_qty = Decimal(str(detail.qty or 0))
+                if inv_d.qty != planned_qty or inv_d.qty_po != planned_qty:
+                    inv_d.qty = planned_qty
+                    inv_d.qty_po = planned_qty
+                    inv_changed = True
                 inv_d.harga_beli = detail.harga_satuan
                 inv_d.harga_jual = detail.harga_jual or detail.harga_satuan
                 inv_d.subtotal = Decimal(str(inv_d.qty or 0)) * inv_d.harga_jual
