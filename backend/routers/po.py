@@ -1931,21 +1931,7 @@ def approve_po(
 
     # Sync harga jual dari master (tanpa commit di dalam fungsi)
     _sync_po_details_from_master_harga(db, po)
-    unresolved = create_provisional_supplier_purchases(
-        db, po, current_user.id
-    )
-    if unresolved:
-        item_list = ", ".join(
-            f"{item['nama_item']} (detail {item['po_detail_id']})"
-            for item in unresolved
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"PO belum dapat di-approve: supplier atau harga beli belum jelas untuk {item_list}. "
-                "Periksa supplier pada Master Harga dan lengkapi harga beli, lalu coba lagi."
-            ),
-        )
+    create_provisional_supplier_purchases(db, po, current_user.id)
 
     po.status = models.POStatus.approved
     po.approved_by = current_user.id

@@ -241,6 +241,93 @@ class POSupplierDebtTests(unittest.TestCase):
             1,
         )
 
+    def test_approval_does_not_require_supplier_mapping_before_note_entry(self):
+        self.db.query(models.DapurItemSupplier).delete()
+        self.db.commit()
+
+        approved = approve_po(self.po.id, self.db, SimpleNamespace(id=1))
+
+        self.assertEqual(approved.status, models.POStatus.approved)
+        self.assertEqual(
+            self.db.query(models.TransaksiBelanja).filter_by(auto_po_id=self.po.id).count(),
+            0,
+        )
+        receipt_status = get_po_supplier_receipt_status(self.db, self.po)
+        self.assertEqual(receipt_status["unresolved"][0]["nama_item"], "Beras")
+
+        result = save_po_supplier_mapping(
+            self.po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=self.po_detail.id,
+                supplier_id=self.supplier.id,
+            ),
+            self.db,
+            SimpleNamespace(
+                id=1,
+                role=models.UserRole.admin,
+                dapur_id=self.po.dapur_id,
+            ),
+        )
+
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id,
+            supplier_id=self.supplier.id,
+        ).one()
+        self.assertEqual(result["suppliers"][0]["supplier_id"], self.supplier.id)
+        self.assertEqual(transaction.total, Decimal("5000"))
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1250"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.assertEqual(transaction.total, Decimal("6250"))
+
+    def test_approval_allows_missing_price_and_note_uses_actual_price(self):
+        self.po_detail.harga_satuan = Decimal(0)
+        self.db.query(models.MasterHarga).delete()
+        self.db.commit()
+
+        approved = approve_po(self.po.id, self.db, SimpleNamespace(id=1))
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=self.po.id
+        ).one()
+        debt = self.db.query(models.HutangSupplier).filter_by(
+            id=transaction.hutang_id
+        ).one()
+        self.assertEqual(approved.status, models.POStatus.approved)
+        self.assertEqual(transaction.total, Decimal(0))
+        self.assertEqual(debt.status, models.HutangStatus.lunas)
+
+        result = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1250"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+
+        self.assertEqual(result.total, Decimal("6250"))
+        self.assertEqual(debt.jumlah, Decimal("6250"))
+        self.assertEqual(debt.sisa, Decimal("6250"))
+
     def test_lock_wait_timeout_does_not_invalidate_connection_pool(self):
         session = Mock()
         with patch("database.SessionLocal", return_value=session), patch(

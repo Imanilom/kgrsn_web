@@ -694,13 +694,6 @@ def create_provisional_supplier_purchases(
                 .first()
             )
             price = Decimal(str(master_price.harga_beli or 0)) if master_price else Decimal(0)
-        if price <= 0:
-            unresolved.append({
-                "po_detail_id": detail.id,
-                "nama_item": detail.nama_item_raw or (detail.item.nama_item if detail.item else "Item PO"),
-                "alasan": "Harga beli belum tersedia",
-            })
-            continue
         grouped_details[supplier.id].append((detail, remaining_qty, price))
 
     from routers.belanja import _nomor_hutang, _nomor_transaksi
@@ -850,11 +843,14 @@ def create_provisional_supplier_purchases(
         debt.supplier_id = supplier.id
         debt.jumlah = transaction.total
         debt.sisa = transaction.total - paid
-        debt.status = (
-            models.HutangStatus.lunas if debt.sisa == 0 and transaction.total > 0
-            else models.HutangStatus.sebagian if paid > 0
-            else models.HutangStatus.belum_lunas
-        )
+        if transaction.total == 0 and paid == 0:
+            debt.status = models.HutangStatus.lunas
+        elif debt.sisa == 0 and transaction.total > 0:
+            debt.status = models.HutangStatus.lunas
+        elif paid > 0:
+            debt.status = models.HutangStatus.sebagian
+        else:
+            debt.status = models.HutangStatus.belum_lunas
         return True
 
     existing_transactions = db.query(models.TransaksiBelanja).filter(

@@ -187,7 +187,11 @@ export default function PODetail() {
         supplier_id: supplierId,
       });
       setSupplierReceiptStatus(result.data);
-      showSuccess(`Supplier ${item.nama_item} disimpan untuk dapur ini`);
+      const mappedSupplier = result.data.suppliers?.find(
+        supplier => Number(supplier.supplier_id) === supplierId && supplier.has_remaining_qty
+      );
+      if (mappedSupplier) openSupplierReceipt(mappedSupplier);
+      showSuccess(`Supplier ${item.nama_item} disimpan. Lengkapi qty dan harga aktual pada nota.`);
     } catch (err) {
       setError(err.response?.data?.detail || "Gagal menyimpan pemetaan supplier per dapur");
     }
@@ -938,7 +942,7 @@ export default function PODetail() {
 
       {canViewPurchaseHealth && supplierReceiptStatus?.unresolved?.length > 0 && (
         <section className="card" style={{ marginBottom: 16 }}>
-          <div className="card-title" style={{ marginBottom: 8 }}>Pemetaan supplier PO</div>
+          <div className="card-title" style={{ marginBottom: 8 }}>Pilih supplier untuk nota</div>
           <div className="alert alert-warning" style={{ marginBottom: 0, display: "block" }}>
             <div style={{ marginBottom: 8 }}>
               Ada item PO yang perlu ditinjau sebelum nota dapat dicatat.
@@ -952,7 +956,7 @@ export default function PODetail() {
                   ) : canManageSupplierReceipts && po.status !== "cancelled" ? (
                     <>
                       <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
-                        Supplier belum dipetakan. Pemetaan disimpan per dapur dan item.
+                        Pilih supplier untuk item ini. Setelah disimpan, form nota supplier akan langsung dibuka.
                       </span>
                       {!item.item_id && (
                         <span style={{ fontSize: 12, color: "var(--color-muted)" }}>
@@ -995,6 +999,13 @@ export default function PODetail() {
                   <div className="alert alert-info" style={{ marginBottom: 10 }}>
                     Isi qty dan harga aktual dengan satuan PO yang tertera. Sistem tidak mengonversi satuan; jika satuan nota berbeda, koreksi PO terlebih dahulu. Total nota dihitung langsung dari qty × harga satuan.
                   </div>
+                  {receiptForm.details.some(detail => (
+                    detail.po_detail_id && Number(detail.harga_rencana || 0) <= 0
+                  )) && (
+                    <div className="alert alert-warning" style={{ marginBottom: 10 }}>
+                      Harga beli rencana belum tersedia untuk sebagian item. Isi harga sesuai nota aktual.
+                    </div>
+                  )}
                   <div className="alert alert-warning" style={{ marginBottom: 10 }}>
                     Supplier dapat dikoreksi per item. Menyimpan perubahan akan memindahkan estimasi item ke supplier baru dan menjadikannya default untuk dapur ini pada PO berikutnya. Setelah itu, buka supplier yang benar untuk mencatat notanya.
                   </div>
