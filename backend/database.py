@@ -546,7 +546,9 @@ def get_db():
     try:
         yield db
     except (OperationalError, DisconnectionError) as e:
-        # Jika DB sempat mati lalu restart, invalidate pool agar koneksi berikutnya fresh
+        if isinstance(e, OperationalError) and not e.connection_invalidated:
+            raise
+        # If the driver marked this as a disconnect, discard stale pooled connections.
         logger.warning(f"DB connection error in request, invalidating pool: {e}")
         engine.dispose()
         raise

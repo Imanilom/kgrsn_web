@@ -135,7 +135,20 @@ def health_check():
 
 @app.exception_handler(OperationalError)
 async def db_operational_error_handler(request: Request, exc: OperationalError):
-    """Tangani error koneksi DB agar tidak menjadi 500 tapi 503 yang jelas."""
+    """Return a clear 503 for database failures and lock contention."""
+    original_args = getattr(exc.orig, "args", ())
+    database_error_code = original_args[0] if original_args else None
+    if database_error_code in (1205, 1213):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": (
+                    "Database sedang memproses perubahan lain. "
+                    "Tunggu sebentar, muat ulang, lalu coba lagi."
+                ),
+                "error": "database_busy",
+            },
+        )
     return JSONResponse(
         status_code=503,
         content={

@@ -13,6 +13,22 @@ import models
 from services.supplier_purchase_merge import merge_automatic_purchase
 
 
+def _today_for_po_receipt() -> date:
+    return date.today()
+
+
+def ensure_po_receipt_date_not_past(
+    po: models.PurchaseOrder,
+    today: date | None = None,
+) -> None:
+    cutoff = today or _today_for_po_receipt()
+    if po.tanggal_po and po.tanggal_po < cutoff:
+        raise ValueError(
+            f"PO {po.nomor_po} sudah melewati tanggal {po.tanggal_po}. "
+            "Nota hanya dapat dicatat pada PO yang tanggalnya hari ini atau mendatang."
+        )
+
+
 def _supplier_key(value):
     normalized = unicodedata.normalize("NFKD", value or "")
     return re.sub(r"[^a-z0-9]", "", normalized.encode("ascii", "ignore").decode("ascii").lower())
@@ -637,6 +653,14 @@ def create_provisional_supplier_purchases(
     po: models.PurchaseOrder,
     user_id: int,
 ):
+    # Serialize estimate syncs so concurrent requests cannot insert the same PO/supplier row.
+    locked_po = db.query(models.PurchaseOrder).filter(
+        models.PurchaseOrder.id == po.id
+    ).with_for_update().populate_existing().first()
+    if not locked_po:
+        raise ValueError("PO tidak ditemukan.")
+    po = locked_po
+
     reconcile_po_supplier_transactions(db, po)
     supplier_by_detail, canonical_by_key, unresolved = _po_supplier_group_data(db, po)
     actual_allocations = dict(
@@ -852,7 +876,9 @@ def create_provisional_supplier_purchases(
 
     existing_transactions = db.query(models.TransaksiBelanja).filter(
         models.TransaksiBelanja.auto_po_id == po.id
-    ).order_by(models.TransaksiBelanja.id).all()
+    ).order_by(
+        models.TransaksiBelanja.id
+    ).with_for_update().all()
     for existing in existing_transactions:
         supplier = db.query(models.Supplier).filter(
             models.Supplier.id == existing.supplier_id
@@ -1427,7 +1453,7 @@ def _resolve_supplier_receipt_number(
 def _receipt_qty_in_po_unit(row) -> Decimal:
     return (
         Decimal(str(row.qty_diterima or 0))
-        * Decimal(str(row.faktor_konversi or 1))
+        * Decimal(str(getattr(row, "faktor_konversi", 1) or 1))
     ).quantize(Decimal("0.001"))
 
 
@@ -1445,6 +1471,7 @@ def record_po_supplier_receipt(
     ).with_for_update().first()
     if not locked_po:
         raise ValueError("PO tidak ditemukan.")
+    ensure_po_receipt_date_not_past(locked_po)
     reconcile_po_supplier_transactions(db, locked_po)
     selected_supplier = db.get(models.Supplier, payload.supplier_id)
     if not selected_supplier:
@@ -1506,6 +1533,15 @@ def record_po_supplier_receipt(
         po_detail = details_by_id.get(row.po_detail_id)
         if po_detail is None or po_detail.id not in supplier_detail_ids:
             raise ValueError("Item PO tidak sesuai dengan supplier yang dipilih.")
+        if (
+            row.satuan
+            and po_detail.satuan
+            and row.satuan.strip().casefold() != po_detail.satuan.strip().casefold()
+        ):
+            raise ValueError(
+                f"Satuan nota untuk {po_detail.nama_item_raw or 'item PO'} harus "
+                f"sama dengan satuan PO ({po_detail.satuan}). Sistem tidak melakukan konversi."
+            )
 
         current_received = db.query(
             func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
@@ -1526,7 +1562,7 @@ def record_po_supplier_receipt(
         qty_diterima_po = _receipt_qty_in_po_unit(row)
         if row.qty_diterima > 0 and qty_diterima_po <= 0:
             raise ValueError(
-                f"Qty setara PO untuk {po_detail.nama_item_raw or 'item'} harus lebih dari 0."
+                f"Qty nota untuk {po_detail.nama_item_raw or 'item'} harus lebih dari 0."
             )
         cumulative_received = current_received + qty_diterima_po
         planned_qty = Decimal(str(po_detail.qty or 0))
@@ -1622,7 +1658,7 @@ def record_po_supplier_receipt(
             (po_detail.nama_item_raw or (po_detail.item.nama_item if po_detail.item else "Item PO"))
             if po_detail else row.nama_item.strip()
         )
-        unit = row.satuan or (po_detail.satuan if po_detail else None)
+        unit = (po_detail.satuan or row.satuan) if po_detail else row.satuan
         subtotal = row.qty_diterima * row.harga_satuan
         qty_diterima_po = _receipt_qty_in_po_unit(row) if po_detail else row.qty_diterima
         harga_satuan_po = (
@@ -1691,7 +1727,7 @@ def record_po_supplier_receipt(
             nama_item=name,
             satuan=unit,
             qty_diterima=row.qty_diterima,
-            faktor_konversi=row.faktor_konversi,
+            faktor_konversi=Decimal(1),
             harga_satuan=row.harga_satuan,
             subtotal=subtotal,
             tambahan=po_detail is None,
@@ -1853,6 +1889,7 @@ def confirm_po_supplier_receipt(
     payload,
     user_id: int,
 ):
+    ensure_po_receipt_date_not_past(po)
     reconcile_po_supplier_transactions(db, po)
     selected_supplier = db.get(models.Supplier, payload.supplier_id)
     if not selected_supplier:
@@ -1908,10 +1945,19 @@ def confirm_po_supplier_receipt(
         elif row.qty_diterima > 0 and not (row.nama_item or "").strip():
             raise ValueError("Nama item tambahan pada nota wajib diisi.")
         if row.qty_diterima > 0 and row.po_detail_id is not None:
+            po_detail = po_details[row.po_detail_id]
+            if (
+                row.satuan
+                and po_detail.satuan
+                and row.satuan.strip().casefold() != po_detail.satuan.strip().casefold()
+            ):
+                raise ValueError(
+                    f"Satuan nota untuk {po_detail.nama_item_raw or 'item PO'} harus "
+                    f"sama dengan satuan PO ({po_detail.satuan}). Sistem tidak melakukan konversi."
+                )
             qty_in_po_unit = _receipt_qty_in_po_unit(row)
             if qty_in_po_unit <= 0:
-                raise ValueError("Qty setara PO harus lebih dari 0.")
-            po_detail = po_details[row.po_detail_id]
+                raise ValueError("Qty nota harus lebih dari 0.")
             actual_allocated = db.query(
                 func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
             ).join(
@@ -2052,7 +2098,7 @@ def confirm_po_supplier_receipt(
                 previous_allocation.qty_alokasi = Decimal(0)
                 previous_allocation.subtotal = Decimal(0)
             extra_qty = max(
-                qty - planned_qty / Decimal(str(row.faktor_konversi or 1)),
+                qty - planned_qty,
                 Decimal(0),
             )
             extra_subtotal = qty * row.harga_satuan - planned_subtotal

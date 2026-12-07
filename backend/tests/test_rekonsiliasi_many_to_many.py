@@ -4,6 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import create_engine, event, inspect, text
@@ -46,6 +47,11 @@ from tests.test_mutasi_kas import _workbook_bytes
 
 class RekonsiliasiManyToManyTests(unittest.TestCase):
     def setUp(self):
+        self.po_receipt_today_patch = patch(
+            "services.po_supplier_debt._today_for_po_receipt",
+            return_value=date(2026, 1, 1),
+        )
+        self.po_receipt_today_patch.start()
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.db = sessionmaker(bind=self.engine)()
@@ -53,6 +59,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+        self.po_receipt_today_patch.stop()
 
     def _transaction(self, number, supplier, total, purchase_date=date(2026, 11, 8)):
         transaction = models.TransaksiBelanja(
@@ -727,6 +734,30 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             )
 
         self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(self.db.query(models.MutasiKasPO).count(), 0)
+
+    def test_po_reconciliation_rejects_receipt_for_past_po(self):
+        po, supplier = self._po(
+            "Supplier Aqua",
+            date(2026, 11, 10),
+        )
+        self._po_estimate(po, supplier)
+        mutasi = self._mutasi(60000)
+
+        with patch(
+            "services.po_supplier_debt._today_for_po_receipt",
+            return_value=date(2026, 11, 11),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                cocokkan_mutasi_po(
+                    mutasi.id,
+                    {"pos": [{"po_id": po.id, "supplier_id": supplier.id}]},
+                    self.db,
+                    SimpleNamespace(id=1),
+                )
+
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertIn("sudah melewati tanggal", error.exception.detail)
         self.assertEqual(self.db.query(models.MutasiKasPO).count(), 0)
 
     def test_nonpurchase_classification_resolves_followup_and_is_audited(self):

@@ -5,9 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func, or_
+from sqlalchemy.exc import OperationalError
 from typing import Optional
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import logging
 import os
 import uuid
 import math
@@ -27,11 +29,15 @@ from services.po_supplier_debt import (
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
     set_future_dapur_item_supplier,
+    ensure_po_receipt_date_not_past,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
 from routers.config import get_margin_persen
 from services.rekap_pembelanjaan_generator import generate_rekap_pembelanjaan_pdf
 from services.marketlist_generator import generate_marketlist_pdf
+
+logger = logging.getLogger(__name__)
+
 
 def _get_or_create_manual_item(
     db: Session,
@@ -1430,48 +1436,67 @@ def list_pending_supplier_receipts(
 ):
     if tanggal_dari and tanggal_sampai and tanggal_dari > tanggal_sampai:
         raise HTTPException(status_code=400, detail="Tanggal mulai tidak boleh setelah tanggal akhir")
-    query = db.query(models.PurchaseOrder).options(
-        joinedload(models.PurchaseOrder.dapur),
-        joinedload(models.PurchaseOrder.details).joinedload(models.PODetail.item),
-    ).filter(
-        models.PurchaseOrder.status.in_(
-            (models.POStatus.approved, models.POStatus.delivered, models.POStatus.invoiced)
-        )
-    )
     if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
         if not current_user.dapur_id:
             return {"data": [], "total": 0}
         dapur_id = current_user.dapur_id
-    if dapur_id:
-        query = query.filter(models.PurchaseOrder.dapur_id == dapur_id)
-    if tanggal_dari:
-        query = query.filter(models.PurchaseOrder.tanggal_po >= tanggal_dari)
-    if tanggal_sampai:
-        query = query.filter(models.PurchaseOrder.tanggal_po <= tanggal_sampai)
 
-    pending = []
-    today = date.today()
-    for po in query.order_by(models.PurchaseOrder.tanggal_po, models.PurchaseOrder.id).all():
-        status = get_po_supplier_receipt_status(db, po)
-        pending_suppliers = [
-            supplier for supplier in status["suppliers"]
-            if supplier["receipt_status"] != "confirmed"
-        ]
-        if not pending_suppliers:
-            continue
-        pending.append({
-            "po_id": po.id,
-            "nomor_po": po.nomor_po,
-            "dapur_id": po.dapur_id,
-            "dapur": po.dapur.nama if po.dapur else None,
-            "tanggal_po": po.tanggal_po.isoformat(),
-            "status": po.status.value,
-            "umur_hari": max((today - po.tanggal_po).days, 0),
-            "supplier_belum_konfirmasi": len(pending_suppliers),
-            "nilai_estimasi": sum(item["estimasi_sisa"] for item in pending_suppliers),
-            "suppliers": pending_suppliers,
-        })
-    return {"data": pending, "total": len(pending)}
+    def load_pending_receipts():
+        pending_transaction_pos = db.query(
+            models.TransaksiBelanja.auto_po_id
+        ).filter(
+            models.TransaksiBelanja.auto_po_id.isnot(None),
+            func.coalesce(models.TransaksiBelanja.receipt_status, "pending") != "confirmed",
+        )
+        query = db.query(models.PurchaseOrder).options(
+            joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.PurchaseOrder.details).joinedload(models.PODetail.item),
+        ).filter(
+            models.PurchaseOrder.status.in_(
+                (models.POStatus.approved, models.POStatus.delivered, models.POStatus.invoiced)
+            ),
+            models.PurchaseOrder.id.in_(pending_transaction_pos),
+        )
+        if dapur_id:
+            query = query.filter(models.PurchaseOrder.dapur_id == dapur_id)
+        if tanggal_dari:
+            query = query.filter(models.PurchaseOrder.tanggal_po >= tanggal_dari)
+        if tanggal_sampai:
+            query = query.filter(models.PurchaseOrder.tanggal_po <= tanggal_sampai)
+
+        pending = []
+        today = date.today()
+        for po in query.order_by(models.PurchaseOrder.tanggal_po, models.PurchaseOrder.id).all():
+            status = get_po_supplier_receipt_status(db, po)
+            pending_suppliers = [
+                supplier for supplier in status["suppliers"]
+                if supplier["receipt_status"] != "confirmed"
+            ]
+            if not pending_suppliers:
+                continue
+            pending.append({
+                "po_id": po.id,
+                "nomor_po": po.nomor_po,
+                "dapur_id": po.dapur_id,
+                "dapur": po.dapur.nama if po.dapur else None,
+                "tanggal_po": po.tanggal_po.isoformat(),
+                "status": po.status.value,
+                "umur_hari": max((today - po.tanggal_po).days, 0),
+                "supplier_belum_konfirmasi": len(pending_suppliers),
+                "nilai_estimasi": sum(item["estimasi_sisa"] for item in pending_suppliers),
+                "suppliers": pending_suppliers,
+            })
+        return {"data": pending, "total": len(pending)}
+
+    try:
+        return load_pending_receipts()
+    except OperationalError as error:
+        if not error.connection_invalidated:
+            raise
+        logger.warning("Lost DB connection while listing pending PO receipts; retrying read.")
+        db.rollback()
+        db.get_bind().dispose()
+        return load_pending_receipts()
 
 
 @router.get("/{po_id}", response_model=schemas.POOut)
@@ -1867,7 +1892,9 @@ def approve_po(
         models.UserRole.admin, models.UserRole.super_admin
     )),
 ):
-    po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.id == po_id).first()
+    po = db.query(models.PurchaseOrder).filter(
+        models.PurchaseOrder.id == po_id
+    ).with_for_update().populate_existing().first()
     if not po:
         raise HTTPException(status_code=404, detail="PO tidak ditemukan")
     if po.status != models.POStatus.draft:
@@ -2106,6 +2133,7 @@ def confirm_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota supplier dikonfirmasi")
     try:
+        ensure_po_receipt_date_not_past(po)
         confirm_po_supplier_receipt(db, po, payload, current_user.id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2141,6 +2169,7 @@ def save_partial_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dicatat")
     try:
+        ensure_po_receipt_date_not_past(po)
         transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=False)
     except ValueError as exc:
         db.rollback()
@@ -2177,6 +2206,7 @@ def finalize_supplier_receipt(
     ):
         raise HTTPException(status_code=400, detail="PO harus sudah disetujui sebelum nota dikonfirmasi")
     try:
+        ensure_po_receipt_date_not_past(po)
         transaction = record_po_supplier_receipt(db, po, payload, current_user.id, final=True)
     except ValueError as exc:
         db.rollback()

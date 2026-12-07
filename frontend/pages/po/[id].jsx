@@ -4,6 +4,7 @@ import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 import SupplierPicker from "@/components/SupplierPicker";
+import { getLocalDateString } from "@/lib/weekRange";
 
 export default function PODetail() {
   const router = useRouter();
@@ -24,8 +25,6 @@ export default function PODetail() {
   const [savingTransaction, setSavingTransaction] = useState(false);
   const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
-  const [selectedFutureSupplierByDetail, setSelectedFutureSupplierByDetail] = useState({});
-  const [savingFutureSupplierByDetail, setSavingFutureSupplierByDetail] = useState({});
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
   const [savingReceiptMappings, setSavingReceiptMappings] = useState(false);
   const [receiptForm, setReceiptForm] = useState({ tanggal_nota: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
@@ -72,6 +71,7 @@ export default function PODetail() {
   const canApprove = ["super_admin", "admin"].includes(user?.role);
   const canViewPurchaseHealth = ["super_admin", "admin", "admin_koperasi", "auditor", "finance", "akuntan"].includes(user?.role);
   const canManageSupplierReceipts = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"].includes(user?.role);
+  const localToday = getLocalDateString();
   const getDisplayPrice = (h) => isAkuntan ? (Number(h.harga_jual) || Number(h.harga_beli) || 0) : (Number(h.harga_beli) || 0);
 
   const load = useCallback(() => {
@@ -102,14 +102,8 @@ export default function PODetail() {
             })
             .catch(() => {}));
         }
-        let supplierReceiptsRequest = null;
         if (canViewPurchaseHealth) {
-          const canSyncSupplierReceipts = canManageSupplierReceipts
-            && ["approved", "delivered", "invoiced"].includes(r.data.status);
-          supplierReceiptsRequest = canSyncSupplierReceipts
-            ? poApi.syncSupplierReceiptEstimates(id)
-            : poApi.supplierReceipts(id);
-          promises.push(supplierReceiptsRequest
+          promises.push(poApi.supplierReceipts(id)
             .then(r => setSupplierReceiptStatus(r.data))
             .catch(err => {
               setSupplierReceiptStatus(null);
@@ -117,10 +111,7 @@ export default function PODetail() {
             }));
         }
         if (canViewPurchaseHealth) {
-          const purchaseHealthRequest = supplierReceiptsRequest
-            ? supplierReceiptsRequest.then(() => poApi.belanjaHealth(id))
-            : poApi.belanjaHealth(id);
-          promises.push(purchaseHealthRequest
+          promises.push(poApi.belanjaHealth(id)
             .then(health => setPurchaseHealth(health.data))
             .catch(err => {
               setPurchaseHealth(null);
@@ -203,34 +194,15 @@ export default function PODetail() {
     }
   };
 
-  const saveFutureSupplierPreference = async (item) => {
-    const supplierId = Number(selectedFutureSupplierByDetail[item.po_detail_id]);
-    if (!supplierId) {
-      setError("Pilih supplier default untuk PO berikutnya terlebih dahulu");
+  const openSupplierReceipt = (supplier) => {
+    if (!localToday) {
+      setError("Tanggal lokal belum siap. Muat ulang halaman sebelum mencatat nota.");
       return;
     }
-    setSavingFutureSupplierByDetail(current => ({
-      ...current,
-      [item.po_detail_id]: true,
-    }));
-    try {
-      const result = await poApi.saveFutureSupplierPreference(id, {
-        po_detail_id: item.po_detail_id,
-        supplier_id: supplierId,
-      });
-      setSupplierReceiptStatus(result.data);
-      showSuccess(`Supplier default ${item.nama_item} disimpan untuk dapur ini`);
-    } catch (err) {
-      setError(err.response?.data?.detail || "Gagal mengubah supplier default item");
-    } finally {
-      setSavingFutureSupplierByDetail(current => ({
-        ...current,
-        [item.po_detail_id]: false,
-      }));
+    if (po?.tanggal_po && po.tanggal_po < localToday) {
+      setError(`Tanggal PO ${po.tanggal_po} sudah lewat. Nota tidak dapat dicatat pada PO ini.`);
+      return;
     }
-  };
-
-  const openSupplierReceipt = (supplier) => {
     if (!supplier.has_remaining_qty) {
       setError("Sisa PO untuk supplier ini sudah 0. Nota tidak dapat dicatat ulang.");
       return;
@@ -248,8 +220,7 @@ export default function PODetail() {
         supplier_id: String(supplier.supplier_id),
         supplier_nama: supplier.supplier_nama,
         qty_diterima: "",
-        satuan: detail.satuan_nota_terakhir || detail.satuan,
-        faktor_konversi: String(detail.faktor_konversi_terakhir || 1),
+        satuan: detail.satuan_po || detail.satuan,
         qty_diterima_sebelumnya: detail.qty_diterima,
         harga_satuan: "",
       })),
@@ -306,7 +277,6 @@ export default function PODetail() {
         ...detail,
         qty_diterima: String(detail.qty_sisa ?? detail.qty_rencana ?? 0),
         satuan: detail.satuan_po || detail.satuan,
-        faktor_konversi: "1",
         harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan ?? 0),
         shortage_action: "",
         target_po_id: "",
@@ -314,38 +284,16 @@ export default function PODetail() {
     }));
   };
 
-  const getReceiptQtyInPoUnit = (detail) => {
-    const qty = Number(detail.qty_diterima) || 0;
-    const factor = Number(detail.faktor_konversi) || 0;
-    return detail.po_detail_id ? qty * factor : qty;
-  };
-
-  const fillConversionToRemaining = (index) => {
-    const detail = receiptForm.details[index];
-    const qty = Number(detail.qty_diterima) || 0;
-    const remaining = Number(detail.qty_sisa) || 0;
-    if (qty <= 0 || remaining <= 0) {
-      setError("Isi qty nota dan pastikan sisa PO masih lebih dari 0 untuk menghitung konversi.");
-      return;
-    }
-    updateReceiptDetail(index, {
-      faktor_konversi: (remaining / qty).toFixed(9),
-      shortage_action: "",
-      target_po_id: "",
-    });
-    setError("");
-  };
-
   const getReceiptShortage = (detail) => Math.max(
-    Number(detail.qty_sisa || 0) - getReceiptQtyInPoUnit(detail),
+    Number(detail.qty_sisa || 0) - (Number(detail.qty_diterima) || 0),
     0,
   );
 
   const getReceiptPriceDifference = (detail) => {
-    const factor = Number(detail.faktor_konversi) || 0;
-    if (!detail.po_detail_id || !factor || detail.harga_satuan === "") return "—";
-    const actualPriceInPoUnit = Number(detail.harga_satuan || 0) / factor;
-    return formatRupiah(actualPriceInPoUnit - Number(detail.harga_rencana ?? 0));
+    if (!detail.po_detail_id || detail.harga_satuan === "") return "—";
+    return formatRupiah(
+      Number(detail.harga_satuan || 0) - Number(detail.harga_rencana ?? 0)
+    );
   };
 
   const receiptTotal = receiptForm.details.reduce(
@@ -362,28 +310,26 @@ export default function PODetail() {
         nama_item: "",
         satuan: "pcs",
         qty_diterima: "",
-        faktor_konversi: "1",
         harga_satuan: "",
       }],
     }));
   };
 
   const handleSubmitSupplierReceipt = async (final) => {
+    if (!localToday) {
+      setError("Tanggal lokal belum siap. Muat ulang halaman sebelum mencatat nota.");
+      return;
+    }
+    if (po?.tanggal_po && po.tanggal_po < localToday) {
+      setError(`Tanggal PO ${po.tanggal_po} sudah lewat. Nota tidak dapat dicatat pada PO ini.`);
+      return;
+    }
     const hasSupplierChanges = receiptForm.details.some(detail => (
       detail.po_detail_id
       && Number(detail.supplier_id) !== Number(receiptSupplierId)
     ));
     if (hasSupplierChanges) {
       setError("Simpan perubahan supplier terlebih dahulu. Setelah pemetaan diperbarui, buka supplier yang benar untuk mencatat nota.");
-      return;
-    }
-    const invalidConversion = receiptForm.details.find(detail => (
-      detail.po_detail_id
-      && Number(detail.qty_diterima || 0) > 0
-      && (Number(detail.faktor_konversi) <= 0 || getReceiptQtyInPoUnit(detail) <= 0)
-    ));
-    if (invalidConversion) {
-      setError(`Isi faktor konversi lebih dari 0 untuk ${invalidConversion.nama_item}.`);
       return;
     }
     const alreadyReceivedDetail = receiptForm.details.find(detail => (
@@ -401,13 +347,12 @@ export default function PODetail() {
     }
     const overReceivedDetail = receiptForm.details.find(detail => (
       detail.po_detail_id
-      && Math.round(getReceiptQtyInPoUnit(detail) * 1000) / 1000
+      && Math.round((Number(detail.qty_diterima) || 0) * 1000) / 1000
         > Math.round(Number(detail.qty_sisa ?? detail.qty_rencana ?? 0) * 1000) / 1000
     ));
     if (overReceivedDetail) {
       setError(
-        `Qty nota ${overReceivedDetail.qty_diterima} ${overReceivedDetail.satuan || ""} `
-        + `setara ${getReceiptQtyInPoUnit(overReceivedDetail).toFixed(3)} ${overReceivedDetail.satuan_po || ""}, `
+        `Qty nota ${overReceivedDetail.qty_diterima} ${overReceivedDetail.satuan_po || ""} `
         + `melebihi sisa PO ${overReceivedDetail.qty_sisa ?? 0} ${overReceivedDetail.satuan_po || ""}. `
         + `Qty PO yang sudah diterima (${overReceivedDetail.qty_diterima_sebelumnya ?? 0}) `
         + `${overReceivedDetail.satuan_po || ""} tidak perlu dimasukkan lagi.`
@@ -445,7 +390,6 @@ export default function PODetail() {
           nama_item: detail.nama_item,
           satuan: detail.satuan,
           qty_diterima: Number(detail.qty_diterima) || 0,
-          faktor_konversi: Number(detail.faktor_konversi) || 1,
           harga_satuan: Number(detail.harga_satuan) || 0,
           ...(final ? {
             shortage_action: detail.shortage_action || null,
@@ -745,6 +689,10 @@ export default function PODetail() {
   );
 
   const isDraft = po.status === "draft";
+  const poReceiptDateIsPast = Boolean(
+    localToday && po.tanggal_po && po.tanggal_po < localToday
+  );
+  const canRecordSupplierReceipt = Boolean(localToday) && !poReceiptDateIsPast;
   const canEditItems = po.status !== "cancelled" && user?.role !== "auditor";
 
   // Pagu info display
@@ -978,6 +926,11 @@ export default function PODetail() {
           <div style={{ color: "var(--color-muted)", fontSize: 12, marginBottom: 12 }}>
             Estimasi hanya menunjukkan rencana yang masih tersisa, bukan bukti pembelian. Nota dicatat berdasarkan satuan dan harga aktual; qty PO yang sudah terpenuhi tidak dapat dicatat ulang.
           </div>
+          {poReceiptDateIsPast && (
+            <div className="alert alert-warning" role="alert" style={{ marginBottom: 12 }}>
+              PO ini sudah lewat tanggal {formatDate(po.tanggal_po)}. Nota supplier tidak dapat dicatat pada PO yang tanggalnya sebelum hari ini. Buat PO baru untuk pembelian yang belum tercatat.
+            </div>
+          )}
           {supplierReceiptStatus.unresolved?.length > 0 && (
             <div className="alert alert-warning" style={{ marginBottom: 12, display: "block" }}>
               <div style={{ marginBottom: 8 }}>
@@ -1021,44 +974,6 @@ export default function PODetail() {
               </div>
             </div>
           )}
-          {canManageSupplierReceipts && supplierReceiptStatus.item_supplier_preferences?.length > 0 && (
-            <div style={{ border: "1px solid var(--color-border)", borderRadius: 8, padding: 12, marginBottom: 12 }}>
-              <strong style={{ fontSize: 13 }}>Supplier default untuk PO berikutnya</strong>
-              <div style={{ color: "var(--color-muted)", fontSize: 12, margin: "4px 0 10px" }}>
-                Berlaku untuk item di dapur {po.dapur?.nama}. PO dan transaksi yang sedang dibuka tidak berubah.
-              </div>
-              <div className="supplier-mapping-list">
-                {supplierReceiptStatus.item_supplier_preferences.map(item => (
-                  <div key={item.po_detail_id} className="supplier-mapping-card">
-                    <strong style={{ fontSize: 13 }}>{item.nama_item}</strong>
-                    <span style={{ fontSize: 11, color: "var(--color-muted)" }}>
-                      Default saat ini: {item.supplier_nama || "Belum diatur (mengikuti histori/rekomendasi)"}
-                    </span>
-                    <SupplierPicker
-                      compact
-                      suppliers={supplierList}
-                      value={selectedFutureSupplierByDetail[item.po_detail_id] ?? item.supplier_id ?? ""}
-                      allowCreate={canManageSupplierReceipts}
-                      placeholder="Pilih supplier untuk PO berikutnya..."
-                      onChange={supplierId => setSelectedFutureSupplierByDetail(current => ({
-                        ...current,
-                        [item.po_detail_id]: supplierId || "",
-                      }))}
-                      onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
-                    />
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      style={{ width: "100%", justifyContent: "center" }}
-                      disabled={savingFutureSupplierByDetail[item.po_detail_id]}
-                      onClick={() => saveFutureSupplierPreference(item)}
-                    >
-                      {savingFutureSupplierByDetail[item.po_detail_id] ? "Menyimpan..." : "Simpan default"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
           {supplierReceiptStatus.suppliers.length === 0 ? (
             <div style={{ color: "var(--color-muted)", fontSize: 12 }}>
               {po.status === "draft"
@@ -1082,6 +997,7 @@ export default function PODetail() {
                 {(canManageSupplierReceipts && supplier.receipt_status !== "confirmed" || isAdmin) && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {canManageSupplierReceipts
+                      && canRecordSupplierReceipt
                       && supplier.receipt_status !== "confirmed"
                       && supplier.has_remaining_qty && (
                       <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(supplier)}>
@@ -1101,11 +1017,10 @@ export default function PODetail() {
                   </div>
                 )}
               </div>
-              {receiptSupplierId === supplier.supplier_id && (
+              {receiptSupplierId === supplier.supplier_id && canRecordSupplierReceipt && (
                 <div id="supplier-receipt-form" style={{ marginTop: 12, padding: 12, background: "var(--color-bg)", borderRadius: 8 }}>
                   <div className="alert alert-info" style={{ marginBottom: 10 }}>
-                    Isi qty, satuan, dan harga sesuai nota. Jika satuan nota berbeda dari PO, masukkan faktor konversi ke satuan PO; total nota dihitung dari qty nota × harga per satuan nota. Nilai estimasi PO bukan nilai pembelian aktual.
-                    Gunakan “Sesuai rencana semua” hanya jika qty dan harga pada nota memang sama dengan rencana.
+                    Isi qty dan harga aktual dengan satuan PO yang tertera. Sistem tidak mengonversi satuan; jika satuan nota berbeda, koreksi PO terlebih dahulu. Total nota dihitung langsung dari qty × harga satuan.
                   </div>
                   <div className="alert alert-warning" style={{ marginBottom: 10 }}>
                     Supplier dapat dikoreksi per item. Menyimpan perubahan akan memindahkan estimasi item ke supplier baru dan menjadikannya default untuk dapur ini pada PO berikutnya. Setelah itu, buka supplier yang benar untuk mencatat notanya.
@@ -1124,7 +1039,7 @@ export default function PODetail() {
                   </div>
                   <div className="table-wrapper">
                     <table>
-                      <thead><tr><th>Item</th><th>Qty rencana PO</th><th>Harga rencana / unit PO</th><th>Diterima PO</th><th>Sisa PO</th><th>Qty & satuan nota</th><th>Konversi ke unit PO</th><th>Harga / unit nota</th><th>Selisih / unit PO</th><th>Status</th><th>Keputusan sisa</th></tr></thead>
+                      <thead><tr><th>Item</th><th>Qty rencana PO</th><th>Harga rencana / unit</th><th>Diterima</th><th>Sisa PO</th><th>Qty nota (satuan PO)</th><th>Harga aktual / unit</th><th>Selisih / unit</th><th>Status</th><th>Keputusan sisa</th></tr></thead>
                       <tbody>
                         {receiptForm.details.map((detail, index) => (
                           <tr key={`${detail.po_detail_id || "extra"}-${index}`}>
@@ -1172,51 +1087,26 @@ export default function PODetail() {
                             <td>{detail.po_detail_id ? formatRupiah(detail.harga_rencana ?? detail.harga_satuan) : "—"}</td>
                             <td>{detail.qty_diterima_sebelumnya ?? "—"} {detail.po_detail_id ? detail.satuan_po || detail.satuan || "" : ""}</td>
                             <td>{detail.qty_sisa ?? "—"} {detail.satuan_po || detail.satuan || ""}</td>
-                            <td style={{ minWidth: 155 }}>
+                            <td style={{ minWidth: 120 }}>
                               <input className="form-control" type="number" min="0"
                                 disabled={detail.po_detail_id && Number(detail.qty_sisa || 0) <= 0}
-                                max={detail.po_detail_id && Number(detail.faktor_konversi) > 0
-                                  ? Number(detail.qty_sisa || 0) / Number(detail.faktor_konversi)
-                                  : undefined}
+                                max={detail.po_detail_id ? Number(detail.qty_sisa || 0) : undefined}
                                 step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
                                 onChange={event => updateReceiptDetail(index, {
                                   qty_diterima: event.target.value,
                                   shortage_action: "",
                                   target_po_id: "",
                                 })} />
-                              <input className="form-control" type="text" maxLength="20" placeholder="Satuan nota"
-                                disabled={detail.po_detail_id && Number(detail.qty_sisa || 0) <= 0}
-                                value={detail.satuan || ""}
-                                onChange={event => updateReceiptDetail(index, { satuan: event.target.value })}
-                                style={{ marginTop: 4 }} />
-                              {detail.po_detail_id && (
-                                <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
-                                  Setara {getReceiptQtyInPoUnit(detail).toFixed(3)} {detail.satuan_po || ""}
-                                </small>
-                              )}
-                            </td>
-                            <td style={{ minWidth: 150 }}>
                               {detail.po_detail_id ? (
-                                <>
-                                  <input className="form-control" type="number" min="0.000000001" step="0.000000001"
-                                    disabled={Number(detail.qty_sisa || 0) <= 0}
-                                    aria-label={`Faktor konversi untuk ${detail.nama_item}`}
-                                    value={detail.faktor_konversi}
-                                    onChange={event => updateReceiptDetail(index, {
-                                      faktor_konversi: event.target.value,
-                                      shortage_action: "",
-                                      target_po_id: "",
-                                    })} />
-                                  <button type="button" className="btn btn-ghost btn-sm" style={{ marginTop: 4 }}
-                                    disabled={Number(detail.qty_sisa || 0) <= 0}
-                                    onClick={() => fillConversionToRemaining(index)}>
-                                    Konversi ke sisa PO
-                                  </button>
-                                  <small style={{ display: "block", color: "var(--color-muted)", marginTop: 3 }}>
-                                    unit PO per 1 {detail.satuan || "unit nota"}
-                                  </small>
-                                </>
-                              ) : "—"}
+                                <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
+                                  {detail.satuan_po || detail.satuan || "Satuan PO"}
+                                </small>
+                              ) : (
+                                <input className="form-control" type="text" maxLength="20" placeholder="Satuan"
+                                  value={detail.satuan || ""}
+                                  onChange={event => updateReceiptDetail(index, { satuan: event.target.value })}
+                                  style={{ marginTop: 4 }} />
+                              )}
                             </td>
                             <td><input className="form-control" type="number" min="0" step="0.01" placeholder="Harga aktual"
                               disabled={detail.po_detail_id && Number(detail.qty_sisa || 0) <= 0}
@@ -1229,7 +1119,7 @@ export default function PODetail() {
                                 ? "PO terpenuhi"
                                 : Number(detail.qty_diterima) <= 0
                                   ? "Belum"
-                                : getReceiptQtyInPoUnit(detail) < Number(detail.qty_sisa || 0)
+                                : (Number(detail.qty_diterima) || 0) < Number(detail.qty_sisa || 0)
                                   ? "Sebagian"
                                   : "Selesai"}</td>
                             <td>
@@ -1278,7 +1168,7 @@ export default function PODetail() {
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginTop: 12, padding: 12, borderRadius: 8, background: "#f8fafc" }}>
                     <span style={{ fontSize: 13, color: "var(--color-muted)" }}>
-                      Total nota sementara · qty nota × harga satuan nota
+                      Total nota sementara · qty × harga aktual per satuan
                     </span>
                     <strong style={{ fontSize: 18 }}>{formatRupiah(receiptTotal)}</strong>
                   </div>
@@ -1398,10 +1288,7 @@ export default function PODetail() {
                           <div key={`${detail.nama_item}-${index}`} style={{ fontSize: 12, marginBottom: 3 }}>
                             {detail.nama_item} · {transaction.estimasi
                               ? `${detail.qty_ke_po} ${detail.satuan_po || ""} (estimasi)`
-                              : `${detail.qty_beli} ${detail.satuan_nota || ""}`
-                                + (detail.satuan_nota && detail.satuan_po && detail.satuan_nota !== detail.satuan_po
-                                  ? ` · setara ${detail.qty_ke_po} ${detail.satuan_po}`
-                                  : "")}
+                              : `${detail.qty_beli} ${detail.satuan_nota || ""}`}
                             {detail.tambahan_di_luar_rencana ? " (tambahan)" : ""}
                           </div>
                         ))}</td>

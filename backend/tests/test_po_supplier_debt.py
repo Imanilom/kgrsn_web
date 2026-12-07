@@ -2,11 +2,13 @@ import unittest
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 import models
 import schemas
@@ -16,11 +18,13 @@ from database import (
     migrate_po_detail_supplier_id,
     migrate_po_supplier_debt_dates,
     migrate_po_supplier_shortage_tracking,
+    get_db,
 )
 from routers.jadwal_pm import _terpakai_mingguan
 from routers.invoice import add_invoice_detail, generate_invoice, update_invoice_detail
 from routers.po import (
     _po_purchase_health,
+    approve_po,
     get_po_belanja_status,
     list_pending_supplier_receipts,
     recommend_po_suppliers,
@@ -35,6 +39,7 @@ from services.po_supplier_debt import (
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
     record_po_supplier_receipt,
+    ensure_po_receipt_date_not_past,
     recommend_suppliers_for_items,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
@@ -43,6 +48,11 @@ from services.po_supplier_debt import (
 
 class POSupplierDebtTests(unittest.TestCase):
     def setUp(self):
+        self.po_receipt_today_patch = patch(
+            "services.po_supplier_debt._today_for_po_receipt",
+            return_value=date(2026, 1, 1),
+        )
+        self.po_receipt_today_patch.start()
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.db = sessionmaker(bind=self.engine)()
@@ -90,6 +100,33 @@ class POSupplierDebtTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+        self.po_receipt_today_patch.stop()
+
+    def test_receipt_rejects_po_before_today_and_allows_same_day(self):
+        with self.assertRaisesRegex(ValueError, "sudah melewati tanggal"):
+            ensure_po_receipt_date_not_past(
+                self.po,
+                today=date(2026, 12, 2),
+            )
+
+        ensure_po_receipt_date_not_past(
+            self.po,
+            today=date(2026, 12, 1),
+        )
+
+    def test_receipt_service_blocks_past_po_before_creating_purchase(self):
+        with patch(
+            "services.po_supplier_debt._today_for_po_receipt",
+            return_value=date(2026, 12, 2),
+        ):
+            with self.assertRaisesRegex(ValueError, "sudah melewati tanggal"):
+                record_po_supplier_receipt(
+                    self.db,
+                    self.po,
+                    SimpleNamespace(),
+                    1,
+                    final=False,
+                )
 
     def _record_historical_purchase(
         self, dapur_id, supplier, po_suffix, purchase_date=date(2026, 11, 1)
@@ -211,6 +248,49 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(actual_health["nilai_belanja_tambahan"], 500)
         actual_progress = get_po_belanja_status(self.po.id, self.db, None)
         self.assertEqual(actual_progress[0]["qty_terbeli"], 4)
+
+    def test_approval_is_rejected_after_a_concurrent_approval_commits(self):
+        approved = approve_po(
+            self.po.id,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.assertEqual(approved.status, models.POStatus.approved)
+        self.assertEqual(
+            self.db.query(models.TransaksiBelanja)
+            .filter_by(auto_po_id=self.po.id)
+            .count(),
+            1,
+        )
+
+        with self.assertRaises(HTTPException) as error:
+            approve_po(self.po.id, self.db, SimpleNamespace(id=1))
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(
+            self.db.query(models.TransaksiBelanja)
+            .filter_by(auto_po_id=self.po.id)
+            .count(),
+            1,
+        )
+
+    def test_lock_wait_timeout_does_not_invalidate_connection_pool(self):
+        session = Mock()
+        with patch("database.SessionLocal", return_value=session), patch(
+            "database.engine.dispose"
+        ) as dispose:
+            dependency = get_db()
+            next(dependency)
+            with self.assertRaises(OperationalError):
+                dependency.throw(OperationalError(
+                    "INSERT INTO transaksi_belanja",
+                    {},
+                    Exception("Lock wait timeout exceeded"),
+                    connection_invalidated=False,
+                ))
+
+        dispose.assert_not_called()
+        session.close.assert_called_once_with()
 
     def test_same_name_suppliers_share_one_po_estimate_and_receipt(self):
         alias = models.Supplier(
@@ -461,10 +541,10 @@ class POSupplierDebtTests(unittest.TestCase):
 
         self.assertTrue(transaction.nomor_nota_supplier.startswith("AUTO-NOTA/"))
 
-    def test_receipt_unit_conversion_keeps_note_total_and_po_quantity_consistent(self):
+    def test_receipt_uses_po_unit_without_conversion(self):
         self.po.status = models.POStatus.approved
-        self.po_detail.qty = Decimal("5957")
-        self.po_detail.satuan = "pcs"
+        self.po_detail.qty = Decimal("43")
+        self.po_detail.satuan = "kg"
         self.po_detail.harga_satuan = Decimal("20000")
         create_provisional_supplier_purchases(self.db, self.po, user_id=1)
         self.db.commit()
@@ -480,7 +560,6 @@ class POSupplierDebtTests(unittest.TestCase):
                     po_detail_id=self.po_detail.id,
                     qty_diterima=Decimal("43"),
                     satuan="kg",
-                    faktor_konversi=Decimal("138.534883721"),
                     harga_satuan=Decimal("20000"),
                 )],
             ),
@@ -507,15 +586,52 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(transaction_detail.qty_beli, Decimal("43.000"))
         self.assertEqual(transaction_detail.satuan, "kg")
         self.assertEqual(transaction_detail.harga_satuan, Decimal("20000.00"))
-        self.assertEqual(allocation.qty_alokasi, Decimal("5957.000"))
+        self.assertEqual(allocation.qty_alokasi, Decimal("43.000"))
         self.assertEqual(allocation.subtotal, Decimal("860000.00"))
-        self.assertEqual(receipt_detail.faktor_konversi, Decimal("138.534883721"))
+        self.assertEqual(receipt_detail.faktor_konversi, Decimal("1.000000000"))
         self.assertEqual(receipt_detail.satuan, "kg")
         self.assertEqual(debt.jumlah, Decimal("860000.00"))
-        self.assertEqual(supplier_status["details"][0]["qty_diterima"], 5957)
+        self.assertEqual(supplier_status["details"][0]["qty_diterima"], 43)
         self.assertEqual(supplier_status["details"][0]["qty_sisa"], 0)
         self.assertEqual(supplier_status["details"][0]["satuan_nota_terakhir"], "kg")
-        self.assertEqual(supplier_status["details"][0]["faktor_konversi_terakhir"], 138.534883721)
+        self.assertEqual(supplier_status["details"][0]["faktor_konversi_terakhir"], 1)
+
+    def test_receipt_rejects_note_unit_that_differs_from_po_unit(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.qty = Decimal("5957")
+        self.po_detail.satuan = "pcs"
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+
+        with self.assertRaisesRegex(ValueError, "sama dengan satuan PO"):
+            record_po_supplier_receipt(
+                self.db,
+                self.po,
+                schemas.POSupplierReceiptSubmit(
+                    supplier_id=self.supplier.id,
+                    tanggal_nota=date(2026, 12, 2),
+                    nomor_nota="NOTA-BEDA-SATUAN",
+                    details=[schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("43"),
+                        satuan="kg",
+                        harga_satuan=Decimal("20000"),
+                    )],
+                ),
+                user_id=1,
+                final=False,
+            )
+
+        self.assertEqual(self.db.query(models.POSupplierReceipt).count(), 0)
+
+    def test_receipt_input_does_not_accept_conversion_factor(self):
+        with self.assertRaises(ValidationError):
+            schemas.POSupplierReceiptDetail(
+                po_detail_id=self.po_detail.id,
+                qty_diterima=Decimal("43"),
+                satuan="kg",
+                faktor_konversi=Decimal("2"),
+                harga_satuan=Decimal("20000"),
+            )
 
     def test_stale_estimate_is_zeroed_when_actual_purchase_fills_reduced_po(self):
         self.po.status = models.POStatus.approved
@@ -879,6 +995,44 @@ class POSupplierDebtTests(unittest.TestCase):
                 SimpleNamespace(id=1),
             )
         self.assertEqual(error.exception.status_code, 409)
+
+    def test_pending_receipts_report_retries_lost_read_connection(self):
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+        original_status_reader = get_po_supplier_receipt_status
+        attempts = 0
+
+        def fail_once_then_read(db, po):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OperationalError(
+                    "SELECT ...",
+                    {},
+                    Exception("Lost connection"),
+                    connection_invalidated=True,
+                )
+            return original_status_reader(db, po)
+
+        with patch(
+            "routers.po.get_po_supplier_receipt_status",
+            side_effect=fail_once_then_read,
+        ), patch.object(self.engine, "dispose") as dispose:
+            report = list_pending_supplier_receipts(
+                dapur_id=None,
+                tanggal_dari=None,
+                tanggal_sampai=None,
+                db=self.db,
+                current_user=SimpleNamespace(
+                    role=models.UserRole.admin,
+                    dapur_id=None,
+                ),
+            )
+
+        self.assertEqual(attempts, 2)
+        self.assertEqual(report["total"], 1)
+        dispose.assert_called_once_with()
 
     def test_shortage_cancel_adjusts_po_budget_and_draft_invoice_without_deleting_allocations(self):
         self.po.status = models.POStatus.approved
