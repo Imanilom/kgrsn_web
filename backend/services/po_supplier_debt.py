@@ -1004,6 +1004,7 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
                 "qty_rencana": float(qty_planned),
                 "qty_diterima": float(qty_received),
                 "qty_sisa": float(qty_remaining),
+                "has_receipt_record": po_detail.id in latest_receipt_detail_by_po_id,
                 "harga_satuan": float(price),
                 "harga_rencana": float(planned_price[0]) if planned_price else float(price),
                 "satuan_nota_terakhir": (

@@ -653,6 +653,91 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(supplier_status["details"][0]["satuan_nota_terakhir"], "kg")
         self.assertEqual(supplier_status["details"][0]["faktor_konversi_terakhir"], 1)
 
+    def test_final_supplier_allows_receipt_for_new_unrecorded_po_item(self):
+        self.po.status = models.POStatus.approved
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-FINAL-BERAS",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        pakcoy_item = models.MasterItem(
+            kode_item="ITEM-PAKCOY",
+            nama_item="Pakcoy",
+            satuan="kg",
+        )
+        self.db.add(pakcoy_item)
+        self.db.flush()
+        pakcoy_detail = models.PODetail(
+            po_id=self.po.id,
+            supplier_id=self.supplier.id,
+            item_id=pakcoy_item.id,
+            nama_item_raw="Pakcoy",
+            qty=Decimal("10"),
+            satuan="kg",
+            harga_satuan=Decimal("2000"),
+        )
+        self.db.add(pakcoy_detail)
+        self.db.commit()
+
+        supplier_status = next(
+            row for row in get_po_supplier_receipt_status(self.db, self.po)["suppliers"]
+            if row["supplier_id"] == self.supplier.id
+        )
+        pakcoy_status = next(
+            detail for detail in supplier_status["details"]
+            if detail["po_detail_id"] == pakcoy_detail.id
+        )
+        self.assertFalse(pakcoy_status["has_receipt_record"])
+        self.assertTrue(supplier_status["has_remaining_qty"])
+
+        record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 3),
+                nomor_nota="NOTA-LANJUTAN-PAKCOY",
+                details=[
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=self.po_detail.id,
+                        qty_diterima=Decimal("0"),
+                        harga_satuan=Decimal("1000"),
+                    ),
+                    schemas.POSupplierReceiptDetail(
+                        po_detail_id=pakcoy_detail.id,
+                        qty_diterima=Decimal("10"),
+                        harga_satuan=Decimal("2000"),
+                    ),
+                ],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        self.assertEqual(transaction.receipt_status, "confirmed")
+        self.assertEqual(
+            self.db.query(models.BelanjaPOAlokasi)
+            .filter_by(po_detail_id=pakcoy_detail.id)
+            .one()
+            .qty_alokasi,
+            Decimal("10.000"),
+        )
+
     def test_receipt_rejects_note_unit_that_differs_from_po_unit(self):
         self.po.status = models.POStatus.approved
         self.po_detail.qty = Decimal("5957")

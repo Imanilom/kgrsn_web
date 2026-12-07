@@ -232,6 +232,7 @@ export default function PODetail() {
         satuan_po: detail.satuan,
         supplier_id: String(supplier.supplier_id),
         supplier_nama: supplier.supplier_nama,
+        late_receipt: supplier.receipt_status === "confirmed",
         qty_diterima: "",
         satuan: detail.satuan_po || detail.satuan,
         qty_diterima_sebelumnya: detail.qty_diterima,
@@ -288,7 +289,9 @@ export default function PODetail() {
       ...current,
       details: current.details.map(detail => ({
         ...detail,
-        qty_diterima: String(detail.qty_sisa ?? detail.qty_rencana ?? 0),
+        qty_diterima: isLockedFinalReceiptDetail(detail)
+          ? ""
+          : String(detail.qty_sisa ?? detail.qty_rencana ?? 0),
         satuan: detail.satuan_po || detail.satuan,
         harga_satuan: String(detail.harga_rencana ?? detail.harga_satuan ?? 0),
         shortage_action: "",
@@ -297,10 +300,12 @@ export default function PODetail() {
     }));
   };
 
-  const getReceiptShortage = (detail) => Math.max(
-    Number(detail.qty_sisa || 0) - (Number(detail.qty_diterima) || 0),
-    0,
-  );
+  const getReceiptShortage = (detail) => isLockedFinalReceiptDetail(detail)
+    ? 0
+    : Math.max(
+      Number(detail.qty_sisa || 0) - (Number(detail.qty_diterima) || 0),
+      0,
+    );
 
   const getReceiptPriceDifference = (detail) => {
     if (!detail.po_detail_id || detail.harga_satuan === "") return "—";
@@ -308,6 +313,10 @@ export default function PODetail() {
       Number(detail.harga_satuan || 0) - Number(detail.harga_rencana ?? 0)
     );
   };
+
+  const isLockedFinalReceiptDetail = detail => (
+    detail.late_receipt && detail.has_receipt_record
+  );
 
   const receiptTotal = receiptForm.details.reduce(
     (total, detail) => total + (Number(detail.qty_diterima) || 0) * (Number(detail.harga_satuan) || 0),
@@ -738,6 +747,12 @@ export default function PODetail() {
       supplier,
     ]))
   );
+  const receiptDetailByPoDetail = new Map(
+    supplierReceiptRows.flatMap(supplier => supplier.details.map(detail => [
+      Number(detail.po_detail_id),
+      detail,
+    ]))
+  );
   const hasRemainingUnpurchasedQty = (purchaseHealth?.items || []).some(item => (
     Number(item.qty_sisa || 0) > Number(item.qty_tidak_dibeli_stok_gudang || 0)
   ));
@@ -1041,6 +1056,7 @@ export default function PODetail() {
                                       className="form-control"
                                       value={String(detail.supplier_id || "")}
                                       disabled={savingReceiptMappings
+                                        || isLockedFinalReceiptDetail(detail)
                                         || Number(detail.qty_diterima_sebelumnya || 0) > 0}
                                       onChange={event => updateReceiptDetail(index, {
                                         supplier_id: event.target.value,
@@ -1058,7 +1074,11 @@ export default function PODetail() {
                                       ))}
                                     </select>
                                   </label>
-                                  {Number(detail.qty_diterima_sebelumnya || 0) > 0 && (
+                                  {isLockedFinalReceiptDetail(detail) ? (
+                                    <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
+                                      Baris ini sudah dicatat pada nota final.
+                                    </small>
+                                  ) : Number(detail.qty_diterima_sebelumnya || 0) > 0 && (
                                     <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
                                       Supplier dikunci karena qty aktual item ini sudah tercatat.
                                     </small>
@@ -1075,7 +1095,8 @@ export default function PODetail() {
                             <td>{detail.qty_sisa ?? "—"} {detail.satuan_po || detail.satuan || ""}</td>
                             <td style={{ minWidth: 120 }}>
                               <input className="form-control" type="number" min="0"
-                                disabled={detail.po_detail_id && Number(detail.qty_sisa || 0) <= 0}
+                                disabled={detail.po_detail_id
+                                  && (isLockedFinalReceiptDetail(detail) || Number(detail.qty_sisa || 0) <= 0)}
                                 max={detail.po_detail_id ? Number(detail.qty_sisa || 0) : undefined}
                                 step="0.001" placeholder="Qty nota" value={detail.qty_diterima}
                                 onChange={event => updateReceiptDetail(index, {
@@ -1095,12 +1116,15 @@ export default function PODetail() {
                               )}
                             </td>
                             <td><input className="form-control" type="number" min="0" step="0.01" placeholder="Harga aktual"
-                              disabled={detail.po_detail_id && Number(detail.qty_sisa || 0) <= 0}
+                              disabled={detail.po_detail_id
+                                && (isLockedFinalReceiptDetail(detail) || Number(detail.qty_sisa || 0) <= 0)}
                               value={detail.harga_satuan}
                               onChange={event => updateReceiptDetail(index, { harga_satuan: event.target.value })} /></td>
                             <td>{getReceiptPriceDifference(detail)}</td>
                             <td>{!detail.po_detail_id
                               ? "Tambahan"
+                              : isLockedFinalReceiptDetail(detail)
+                                ? "Sudah dicatat pada nota final"
                               : Number(detail.qty_sisa || 0) <= 0
                                 ? "PO terpenuhi"
                                 : Number(detail.qty_diterima) <= 0
@@ -1109,7 +1133,9 @@ export default function PODetail() {
                                   ? "Sebagian"
                                   : "Selesai"}</td>
                             <td>
-                              {detail.po_detail_id && getReceiptShortage(detail) > 0 ? (
+                              {detail.po_detail_id
+                                && !isLockedFinalReceiptDetail(detail)
+                                && getReceiptShortage(detail) > 0 ? (
                                 <div style={{ minWidth: 180 }}>
                                   <select className="form-control" value={detail.shortage_action || ""}
                                     onChange={event => updateReceiptDetail(index, {
@@ -1222,6 +1248,8 @@ export default function PODetail() {
                 0
               );
               const receiptSupplier = receiptSupplierByDetail.get(Number(item.po_detail_id));
+              const receiptDetail = receiptDetailByPoDetail.get(Number(item.po_detail_id));
+              const receiptAlreadyRecorded = Boolean(receiptDetail?.has_receipt_record);
               return (
                 <div key={item.po_detail_id} style={{ padding: 10, background: ["lengkap", "selesai_stok_gudang"].includes(item.status) ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
                   <div style={{ fontWeight: 700 }}>{item.nama_item}</div>
@@ -1241,13 +1269,17 @@ export default function PODetail() {
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
                         {canManageSupplierReceipts
                           && receiptSupplier?.has_remaining_qty
-                          && receiptSupplier.receipt_status !== "confirmed" && (
+                          && (
+                            receiptSupplier.receipt_status !== "confirmed"
+                            || !receiptAlreadyRecorded
+                          ) && (
                           <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
                             Catat nota
                           </button>
                         )}
                         {receiptSupplier?.receipt_status === "confirmed"
                           && receiptSupplier.has_remaining_qty
+                          && receiptAlreadyRecorded
                           && isAdmin && (
                           <button
                             type="button"
@@ -1259,6 +1291,7 @@ export default function PODetail() {
                         )}
                         {receiptSupplier?.receipt_status === "confirmed"
                           && receiptSupplier.has_remaining_qty
+                          && receiptAlreadyRecorded
                           && !isAdmin && (
                           <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
                             Nota final sudah dicatat; hubungi admin untuk koreksi qty
