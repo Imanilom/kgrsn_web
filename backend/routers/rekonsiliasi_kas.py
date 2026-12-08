@@ -949,11 +949,13 @@ def _serialize_mutasi(
     linked_allocations: dict | None = None,
     balance_by_transaction: dict | None = None,
     classification_rules: list | None = None,
+    linked_invoice_items: list[dict] | None = None,
 ) -> dict:
     if linked_transactions is None:
         legacy_transaction = transaksi_map.get(mutasi.transaksi_belanja_id)
         linked_transactions = [legacy_transaction] if legacy_transaction else []
     linked_pos = linked_pos or []
+    linked_invoice_items = linked_invoice_items or []
     po_candidates = po_candidates or []
     po_combinations = (
         _exact_po_supplier_combinations(po_candidates, Decimal(str(mutasi.jumlah)))
@@ -963,7 +965,7 @@ def _serialize_mutasi(
     non_purchase_note = getattr(mutasi, "non_pembelian_catatan", None)
     if mutasi.jenis == "kredit":
         status_pencocokan = "arus_masuk"
-    elif linked_transactions or linked_pos or mutasi.transaksi_belanja_id is not None:
+    elif linked_transactions or linked_pos or linked_invoice_items or mutasi.transaksi_belanja_id is not None:
         status_pencocokan = "cocok"
     else:
         status_pencocokan = (
@@ -990,8 +992,12 @@ def _serialize_mutasi(
     if mutasi.jenis == "kredit":
         status_final = "arus_masuk"
         follow_up_reason = None
-    elif linked_transactions or linked_pos or mutasi.transaksi_belanja_id is not None:
-        status_final = "cocok_blj" if linked_transactions else "cocok_po"
+    elif linked_transactions or linked_pos or linked_invoice_items or mutasi.transaksi_belanja_id is not None:
+        status_final = (
+            "cocok_blj" if linked_transactions
+            else "cocok_po" if linked_pos
+            else "cocok_invoice"
+        )
         follow_up_reason = None
     elif non_purchase_category:
         status_final = "non_pembelian"
@@ -1074,6 +1080,7 @@ def _serialize_mutasi(
         "status_final_label": {
             "cocok_blj": "Cocok dengan BLJ",
             "cocok_po": "Cocok dengan PO",
+            "cocok_invoice": "Cocok invoice (BLJ belum ada)",
             "non_pembelian": "Non-pembelian",
             "perlu_tindak_lanjut": "Perlu tindak lanjut",
             "arus_masuk": "Arus kas masuk",
@@ -1089,6 +1096,7 @@ def _serialize_mutasi(
         "transaksi_belanja": serialized_transactions[0] if serialized_transactions else None,
         "transaksi_belanja_list": serialized_transactions,
         "po_list": linked_pos,
+        "invoice_item_matches": linked_invoice_items,
         "po_kandidat": po_candidates,
         "kombinasi_po_nominal_pas": [
             [
@@ -1685,10 +1693,16 @@ def list_mutasi(
     has_po_link = db.query(models.MutasiKasPO.mutasi_kas_id).filter(
         models.MutasiKasPO.mutasi_kas_id == models.MutasiKas.id
     ).exists()
+    has_invoice_item_link = db.query(
+        models.MutasiKasInvoiceItem.mutasi_kas_id
+    ).filter(
+        models.MutasiKasInvoiceItem.mutasi_kas_id == models.MutasiKas.id
+    ).exists()
     is_matched = or_(
         models.MutasiKas.transaksi_belanja_id.isnot(None),
         has_transaction_link,
         has_po_link,
+        has_invoice_item_link,
     )
     if status == "cocok":
         query = query.filter(is_matched)
@@ -1706,6 +1720,48 @@ def list_mutasi(
         return []
 
     mutasi_ids = [mutasi.id for mutasi in mutasis]
+    linked_invoice_items = {}
+    invoice_item_rows = db.query(
+        models.MutasiKasInvoiceItem.mutasi_kas_id,
+        models.MutasiKasInvoiceItem.nilai_beli,
+        models.InvoiceDetail,
+        models.Invoice,
+        models.Supplier.nama,
+    ).join(
+        models.InvoiceDetail,
+        models.InvoiceDetail.id == models.MutasiKasInvoiceItem.invoice_detail_id,
+    ).join(
+        models.Invoice,
+        models.Invoice.id == models.InvoiceDetail.invoice_id,
+    ).outerjoin(
+        models.PODetail,
+        models.PODetail.id == models.InvoiceDetail.po_detail_id,
+    ).outerjoin(
+        models.Supplier,
+        models.Supplier.id == func.coalesce(
+            models.InvoiceDetail.supplier_id,
+            models.PODetail.supplier_id,
+        ),
+    ).filter(
+        models.MutasiKasInvoiceItem.mutasi_kas_id.in_(mutasi_ids)
+    ).all()
+    for mutasi_id, buy_value, detail, invoice, supplier_name in invoice_item_rows:
+        quantity = (
+            detail.qty_realisasi
+            if detail.qty_realisasi is not None
+            else detail.qty
+        )
+        linked_invoice_items.setdefault(mutasi_id, []).append({
+            "invoice_detail_id": detail.id,
+            "invoice": invoice.nomor_invoice,
+            "nama_item": detail.nama_item,
+            "qty_realisasi": str(quantity or 0),
+            "harga_beli": float(detail.harga_beli or 0),
+            "nilai_beli": float(buy_value),
+            "supplier_sumber": supplier_name or "—",
+            "blj_status": "Belum ada",
+        })
+
     linked_transactions = {}
     linked_allocations = {}
     transaction_ids = set()
@@ -1745,6 +1801,7 @@ def list_mutasi(
             mutasi.jenis == "debit"
             and not mutasi.non_pembelian_kategori
             and not linked_transactions.get(mutasi.id)
+            and not linked_invoice_items.get(mutasi.id)
         )
     ]
     candidate_transaction_ids = set()
@@ -1884,6 +1941,7 @@ def list_mutasi(
             mutasi.jenis == "debit"
             and not mutasi.non_pembelian_kategori
             and not linked_transactions.get(mutasi.id)
+            and not linked_invoice_items.get(mutasi.id)
             and not linked_pos.get(mutasi.id)
             and not _has_relevant_transaction_candidate(candidates)
         ):
@@ -1910,6 +1968,7 @@ def list_mutasi(
             linked_allocations,
             balance_by_transaction,
             classification_rules,
+            linked_invoice_items.get(mutasi.id, []),
         )
         if status == "perlu_tindak_lanjut" and serialized["status_final"] != "perlu_tindak_lanjut":
             continue
@@ -2651,6 +2710,43 @@ def get_reconciliation_suggestion(
     if not mutasi:
         raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
     suggestion = suggest_reconciliation(db, mutasi)
+    invoice_detail_ids = {
+        item["invoice_detail_id"]
+        for candidate in suggestion.get("kandidat", [])
+        for item in candidate.get("items", [])
+        if item.get("invoice_detail_id") is not None
+    }
+    used_invoice_items = {}
+    if invoice_detail_ids:
+        rows = db.query(
+            models.MutasiKasInvoiceItem.invoice_detail_id,
+            models.MutasiKas.id,
+            models.MutasiKas.tanggal,
+            models.MutasiKas.deskripsi,
+        ).join(
+            models.MutasiKas,
+            models.MutasiKas.id == models.MutasiKasInvoiceItem.mutasi_kas_id,
+        ).filter(
+            models.MutasiKasInvoiceItem.invoice_detail_id.in_(invoice_detail_ids),
+            models.MutasiKas.id != mutasi.id,
+            models.MutasiKas.duplicate_of_id.is_(None),
+        ).all()
+        used_invoice_items = {
+            detail_id: {
+                "mutasi_id": linked_mutasi_id,
+                "tanggal": linked_date.isoformat(),
+                "deskripsi": description,
+            }
+            for detail_id, linked_mutasi_id, linked_date, description in rows
+        }
+        for candidate in suggestion.get("kandidat", []):
+            candidate["dapat_dipilih"] = True
+            for item in candidate.get("items", []):
+                item["terpakai_oleh"] = used_invoice_items.get(
+                    item.get("invoice_detail_id")
+                )
+                if item["terpakai_oleh"]:
+                    candidate["dapat_dipilih"] = False
     return {
         "mutasi_id": mutasi.id,
         "tanggal": mutasi.tanggal.isoformat(),
@@ -2659,6 +2755,137 @@ def get_reconciliation_suggestion(
         "jumlah": float(mutasi.jumlah),
         "parse": get_mutation_clues(db, mutasi),
         **suggestion,
+    }
+
+
+@router.post("/{mutasi_id}/match-invoice-items")
+def match_mutation_invoice_items(
+    mutasi_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    raw_ids = payload.get("invoice_detail_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=422, detail="Pilih satu kombinasi item invoice.")
+    try:
+        invoice_detail_ids = list(dict.fromkeys(int(item_id) for item_id in raw_ids))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Pilihan item invoice tidak valid.") from None
+
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).with_for_update().first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    if mutasi.jenis != "debit":
+        raise HTTPException(status_code=400, detail="Arus kas masuk tidak dicocokkan dengan invoice.")
+    if mutasi.non_pembelian_kategori:
+        raise HTTPException(status_code=409, detail="Hapus klasifikasi non-pembelian sebelum mencocokkan.")
+    has_existing_links = db.query(models.MutasiKasTransaksi.mutasi_kas_id).filter(
+        models.MutasiKasTransaksi.mutasi_kas_id == mutasi.id
+    ).first()
+    has_existing_po_links = db.query(models.MutasiKasPO.mutasi_kas_id).filter(
+        models.MutasiKasPO.mutasi_kas_id == mutasi.id
+    ).first()
+    has_existing_invoice_items = db.query(models.MutasiKasInvoiceItem.mutasi_kas_id).filter(
+        models.MutasiKasInvoiceItem.mutasi_kas_id == mutasi.id
+    ).first()
+    if mutasi.transaksi_belanja_id or has_existing_links or has_existing_po_links or has_existing_invoice_items:
+        raise HTTPException(status_code=409, detail="Mutasi ini sudah dicocokkan.")
+
+    suggestion = suggest_reconciliation(db, mutasi)
+    chosen_ids = set(invoice_detail_ids)
+    selected_candidate = next((
+        candidate
+        for candidate in suggestion.get("kandidat", [])
+        if {
+            item.get("invoice_detail_id")
+            for item in candidate.get("items", [])
+        } == chosen_ids
+    ), None)
+    if selected_candidate is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Pilihan harus sama persis dengan salah satu kombinasi hasil analisis terbaru.",
+        )
+    if selected_candidate.get("selisih") != 0:
+        raise HTTPException(status_code=400, detail="Kombinasi item tidak sama persis dengan nominal mutasi.")
+
+    conflicts = db.query(
+        models.MutasiKasInvoiceItem.invoice_detail_id,
+        models.MutasiKas.id,
+        models.MutasiKas.tanggal,
+        models.MutasiKas.deskripsi,
+        models.Invoice.nomor_invoice,
+        models.InvoiceDetail.nama_item,
+    ).join(
+        models.MutasiKas,
+        models.MutasiKas.id == models.MutasiKasInvoiceItem.mutasi_kas_id,
+    ).join(
+        models.InvoiceDetail,
+        models.InvoiceDetail.id == models.MutasiKasInvoiceItem.invoice_detail_id,
+    ).join(
+        models.Invoice,
+        models.Invoice.id == models.InvoiceDetail.invoice_id,
+    ).filter(
+        models.MutasiKasInvoiceItem.invoice_detail_id.in_(invoice_detail_ids),
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).all()
+    if conflicts:
+        raise HTTPException(status_code=409, detail={
+            "message": "Sebagian item sudah dipakai mutasi lain. Periksa kedua mutasi sebelum memilih kandidat berbeda.",
+            "conflicts": [
+                {
+                    "invoice_detail_id": detail_id,
+                    "mutasi_id": other_mutasi_id,
+                    "tanggal": other_date.isoformat(),
+                    "deskripsi": other_description,
+                    "invoice": invoice_number,
+                    "item": item_name,
+                }
+                for detail_id, other_mutasi_id, other_date, other_description, invoice_number, item_name in conflicts
+            ],
+        })
+
+    selected_items = {
+        item["invoice_detail_id"]: item
+        for item in selected_candidate["items"]
+    }
+    try:
+        db.add_all([
+            models.MutasiKasInvoiceItem(
+                mutasi_kas_id=mutasi.id,
+                invoice_detail_id=detail_id,
+                nilai_beli=selected_items[detail_id]["nilai_beli"],
+                created_by=current_user.id,
+            )
+            for detail_id in invoice_detail_ids
+        ])
+        _write_audit(
+            db,
+            mutasi,
+            "match_invoice_items",
+            "manual",
+            current_user.id,
+            {
+                "invoice_detail_ids": invoice_detail_ids,
+                "items": selected_candidate["items"],
+                "total_nilai_beli": selected_candidate["total_nilai_beli"],
+            },
+        )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Item invoice baru saja dipakai mutasi lain. Muat ulang analisis sebelum memilih.",
+        ) from error
+    return {
+        "message": "Kombinasi item invoice dicocokkan; BLJ belum dibuat.",
+        "jumlah_dicocokkan": len(invoice_detail_ids),
+        "total_nilai_beli": selected_candidate["total_nilai_beli"],
     }
 
 
@@ -3281,7 +3508,17 @@ def lepas_cocokkan_mutasi(
     has_po_links = db.query(models.MutasiKasPO.mutasi_kas_id).filter(
         models.MutasiKasPO.mutasi_kas_id == mutasi_id
     ).first()
-    if mutasi.transaksi_belanja_id is None and not has_links and not has_po_links:
+    has_invoice_item_links = db.query(
+        models.MutasiKasInvoiceItem.mutasi_kas_id
+    ).filter(
+        models.MutasiKasInvoiceItem.mutasi_kas_id == mutasi_id
+    ).first()
+    if (
+        mutasi.transaksi_belanja_id is None
+        and not has_links
+        and not has_po_links
+        and not has_invoice_item_links
+    ):
         raise HTTPException(status_code=400, detail="Mutasi ini belum dicocokkan.")
 
     linked_transaction_ids = [
@@ -3300,6 +3537,13 @@ def lepas_cocokkan_mutasi(
             models.MutasiKasPO.po_id,
             models.MutasiKasPO.supplier_id,
         ).filter(models.MutasiKasPO.mutasi_kas_id == mutasi_id).all()
+    ]
+    linked_invoice_items = [
+        {"invoice_detail_id": detail_id, "nilai_beli": float(amount)}
+        for detail_id, amount in db.query(
+            models.MutasiKasInvoiceItem.invoice_detail_id,
+            models.MutasiKasInvoiceItem.nilai_beli,
+        ).filter(models.MutasiKasInvoiceItem.mutasi_kas_id == mutasi_id).all()
     ]
     if linked_transaction_ids and db.query(models.TransaksiBelanja.id).filter(
         models.TransaksiBelanja.id.in_(linked_transaction_ids),
@@ -3323,6 +3567,7 @@ def lepas_cocokkan_mutasi(
         {
             "transaksi_ids": sorted(set(linked_transaction_ids)),
             "po_supplier": linked_po_audit,
+            "invoice_items": linked_invoice_items,
         },
     )
     db.query(models.MutasiKasTransaksi).filter(
@@ -3330,6 +3575,9 @@ def lepas_cocokkan_mutasi(
     ).delete(synchronize_session=False)
     db.query(models.MutasiKasPO).filter(
         models.MutasiKasPO.mutasi_kas_id == mutasi_id
+    ).delete(synchronize_session=False)
+    db.query(models.MutasiKasInvoiceItem).filter(
+        models.MutasiKasInvoiceItem.mutasi_kas_id == mutasi_id
     ).delete(synchronize_session=False)
 
     mutasi.transaksi_belanja_id = None

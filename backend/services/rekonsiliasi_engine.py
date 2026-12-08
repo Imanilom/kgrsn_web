@@ -906,6 +906,7 @@ def suggest_reconciliation(
                 item_matches = item_blj_matches(item, all_blj_details)
                 item_statuses.append(bool(item_matches))
                 linked_items.append({
+                    "invoice_detail_id": item["id"],
                     "invoice": item["nomor_invoice"],
                     "invoice_id": item["invoice_id"],
                     "po": item.get("nomor_po"),

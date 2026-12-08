@@ -52,6 +52,7 @@ export default function RekonsiliasiKasPage() {
   const [searchedCandidates, setSearchedCandidates] = useState({});
   const [suggestions, setSuggestions] = useState({});
   const [suggestionLoading, setSuggestionLoading] = useState({});
+  const [selectedInvoiceSuggestion, setSelectedInvoiceSuggestion] = useState({});
   const period = useMemo(() => getSundaySaturdayRange(weekDate), [weekDate]);
   const weeklyTotals = useMemo(() => dailySummary.reduce((totals, day) => ({
     debit: totals.debit + Number(day.debit || 0),
@@ -622,6 +623,48 @@ export default function RekonsiliasiKasPage() {
     }
   };
 
+  const handleMatchInvoiceSuggestion = async (mutasiId) => {
+    const suggestion = suggestions[mutasiId];
+    const selectedIndex = selectedInvoiceSuggestion[mutasiId];
+    const candidate = suggestion?.kandidat?.[selectedIndex];
+    if (!candidate?.dapat_dipilih || !candidate.items?.length) {
+      setError("Pilih kombinasi invoice yang belum dipakai mutasi lain.");
+      return;
+    }
+    if (!confirm(
+      `Cocokkan mutasi dengan ${candidate.items.length} item invoice senilai ${formatRupiah(candidate.total_nilai_beli)}? BLJ belum dibuat.`
+    )) return;
+    setError("");
+    setMessage("");
+    try {
+      const response = await rekonsiliasiKasApi.matchInvoiceItems(
+        mutasiId,
+        candidate.items.map(item => item.invoice_detail_id),
+      );
+      setMessage(response.data.message);
+      setSelectedInvoiceSuggestion(previous => {
+        const next = { ...previous };
+        delete next[mutasiId];
+        return next;
+      });
+      await load();
+    } catch (e) {
+      const detail = e.response?.data?.detail;
+      const errorText = typeof detail === "string"
+        ? detail
+        : [
+          detail?.message || "Gagal mencocokkan item invoice.",
+          ...(detail?.conflicts || []).map(conflict =>
+            `${conflict.invoice} • ${conflict.item} sudah dipakai mutasi ${conflict.mutasi_id} (${conflict.tanggal}).`
+          ),
+        ].join(" ");
+      setError(errorText);
+      if (e.response?.status === 409) {
+        await handleSuggestion(mutasiId);
+      }
+    }
+  };
+
   const handleMatchPO = async (mutasiId) => {
     const mutasi = mutasis.find(item => item.id === mutasiId);
     const candidates = searchedCandidates[mutasiId]?.poItems
@@ -710,7 +753,7 @@ export default function RekonsiliasiKasPage() {
       <div className="page-header">
         <div>
           <h1 className="page-title">🏦 Cocokkan Mutasi Kas</h1>
-          <p className="page-subtitle">Cocokkan debit dengan satu atau beberapa transaksi belanja pada periode Minggu–Sabtu yang sama; cocokkan berdasarkan tanggal, nama supplier, dan nominal.</p>
+          <p className="page-subtitle">Pilih bukti yang sesuai berdasarkan item dan nilai beli; satu mutasi dapat mencakup beberapa item invoice.</p>
         </div>
       </div>
 
@@ -1036,7 +1079,8 @@ export default function RekonsiliasiKasPage() {
           {mutasis.map(mutasi => {
             const matchedTransactions = mutasi.transaksi_belanja_list || (mutasi.transaksi_belanja ? [mutasi.transaksi_belanja] : []);
             const matchedPOs = mutasi.po_list || [];
-            const matched = matchedTransactions.length > 0 || matchedPOs.length > 0;
+            const matchedInvoiceItems = mutasi.invoice_item_matches || [];
+            const matched = matchedTransactions.length > 0 || matchedPOs.length > 0 || matchedInvoiceItems.length > 0;
             const isCredit = mutasi.jenis === "kredit";
             const isNonPurchase = mutasi.status_final === "non_pembelian";
             const poCandidates = mutasi.po_kandidat || [];
@@ -1055,9 +1099,16 @@ export default function RekonsiliasiKasPage() {
             const searchResult = searchedCandidates[mutasi.id];
             const visibleCandidates = search && searchResult?.query === search
               ? searchResult.items
-              : (mutasi.kandidat || []).filter(item =>
-                !search || `${item.nomor_transaksi} ${item.supplier_nama || ""}`.toLocaleLowerCase("id").includes(search.toLocaleLowerCase("id"))
-              );
+              : (mutasi.kandidat || []).filter(item => (
+                search
+                  ? `${item.nomor_transaksi} ${item.supplier_nama || ""}`.toLocaleLowerCase("id").includes(search.toLocaleLowerCase("id"))
+                  : item.penerima_cocok
+                    || item.nomor_referensi_cocok
+                    || item.nomor_po_cocok
+                    || item.kemiripan_nama >= 65
+                    || item.kemiripan_item >= 70
+                    || item.kemiripan_lokasi_po >= 85
+              ));
             const visiblePOCandidates = search && searchResult?.query === search
               ? (searchResult.poItems || [])
               : poCandidates;
@@ -1159,6 +1210,16 @@ export default function RekonsiliasiKasPage() {
                           </div>
                         </div>
                       ))}
+                      {matchedInvoiceItems.length > 0 && (
+                        <div style={{ marginTop: 8 }}>
+                          <strong>Mutasi cocok ke invoice; BLJ belum ada</strong>
+                          {matchedInvoiceItems.map(item => (
+                            <div key={item.invoice_detail_id} style={{ marginTop: 4 }}>
+                              {item.invoice} • {item.nama_item} • Qty {item.qty_realisasi} × {formatRupiah(item.harga_beli)} = {formatRupiah(item.nilai_beli)} • Supplier sumber {item.supplier_sumber || "—"} • {item.blj_status}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {matchedPOs.length > 1 && (
                         <div style={{ marginTop: 8, fontWeight: 700 }}>
                           Estimasi gabungan PO {formatRupiah(matchedPOs.reduce((total, po) => total + Number(po.total_estimasi || 0), 0))} • Selisih {formatRupiah(Math.abs(Number(mutasi.jumlah) - matchedPOs.reduce((total, po) => total + Number(po.total_estimasi || 0), 0)))}
@@ -1211,33 +1272,57 @@ export default function RekonsiliasiKasPage() {
                                 <span> • Nilai beli {formatRupiah(candidate.total_nilai_beli)} • Selisih {formatRupiah(candidate.selisih || 0)}</span>
                               )}
                               {candidate.items?.some(item => item.invoice) && (
-                                <div style={{ overflowX: "auto", marginTop: 6 }}>
-                                  <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
-                                    <thead>
-                                      <tr>
-                                        <th align="left">Invoice</th>
-                                        <th align="left">Item</th>
-                                        <th align="right">Qty</th>
-                                        <th align="right">H. Beli</th>
-                                        <th align="right">Nilai beli</th>
-                                        <th align="left">Supplier sumber</th>
-                                        <th align="left">BLJ tertaut</th>
-                                      </tr>
-                                    </thead>
-                                    <tbody>
-                                      {candidate.items.map((item, itemIndex) => (
-                                        <tr key={`${item.invoice_id}:${itemIndex}`}>
-                                          <td>{item.invoice}</td>
-                                          <td>{item.nama_item}</td>
-                                          <td align="right">{item.qty_digunakan}</td>
-                                          <td align="right">{formatRupiah(item.harga_beli)}</td>
-                                          <td align="right">{formatRupiah(item.nilai_beli)}</td>
-                                          <td>{item.supplier_sumber || "—"}</td>
-                                          <td>{item.blj?.length ? item.blj.map(blj => blj.nomor_transaksi).join(", ") : "Belum ditemukan"}</td>
+                                <div style={{ marginTop: 6 }}>
+                                  <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+                                    <input
+                                      type="radio"
+                                      name={`invoice-combination-${mutasi.id}`}
+                                      checked={selectedInvoiceSuggestion[mutasi.id] === index}
+                                      disabled={!candidate.dapat_dipilih}
+                                      onChange={() => setSelectedInvoiceSuggestion(previous => ({
+                                        ...previous,
+                                        [mutasi.id]: index,
+                                      }))}
+                                    />
+                                    {candidate.dapat_dipilih
+                                      ? "Pilih kombinasi ini"
+                                      : "Tidak dapat dipilih: ada item yang sudah dipakai mutasi lain"}
+                                  </label>
+                                  {candidate.items.some(item => item.terpakai_oleh) && (
+                                    <div style={{ marginTop: 4, color: "#b91c1c", fontSize: 11 }}>
+                                      {candidate.items.filter(item => item.terpakai_oleh).map(item =>
+                                        `${item.invoice} • ${item.nama_item} sudah dipakai mutasi ${item.terpakai_oleh.mutasi_id} (${item.terpakai_oleh.tanggal})`
+                                      ).join("; ")}
+                                    </div>
+                                  )}
+                                  <div style={{ overflowX: "auto", marginTop: 6 }}>
+                                    <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
+                                      <thead>
+                                        <tr>
+                                          <th align="left">Invoice</th>
+                                          <th align="left">Item</th>
+                                          <th align="right">Qty</th>
+                                          <th align="right">H. Beli</th>
+                                          <th align="right">Nilai beli</th>
+                                          <th align="left">Supplier sumber</th>
+                                          <th align="left">BLJ tertaut</th>
                                         </tr>
-                                      ))}
-                                    </tbody>
-                                  </table>
+                                      </thead>
+                                      <tbody>
+                                        {candidate.items.map((item, itemIndex) => (
+                                          <tr key={`${item.invoice_id}:${itemIndex}`}>
+                                            <td>{item.invoice}</td>
+                                            <td>{item.nama_item}</td>
+                                            <td align="right">{item.qty_digunakan}</td>
+                                            <td align="right">{formatRupiah(item.harga_beli)}</td>
+                                            <td align="right">{formatRupiah(item.nilai_beli)}</td>
+                                            <td>{item.supplier_sumber || "—"}</td>
+                                            <td>{item.blj?.length ? item.blj.map(blj => blj.nomor_transaksi).join(", ") : "Belum ditemukan"}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
                                 </div>
                               )}
                               {candidate.peringatan?.map(warning => (
@@ -1249,6 +1334,22 @@ export default function RekonsiliasiKasPage() {
                             <div style={{ marginTop: 6, fontSize: 11, color: "var(--color-muted)" }}>
                               {suggestions[mutasi.id].kandidat_lain_dipotong} kandidat lain tidak ditampilkan.
                             </div>
+                          )}
+                          {suggestions[mutasi.id].kandidat?.some(candidate =>
+                            candidate.items?.some(item => item.invoice)
+                          ) && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              style={{ marginTop: 8 }}
+                              disabled={
+                                selectedInvoiceSuggestion[mutasi.id] == null
+                                || !suggestions[mutasi.id].kandidat[selectedInvoiceSuggestion[mutasi.id]]?.dapat_dipilih
+                              }
+                              onClick={() => handleMatchInvoiceSuggestion(mutasi.id)}
+                            >
+                              Cocokkan kombinasi invoice (BLJ belum dibuat)
+                            </button>
                           )}
                         </div>
                       )}
@@ -1319,7 +1420,13 @@ export default function RekonsiliasiKasPage() {
                             </span>
                           </label>
                         ))}
-                        {!visibleCandidates.length && <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada transaksi yang cocok dengan pencarian.</div>}
+                        {!visibleCandidates.length && (
+                          <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>
+                            {search
+                              ? "Tidak ada transaksi yang cocok dengan pencarian."
+                              : "Tidak ada kecocokan BLJ yang kuat. Cari berdasarkan supplier, nomor BLJ, atau item untuk memeriksa manual."}
+                          </div>
+                        )}
                       </div>
                       {selectedCandidates.length > 0 && (
                         <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--color-border)", borderRadius: 8 }}>

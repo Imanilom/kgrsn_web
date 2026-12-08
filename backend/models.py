@@ -928,6 +928,23 @@ class MutasiKasPO(Base):
     )
 
 
+class MutasiKasInvoiceItem(Base):
+    __tablename__ = "mutasi_kas_invoice_item"
+    __table_args__ = (
+        UniqueConstraint("invoice_detail_id", name="uq_mutasi_kas_invoice_item_detail"),
+    )
+
+    mutasi_kas_id = Column(
+        Integer, ForeignKey("mutasi_kas.id", ondelete="CASCADE"), primary_key=True
+    )
+    invoice_detail_id = Column(
+        Integer, ForeignKey("invoice_detail.id", ondelete="CASCADE"), primary_key=True
+    )
+    nilai_beli = Column(Numeric(15, 2), nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class MutasiKasSupplierAlias(Base):
     __tablename__ = "mutasi_kas_supplier_alias"
     __table_args__ = (

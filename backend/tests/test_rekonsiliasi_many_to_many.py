@@ -38,6 +38,7 @@ from routers.rekonsiliasi_kas import (
     create_classification_rule,
     import_mutasi,
     get_reconciliation_suggestion,
+    match_mutation_invoice_items,
     lepas_cocokkan_mutasi,
     list_reconciliation_audit,
     list_mutasi,
@@ -518,6 +519,48 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(candidate["items"][0]["nilai_beli"], 1000)
         self.assertEqual(candidate["items"][0]["supplier_sumber"], "—")
         self.assertEqual(candidate["items"][0]["blj"], [])
+        item_ids = [item["invoice_detail_id"] for item in candidate["items"]]
+        actor = SimpleNamespace(id=1)
+
+        match_mutation_invoice_items(
+            mutasi.id,
+            {"invoice_detail_ids": item_ids},
+            self.db,
+            actor,
+        )
+        matched = next(
+            item for item in list_mutasi(
+                date(2026, 11, 1),
+                date(2026, 11, 10),
+                None,
+                self.db,
+                object(),
+            )
+            if item["id"] == mutasi.id
+        )
+        self.assertEqual(matched["status_final"], "cocok_invoice")
+        self.assertEqual(matched["invoice_item_matches"][0]["nilai_beli"], 1000)
+
+        second_mutasi = self._mutasi(1000)
+        second_mutasi.tanggal = date(2026, 11, 7)
+        second_mutasi.deskripsi = mutasi.deskripsi
+        self.db.commit()
+        with self.assertRaises(HTTPException) as conflict:
+            match_mutation_invoice_items(
+                second_mutasi.id,
+                {"invoice_detail_ids": item_ids},
+                self.db,
+                actor,
+            )
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(conflict.exception.detail["conflicts"][0]["mutasi_id"], mutasi.id)
+
+        lepas_cocokkan_mutasi(mutasi.id, self.db, actor)
+        self.assertEqual(
+            self.db.query(models.MutasiKasInvoiceItem)
+            .filter_by(invoice_detail_id=item_ids[0]).count(),
+            0,
+        )
 
     def test_one_transfer_can_match_transactions_from_multiple_suppliers(self):
         first = self._transaction("TRX-1", "Supplier A", 600)
