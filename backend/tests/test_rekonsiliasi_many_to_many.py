@@ -37,6 +37,7 @@ from routers.rekonsiliasi_kas import (
     cocokkan_mutasi_po,
     create_classification_rule,
     import_mutasi,
+    get_reconciliation_suggestion,
     lepas_cocokkan_mutasi,
     list_reconciliation_audit,
     list_mutasi,
@@ -461,24 +462,62 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             Decimal("100000.00"),
         )
 
-    def test_large_manual_amount_difference_requires_a_note(self):
+    def test_any_manual_amount_difference_requires_a_note(self):
         transaction = self._transaction("TRX-PARTIAL", "Supplier A", 70001)
         mutasi = self._mutasi(50000)
 
         with self.assertRaises(HTTPException) as error:
-            self._match(mutasi, [transaction.id])
+            self._match(mutasi, [transaction.id], {transaction.id: 49999})
         self.assertEqual(error.exception.status_code, 400)
         self.assertIn("catatan", error.exception.detail.casefold())
 
         self._match(
             mutasi,
             [transaction.id],
-            {transaction.id: 50000},
-            note="Pembayaran sebagian sesuai kesepakatan",
+            {transaction.id: 49999},
+            note="Pembayaran kurang Rp1 sesuai kesepakatan",
         )
         link = self.db.query(models.MutasiKasTransaksi).one()
-        self.assertEqual(link.jumlah_dialokasikan, Decimal("50000.00"))
-        self.assertEqual(link.catatan_selisih, "Pembayaran sebagian sesuai kesepakatan")
+        self.assertEqual(link.jumlah_dialokasikan, Decimal("49999.00"))
+        self.assertEqual(link.catatan_selisih, "Pembayaran kurang Rp1 sesuai kesepakatan")
+
+    def test_suggestion_matches_invoice_buy_value_and_returns_item_level_bljs(self):
+        po, supplier = self._po("Supplier Invoice")
+        invoice = models.Invoice(
+            nomor_invoice="INV-ITEM-SUGGESTION",
+            po_id=po.id,
+            dapur_id=po.dapur_id,
+            tanggal_invoice=date(2026, 11, 5),
+            subtotal=Decimal("1200"),
+            total=Decimal("1200"),
+            status=models.InvoiceStatus.unpaid,
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            nama_item="Garam (Tambahan)",
+            qty=Decimal("1"),
+            qty_realisasi=Decimal("1"),
+            qty_po=Decimal("1"),
+            harga_beli=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+            subtotal=Decimal("1200"),
+        ))
+        mutasi = self._mutasi(1000)
+        mutasi.tanggal = date(2026, 11, 7)
+        mutasi.deskripsi = "TR TO RISKA LIYA OCTOmobile ops-reimburse"
+        self.db.commit()
+
+        result = get_reconciliation_suggestion(mutasi.id, self.db, object())
+
+        self.assertEqual(result["status"], "COCOK_INVOICE_BLJ_BELUM_ADA")
+        candidate = result["kandidat"][0]
+        self.assertEqual(candidate["total_nilai_beli"], 1000)
+        self.assertEqual(candidate["items"][0]["nilai_beli"], 1000)
+        self.assertEqual(candidate["items"][0]["supplier_sumber"], "—")
+        self.assertEqual(candidate["items"][0]["blj"], [])
 
     def test_one_transfer_can_match_transactions_from_multiple_suppliers(self):
         first = self._transaction("TRX-1", "Supplier A", 600)
@@ -556,7 +595,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual([candidate["id"] for candidate in candidates], [matching.id])
         self.assertEqual(candidates[0]["selisih_nominal"], 250)
 
-    def test_candidate_search_only_includes_purchases_in_sunday_saturday_period(self):
+    def test_candidate_search_honors_optional_date_bounds(self):
         in_window = self._transaction(
             "TRX-IN", "Supplier Dicari", 1250, date(2026, 11, 6)
         )
@@ -572,9 +611,18 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             "Dicari",
             self.db,
             object(),
+            date(2026, 11, 6),
+            date(2026, 11, 7),
         )
 
-        self.assertEqual([candidate["id"] for candidate in candidates], [in_window.id])
+        self.assertEqual(
+            {candidate["id"] for candidate in candidates},
+            {
+                in_window.id,
+                self.db.query(models.TransaksiBelanja)
+                .filter_by(nomor_transaksi="TRX-SAME-DAY").one().id,
+            },
+        )
 
     def test_po_search_finds_entered_supplier_beyond_default_candidate_limit(self):
         dapur = models.Dapur(kode="D-PO-SEARCH", nama="Dapur Pencarian")
@@ -683,7 +731,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             [(invoice.id, "H Zaenal")],
         )
 
-    def test_manual_match_rejects_purchase_outside_nine_day_window(self):
+    def test_manual_match_allows_explicit_purchase_outside_payment_week(self):
         too_old = self._transaction(
             "TRX-OLD", "Supplier A", 1000, date(2026, 10, 1)
         )
@@ -691,14 +739,11 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         mutasi.tanggal = date(2026, 11, 7)
         self.db.commit()
 
-        with self.assertRaises(HTTPException) as error:
-            self._match(mutasi, [too_old.id])
-
-        self.assertEqual(error.exception.status_code, 400)
+        self._match(mutasi, [too_old.id])
         self.assertEqual(
             self.db.query(models.MutasiKasTransaksi)
             .filter_by(mutasi_kas_id=mutasi.id).count(),
-            0,
+            1,
         )
 
     def test_week_po_candidate_explains_supplier_items_and_estimated_amount(self):

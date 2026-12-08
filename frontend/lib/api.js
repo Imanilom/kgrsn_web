@@ -207,6 +207,7 @@ export const rekonsiliasiKasApi = {
   audit: (params) => api.get("/rekonsiliasi-kas/audit", { params }),
   autoMatch: () => api.post("/rekonsiliasi-kas/auto-match"),
   candidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/candidates`, { params: { q } }),
+  suggestion: (mutasiId) => api.get(`/rekonsiliasi-kas/${mutasiId}/suggestion`),
   poCandidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/po-candidates`, { params: { q } }),
   invoiceCandidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/invoice-candidates`, { params: { q } }),
   matchPO: (mutasiId, pos) => api.post(`/rekonsiliasi-kas/${mutasiId}/match-po`, { pos }),

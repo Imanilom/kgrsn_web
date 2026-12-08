@@ -17,6 +17,7 @@ def _identity_group(mutasi):
             Decimal(str(mutasi.saldo)).quantize(Decimal("0.01"))
             if mutasi.saldo is not None else None
         ),
+        mutasi.waktu,
     )
 
 
@@ -36,44 +37,35 @@ def find_duplicate_groups(db):
 
     duplicates = []
     for identity, rows in groups.items():
-        known_time_groups = defaultdict(list)
-        without_time = []
-        for mutasi in rows:
-            if mutasi.waktu is None:
-                without_time.append(mutasi)
-            else:
-                known_time_groups[mutasi.waktu].append(mutasi)
-        clusters = list(known_time_groups.values())
-        if without_time and len(known_time_groups) == 1:
-            clusters[0].extend(without_time)
-        elif without_time and not known_time_groups:
-            clusters.append(without_time)
-        elif without_time:
-            clusters.append(without_time)
-        for cluster in clusters:
-            if len(cluster) < 2:
-                continue
-            matched = [
-                row for row in cluster
-                if row.transaksi_belanja_id is not None
-                or row.id in transaction_matches
-                or row.id in po_matches
-            ]
-            if len(matched) > 1:
-                duplicates.append({
-                    "identity": identity,
-                    "rows": cluster,
-                    "keep": None,
-                    "reason": "multiple rows already have reconciliation links; manual review required",
-                })
-                continue
-            keep = matched[0] if matched else min(cluster, key=lambda row: row.id)
+        if len(rows) < 2:
+            continue
+        matched = [
+            row for row in rows
+            if row.transaksi_belanja_id is not None
+            or row.id in transaction_matches
+            or row.id in po_matches
+        ]
+        if len(matched) > 1:
             duplicates.append({
                 "identity": identity,
-                "rows": cluster,
-                "keep": keep,
-                "reason": "preserve existing matched row" if matched else "preserve earliest row",
+                "rows": rows,
+                "keep": None,
+                "reason": "multiple rows already have reconciliation links; manual review required",
             })
+            continue
+        keep = matched[0] if matched else max(
+            rows,
+            key=lambda row: (
+                len((row.deskripsi or "").strip()),
+                -row.id,
+            ),
+        )
+        duplicates.append({
+            "identity": identity,
+            "rows": rows,
+            "keep": keep,
+            "reason": "preserve existing matched row" if matched else "preserve longest description",
+        })
     return duplicates
 
 
@@ -126,6 +118,19 @@ def main():
                 for mutasi in group["rows"]:
                     if mutasi.id != keep.id:
                         mutasi.duplicate_of_id = keep.id
+                        db.add(models.MutasiKasAuditLog(
+                            mutasi_kas_id=mutasi.id,
+                            mutasi_fingerprint=mutasi.fingerprint,
+                            action="mark_duplicate",
+                            source="automatic",
+                            actor_id=None,
+                            jumlah=mutasi.jumlah,
+                            details=json.dumps({
+                                "duplicate_of_id": keep.id,
+                                "reason": group["reason"],
+                                "identity": _report_item(group)["date"],
+                            }),
+                        ))
             db.commit()
     except Exception:
         db.rollback()

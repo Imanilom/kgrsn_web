@@ -50,6 +50,8 @@ export default function RekonsiliasiKasPage() {
   const [selectedInvoices, setSelectedInvoices] = useState({});
   const [candidateSearch, setCandidateSearch] = useState({});
   const [searchedCandidates, setSearchedCandidates] = useState({});
+  const [suggestions, setSuggestions] = useState({});
+  const [suggestionLoading, setSuggestionLoading] = useState({});
   const period = useMemo(() => getSundaySaturdayRange(weekDate), [weekDate]);
   const weeklyTotals = useMemo(() => dailySummary.reduce((totals, day) => ({
     debit: totals.debit + Number(day.debit || 0),
@@ -571,10 +573,6 @@ export default function RekonsiliasiKasPage() {
     ];
     const selectedCandidates = [...new Map(candidatePool.map(item => [item.id, item])).values()]
       .filter(item => transaksiIds.includes(String(item.id)));
-    const selectedTotal = selectedCandidates.reduce(
-      (total, item) => total + Number(item.sisa_belum_dibayar ?? item.total ?? 0),
-      0,
-    );
     const allocatedTotal = transaksiIds.reduce(
       (total, id) => total + Number(selectedAllocations[mutasiId]?.[id] || 0),
       0,
@@ -583,26 +581,16 @@ export default function RekonsiliasiKasPage() {
       setError("Total alokasi BLJ tidak boleh melebihi nominal mutasi.");
       return;
     }
-    const amountDifference = Math.max(
-      Math.abs(Number(mutasi.jumlah) - selectedTotal),
-      Number(mutasi.jumlah) - allocatedTotal,
-      0,
-    );
+    const amountDifference = Math.abs(Number(mutasi.jumlah) - allocatedTotal);
     let note = "";
     if (amountDifference > 0) {
-      const differenceText = formatSelisihTransfer(mutasi.jumlah, selectedTotal);
-      if (!confirm(
-        `Total transaksi berbeda dari mutasi: ${differenceText}. Alokasi yang dimasukkan ${formatRupiah(allocatedTotal)}. Lanjutkan pencocokan?`
-      )) return;
-      if (amountDifference > 10000) {
-        note = window.prompt(
-          `Selisih ${formatRupiah(amountDifference)} melebihi Rp10.000. Catatan alasan wajib diisi:`,
-          "",
-        )?.trim() || "";
-        if (!note) {
-          setError("Catatan selisih wajib diisi untuk selisih lebih dari Rp10.000.");
-          return;
-        }
+      note = window.prompt(
+        `Alokasi ${formatRupiah(allocatedTotal)} berbeda ${formatRupiah(amountDifference)} dari mutasi. Catatan alasan wajib diisi:`,
+        "",
+      )?.trim() || "";
+      if (!note) {
+        setError("Catatan selisih wajib diisi untuk setiap selisih nominal.");
+        return;
       }
     }
     setError("");
@@ -619,6 +607,18 @@ export default function RekonsiliasiKasPage() {
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mencocokkan transaksi.");
+    }
+  };
+
+  const handleSuggestion = async (mutasiId) => {
+    setSuggestionLoading(previous => ({ ...previous, [mutasiId]: true }));
+    try {
+      const response = await rekonsiliasiKasApi.suggestion(mutasiId);
+      setSuggestions(previous => ({ ...previous, [mutasiId]: response.data }));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menganalisis bukti mutasi.");
+    } finally {
+      setSuggestionLoading(previous => ({ ...previous, [mutasiId]: false }));
     }
   };
 
@@ -1085,6 +1085,12 @@ export default function RekonsiliasiKasPage() {
               (total, item) => total + Number(item.sisa_belum_dibayar ?? item.total ?? 0),
               0,
             );
+            const matchedAllocationTotal = matchedTransactions.reduce(
+              (total, item) => total + Number(item.jumlah_dialokasikan || 0),
+              0,
+            );
+            const matchedAllocationsKnown = matchedTransactions.length > 0
+              && matchedTransactions.every(item => item.jumlah_dialokasikan != null);
             const resolvedStatus = matched || isCredit || isNonPurchase;
             const statusColor = resolvedStatus ? "#047857" : hasCandidates ? "#b45309" : "#b91c1c";
             return (
@@ -1133,7 +1139,13 @@ export default function RekonsiliasiKasPage() {
                           <strong>{transaction.nomor_transaksi}</strong> • {formatDate(transaction.tanggal_belanja)} • {transaction.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(transaction.total)}
                           {transaction.jumlah_dialokasikan != null && <> • Dibayar transfer ini {formatRupiah(transaction.jumlah_dialokasikan)}</>}
                           {transaction.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(transaction.sisa_belum_dibayar)}</>}
-                          {index === matchedTransactions.length - 1 && <div style={{ marginTop: 5, color: "var(--color-muted)" }}>Total transaksi {formatRupiah(matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))} • {formatSelisihTransfer(mutasi.jumlah, matchedTransactions.reduce((total, item) => total + Number(item.total || 0), 0))}</div>}
+                          {index === matchedTransactions.length - 1 && (
+                            <div style={{ marginTop: 5, color: "var(--color-muted)" }}>
+                              {matchedAllocationsKnown
+                                ? `Total alokasi mutasi ${formatRupiah(matchedAllocationTotal)} • ${formatSelisihTransfer(mutasi.jumlah, matchedAllocationTotal)}`
+                                : "Total alokasi mutasi tidak diketahui; nominal BLJ tidak dibandingkan dengan mutasi."}
+                            </div>
+                          )}
                         </div>
                       ))}
                       {matchedPOs.map(po => (
@@ -1171,6 +1183,76 @@ export default function RekonsiliasiKasPage() {
                   </div>
                 ) : isCredit ? null : (
                   <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap", marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--color-border)" }}>
+                    <div style={{ flex: "1 1 100%" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={Boolean(suggestionLoading[mutasi.id])}
+                        onClick={() => handleSuggestion(mutasi.id)}
+                      >
+                        {suggestionLoading[mutasi.id] ? "Menganalisis bukti..." : "Analisis kecocokan invoice dan BLJ"}
+                      </button>
+                      {suggestions[mutasi.id] && (
+                        <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--color-border)", borderRadius: 8 }}>
+                          <strong>{suggestions[mutasi.id].status}</strong>
+                          {" "}• Keyakinan {suggestions[mutasi.id].keyakinan}
+                          {suggestions[mutasi.id].parse && (
+                            <div style={{ marginTop: 4, fontSize: 12, color: "var(--color-muted)" }}>
+                              Petunjuk: penerima {suggestions[mutasi.id].parse.penerima || "—"}; item jangkar {suggestions[mutasi.id].parse.item_jangkar?.join(", ") || "—"}; dapur {suggestions[mutasi.id].parse.dapur?.join(", ") || "—"}; tanggal dugaan {suggestions[mutasi.id].parse.tanggal_petunjuk || "—"}.
+                            </div>
+                          )}
+                          {suggestions[mutasi.id].dasar?.map(reason => (
+                            <div key={reason} style={{ marginTop: 4, fontSize: 12 }}>{reason}</div>
+                          ))}
+                          {suggestions[mutasi.id].kandidat?.map((candidate, index) => (
+                            <div key={`${mutasi.id}:suggestion:${index}`} style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--color-border)" }}>
+                              <strong>{candidate.status || candidate.nomor_transaksi || candidate.supplier || candidate.deskripsi || `Kandidat ${index + 1}`}</strong>
+                              {candidate.total_nilai_beli != null && (
+                                <span> • Nilai beli {formatRupiah(candidate.total_nilai_beli)} • Selisih {formatRupiah(candidate.selisih || 0)}</span>
+                              )}
+                              {candidate.items?.some(item => item.invoice) && (
+                                <div style={{ overflowX: "auto", marginTop: 6 }}>
+                                  <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
+                                    <thead>
+                                      <tr>
+                                        <th align="left">Invoice</th>
+                                        <th align="left">Item</th>
+                                        <th align="right">Qty</th>
+                                        <th align="right">H. Beli</th>
+                                        <th align="right">Nilai beli</th>
+                                        <th align="left">Supplier sumber</th>
+                                        <th align="left">BLJ tertaut</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {candidate.items.map((item, itemIndex) => (
+                                        <tr key={`${item.invoice_id}:${itemIndex}`}>
+                                          <td>{item.invoice}</td>
+                                          <td>{item.nama_item}</td>
+                                          <td align="right">{item.qty_digunakan}</td>
+                                          <td align="right">{formatRupiah(item.harga_beli)}</td>
+                                          <td align="right">{formatRupiah(item.nilai_beli)}</td>
+                                          <td>{item.supplier_sumber || "—"}</td>
+                                          <td>{item.blj?.length ? item.blj.map(blj => blj.nomor_transaksi).join(", ") : "Belum ditemukan"}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                              {candidate.peringatan?.map(warning => (
+                                <div key={warning} style={{ marginTop: 4, color: "#92400e", fontSize: 11 }}>{warning}</div>
+                              ))}
+                            </div>
+                          ))}
+                          {suggestions[mutasi.id].kandidat_lain_dipotong > 0 && (
+                            <div style={{ marginTop: 6, fontSize: 11, color: "var(--color-muted)" }}>
+                              {suggestions[mutasi.id].kandidat_lain_dipotong} kandidat lain tidak ditampilkan.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
                     {mutasi.alasan_tindak_lanjut && (
                       <div style={{ flex: "1 1 100%", padding: 10, borderRadius: 8, background: "#fffbeb", color: "#92400e", fontSize: 12 }}>
                         <strong>Tindak lanjut:</strong> {mutasi.alasan_tindak_lanjut}
@@ -1223,7 +1305,6 @@ export default function RekonsiliasiKasPage() {
                             <span>
                               <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(kandidat.total)}
                               {kandidat.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(kandidat.sisa_belum_dibayar)}</>}
-                              {" "}({formatSelisihTransfer(mutasi.jumlah, kandidat.sisa_belum_dibayar ?? kandidat.total)})
                               {kandidat.alokasi_perlu_diperiksa && (
                                 <span style={{ display: "block", color: "#b91c1c", marginTop: 3 }}>
                                   Riwayat alokasi lama belum lengkap; sisa pembayaran perlu diperiksa.
@@ -1243,7 +1324,7 @@ export default function RekonsiliasiKasPage() {
                       {selectedCandidates.length > 0 && (
                         <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--color-border)", borderRadius: 8 }}>
                           <div style={{ fontSize: 12, color: "var(--color-muted)", marginBottom: 8 }}>
-                            {selectedCandidates.length} transaksi dipilih • Total sisa BLJ {formatRupiah(selectedTotal)} • {formatSelisihTransfer(mutasi.jumlah, selectedTotal)}.
+                            {selectedCandidates.length} transaksi dipilih • Total sisa BLJ {formatRupiah(selectedTotal)}.
                             {" "}Isi nominal mutasi yang dialokasikan ke setiap BLJ; sisa dihitung dari semua alokasi transfer.
                           </div>
                           {selectedCandidates.map(candidate => (
@@ -1357,7 +1438,7 @@ export default function RekonsiliasiKasPage() {
                                       {po.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
                                     </div>
                                     <div style={{ fontWeight: 700, marginTop: 2 }}>
-                                      Estimasi {formatRupiah(po.total_estimasi)} • {formatSelisihTransfer(mutasi.jumlah, po.total_estimasi)}
+                                      Estimasi supplier PO {formatRupiah(po.total_estimasi)}
                                     </div>
                                   </span>
                                 </label>
@@ -1415,7 +1496,7 @@ export default function RekonsiliasiKasPage() {
                                       {invoice.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
                                     </div>
                                     <div style={{ fontWeight: 700, marginTop: 2 }}>
-                                      Invoice {formatRupiah(invoice.total)} • {formatSelisihTransfer(mutasi.jumlah, invoice.total)}
+                                      Total tagihan invoice {formatRupiah(invoice.total)} (informasi saja, bukan nilai beli item)
                                     </div>
                                   </span>
                                 </label>
