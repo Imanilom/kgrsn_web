@@ -420,6 +420,8 @@ def laporan_operasional(
 
 @router.get("/hutang-piutang")
 def laporan_hutang_piutang(
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
     dapur_id: Optional[int] = None,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
@@ -429,6 +431,10 @@ def laporan_hutang_piutang(
     """Ringkasan posisi hutang ke supplier dan piutang dari dapur."""
     # Hutang
     hutang_query = db.query(models.HutangSupplier)
+    if start_date:
+        hutang_query = hutang_query.filter(models.HutangSupplier.tanggal >= start_date)
+    if end_date:
+        hutang_query = hutang_query.filter(models.HutangSupplier.tanggal <= end_date)
     if dapur_id:
         hutang_query = hutang_query.join(models.PurchaseOrder, models.HutangSupplier.po_id == models.PurchaseOrder.id).filter(models.PurchaseOrder.dapur_id == dapur_id)
         
@@ -443,9 +449,21 @@ def laporan_hutang_piutang(
     ).filter(
         models.HutangSupplier.status != models.HutangStatus.lunas
     )
+    if start_date:
+        hutang_per_supplier_query = hutang_per_supplier_query.filter(
+            models.HutangSupplier.tanggal >= start_date
+        )
+    if end_date:
+        hutang_per_supplier_query = hutang_per_supplier_query.filter(
+            models.HutangSupplier.tanggal <= end_date
+        )
     if dapur_id:
         hutang_per_supplier_query = hutang_per_supplier_query.join(models.PurchaseOrder, models.HutangSupplier.po_id == models.PurchaseOrder.id).filter(models.PurchaseOrder.dapur_id == dapur_id)
-    hutang_per_supplier = hutang_per_supplier_query.group_by(models.HutangSupplier.supplier_id).all()
+    hutang_per_supplier = hutang_per_supplier_query.group_by(
+        models.HutangSupplier.supplier_id
+    ).order_by(
+        func.sum(models.HutangSupplier.sisa).desc()
+    ).all()
 
     supplier_ids = [r.supplier_id for r in hutang_per_supplier]
     supplier_map = {
@@ -455,6 +473,19 @@ def laporan_hutang_piutang(
 
     # Piutang
     piutang_query = db.query(models.PiutangDapur)
+    if start_date or end_date:
+        piutang_query = piutang_query.join(
+            models.Invoice,
+            models.PiutangDapur.invoice_id == models.Invoice.id,
+        )
+        if start_date:
+            piutang_query = piutang_query.filter(
+                models.Invoice.tanggal_invoice >= start_date
+            )
+        if end_date:
+            piutang_query = piutang_query.filter(
+                models.Invoice.tanggal_invoice <= end_date
+            )
     if dapur_id:
         piutang_query = piutang_query.filter(models.PiutangDapur.dapur_id == dapur_id)
         

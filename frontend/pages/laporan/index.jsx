@@ -97,7 +97,7 @@ export default function LaporanPage() {
         laporanApi.labaRugiPerGrup(startDate, endDate),
         laporanApi.pembelianPerGrup(startDate, endDate),
         laporanApi.pembelanjaan(startDate, endDate),
-        laporanApi.hutangPiutang(),
+        laporanApi.hutangPiutang(startDate, endDate),
         laporanApi.ringkasan(tahunForTrend),
       ]);
       const newGrups = perGrupRes.data.grups || [];
@@ -231,7 +231,7 @@ export default function LaporanPage() {
             <KPICard icon="🔴" label="Sisa Hutang Supplier" accent="#dc2626" color="#b91c1c"
               href="/hutang"
               value={formatRupiah(hutangPiutang?.hutang?.sisa)}
-              sub="Saldo berjalan dari laporan hutang supplier" />
+              sub="Sisa hutang bertanggal dalam periode terpilih" />
             <KPICard icon="⚙️" label="Biaya Operasional" accent="#f59e0b" color="#b45309"
               href="/operasional"
               value={formatRupiah(labaRugi.biaya_operasional?.total)}
@@ -298,7 +298,12 @@ export default function LaporanPage() {
             {hutangPiutang && (
               <div style={{ background: "white", borderRadius: 14, border: "1px solid var(--color-border)", overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,0.05)" }}>
                 <div style={{ padding: "16px 20px", borderBottom: "1px solid var(--color-border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <div style={{ fontWeight: 800, fontSize: 14 }}>⚖️ Posisi Hutang &amp; Piutang</div>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 14 }}>⚖️ Hutang &amp; Piutang Periode</div>
+                    <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>
+                      Hutang berdasarkan tanggal pencatatan; piutang berdasarkan tanggal invoice.
+                    </div>
+                  </div>
                   <div style={{ display: "flex", gap: 8 }}>
                     <Link href="/hutang" style={{ fontSize: 12, color: "#dc2626", textDecoration: "none", fontWeight: 600 }}>Hutang →</Link>
                     <Link href="/piutang" style={{ fontSize: 12, color: "#059669", textDecoration: "none", fontWeight: 600 }}>Piutang →</Link>
@@ -307,14 +312,14 @@ export default function LaporanPage() {
                 <div style={{ padding: "16px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                     <div style={{ background: "rgba(239,68,68,0.06)", borderRadius: 12, padding: 14, borderLeft: "4px solid #ef4444" }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#dc2626", marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.04em" }}>Hutang ke Supplier</div>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "#dc2626", marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.04em" }}>Sisa Hutang Supplier Periode</div>
                       <div style={{ fontSize: 20, fontWeight: 800, color: "#dc2626" }}>{formatRupiah(hutangPiutang.hutang?.sisa)}</div>
-                      <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>dari {formatRupiah(hutangPiutang.hutang?.total)}</div>
+                      <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>dari hutang tercatat {formatRupiah(hutangPiutang.hutang?.total)}</div>
                     </div>
                     <div style={{ background: "rgba(16,185,129,0.06)", borderRadius: 12, padding: 14, borderLeft: "4px solid #10b981" }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#059669", marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.04em" }}>Piutang dari Dapur</div>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "#059669", marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.04em" }}>Sisa Piutang Invoice Periode</div>
                       <div style={{ fontSize: 20, fontWeight: 800, color: "#059669" }}>{formatRupiah(hutangPiutang.piutang?.sisa)}</div>
-                      <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>dari {formatRupiah(hutangPiutang.piutang?.total)}</div>
+                      <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 4 }}>dari invoice pada periode {formatRupiah(hutangPiutang.piutang?.total)}</div>
                     </div>
                   </div>
 
@@ -336,7 +341,7 @@ export default function LaporanPage() {
                   {/* Top hutang per supplier */}
                   {hutangPiutang.hutang?.per_supplier?.length > 0 && (
                     <div>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", marginBottom: 8 }}>Top Hutang Supplier</div>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", marginBottom: 8 }}>Hutang Supplier Terbesar pada Periode</div>
                       {hutangPiutang.hutang.per_supplier.slice(0, 3).map(s => (
                         <div key={s.supplier_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--color-border)" }}>
                           <span style={{ fontSize: 13, color: "var(--color-text)" }}>{s.nama}</span>

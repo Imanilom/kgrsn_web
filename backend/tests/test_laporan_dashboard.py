@@ -7,7 +7,11 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 from database import Base
-from routers.laporan import _hitung_laba_rugi, _hitung_pembelanjaan
+from routers.laporan import (
+    _hitung_laba_rugi,
+    _hitung_pembelanjaan,
+    laporan_hutang_piutang,
+)
 
 
 class LaporanDashboardTests(unittest.TestCase):
@@ -145,6 +149,106 @@ class LaporanDashboardTests(unittest.TestCase):
 
         self.assertEqual(result["pendapatan"]["invoice_terbayar"], 1000)
         self.assertEqual(result["harga_pokok_pembelian"]["total"], 35)
+
+    def test_supplier_debt_summary_orders_suppliers_by_outstanding_balance(self):
+        suppliers = [
+            models.Supplier(kode="SUP-A", nama="Supplier A"),
+            models.Supplier(kode="SUP-B", nama="Supplier B"),
+            models.Supplier(kode="SUP-C", nama="Supplier C"),
+        ]
+        self.db.add_all(suppliers)
+        self.db.flush()
+        self.db.add_all([
+            models.HutangSupplier(
+                nomor_hutang="HT-A1", supplier_id=suppliers[0].id,
+                tanggal=self.start_date, jumlah=1000, jumlah_terbayar=0,
+                sisa=1000, status=models.HutangStatus.belum_lunas,
+            ),
+            models.HutangSupplier(
+                nomor_hutang="HT-A2", supplier_id=suppliers[0].id,
+                tanggal=self.start_date, jumlah=500, jumlah_terbayar=0,
+                sisa=500, status=models.HutangStatus.belum_lunas,
+            ),
+            models.HutangSupplier(
+                nomor_hutang="HT-B", supplier_id=suppliers[1].id,
+                tanggal=self.start_date, jumlah=5000, jumlah_terbayar=0,
+                sisa=5000, status=models.HutangStatus.belum_lunas,
+            ),
+            models.HutangSupplier(
+                nomor_hutang="HT-C", supplier_id=suppliers[2].id,
+                tanggal=self.start_date, jumlah=2500, jumlah_terbayar=0,
+                sisa=2500, status=models.HutangStatus.belum_lunas,
+            ),
+        ])
+        self.db.commit()
+
+        result = laporan_hutang_piutang(db=self.db, _=None)
+
+        self.assertEqual(
+            [supplier["nama"] for supplier in result["hutang"]["per_supplier"]],
+            ["Supplier B", "Supplier C", "Supplier A"],
+        )
+
+    def test_supplier_debt_summary_filters_debt_by_selected_period(self):
+        supplier = models.Supplier(kode="SUP-PERIOD", nama="Supplier Periode")
+        dapur = models.Dapur(kode="D-PERIOD", nama="Dapur Periode")
+        self.db.add_all([supplier, dapur])
+        self.db.flush()
+        invoice_in_period = models.Invoice(
+            nomor_invoice="INV-PERIOD-IN",
+            dapur_id=dapur.id,
+            tanggal_invoice=date(2026, 11, 12),
+            total=2000,
+        )
+        invoice_outside_period = models.Invoice(
+            nomor_invoice="INV-PERIOD-OUT",
+            dapur_id=dapur.id,
+            tanggal_invoice=date(2026, 10, 31),
+            total=5000,
+        )
+        self.db.add_all([invoice_in_period, invoice_outside_period])
+        self.db.flush()
+        self.db.add_all([
+            models.HutangSupplier(
+                nomor_hutang="HT-PERIOD-IN", supplier_id=supplier.id,
+                tanggal=date(2026, 11, 12), jumlah=1000, jumlah_terbayar=200,
+                sisa=800, status=models.HutangStatus.sebagian,
+            ),
+            models.HutangSupplier(
+                nomor_hutang="HT-PERIOD-OUT", supplier_id=supplier.id,
+                tanggal=date(2026, 10, 31), jumlah=5000, jumlah_terbayar=0,
+                sisa=5000, status=models.HutangStatus.belum_lunas,
+            ),
+            models.PiutangDapur(
+                invoice_id=invoice_in_period.id, dapur_id=dapur.id,
+                jumlah=1500, jumlah_terbayar=300, sisa=1200,
+                status=models.PiutangStatus.sebagian,
+            ),
+            models.PiutangDapur(
+                invoice_id=invoice_outside_period.id, dapur_id=dapur.id,
+                jumlah=5000, jumlah_terbayar=0, sisa=5000,
+                status=models.PiutangStatus.belum_lunas,
+            ),
+        ])
+        self.db.commit()
+
+        result = laporan_hutang_piutang(
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 11, 30),
+            db=self.db,
+            _=None,
+        )
+
+        self.assertEqual(result["hutang"]["total"], 1000)
+        self.assertEqual(result["hutang"]["terbayar"], 200)
+        self.assertEqual(result["hutang"]["sisa"], 800)
+        self.assertEqual(
+            result["hutang"]["per_supplier"],
+            [{"supplier_id": supplier.id, "nama": "Supplier Periode", "sisa": 800.0}],
+        )
+        self.assertEqual(result["piutang"]["total"], 1500)
+        self.assertEqual(result["piutang"]["sisa"], 1200)
+        self.assertEqual(result["net_position"], 400)
 
 
 if __name__ == "__main__":
