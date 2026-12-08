@@ -2134,17 +2134,32 @@ def cocokkan_mutasi_po(
                 models.TransaksiBelanja.auto_po_id == po_id,
                 models.TransaksiBelanja.supplier_id == supplier_id,
             ).with_for_update().first()
-            if (
-                not transaction
-                or transaction.receipt_confirmed_at is not None
-                or transaction.receipt_status != "pending"
-            ):
+            if not transaction:
                 raise HTTPException(
                     status_code=409,
                     detail=(
-                        f"Transaksi estimasi supplier untuk PO {po.nomor_po} tidak tersedia "
-                        "atau sudah dikonfirmasi. Periksa transaksi BLJ aktual dan status nota "
-                        "PO sebelum mencoba lagi; transaksi yang sudah ada tidak dibuat ulang."
+                        f"Transaksi belanja supplier untuk PO {po.nomor_po} tidak ditemukan. "
+                        "Periksa kembali pencatatan belanja supplier ini."
+                    ),
+                )
+            receipt_status = transaction.receipt_status or (
+                "confirmed" if transaction.receipt_confirmed_at is not None else "pending"
+            )
+            receipt_already_confirmed = receipt_status == "confirmed"
+            if receipt_status not in ("pending", "confirmed"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Nota supplier untuk PO {po.nomor_po} masih berstatus sebagian. "
+                        "Selesaikan atau koreksi nota pada transaksi belanja sebelum mencocokkan mutasi."
+                    ),
+                )
+            if receipt_status == "pending" and transaction.receipt_confirmed_at is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Status nota supplier untuk PO {po.nomor_po} belum konsisten. "
+                        "Periksa transaksi belanja sebelum mencocokkan mutasi."
                     ),
                 )
             debt = db.query(models.HutangSupplier).filter(
@@ -2155,37 +2170,38 @@ def cocokkan_mutasi_po(
                     status_code=409,
                     detail=f"Hutang estimasi supplier untuk PO {po.nomor_po} tidak ditemukan.",
                 )
-            receipt_details = []
-            for detail in transaction.details:
-                for allocation in detail.alokasi:
-                    if allocation.po_id != po_id or not allocation.po_detail_id:
-                        continue
-                    receipt_details.append(schemas.POSupplierReceiptDetail(
-                        po_detail_id=allocation.po_detail_id,
-                        item_id=detail.item_id,
-                        nama_item=detail.nama_item,
-                        satuan=detail.satuan,
-                        qty_diterima=Decimal(str(allocation.qty_alokasi or 0)),
-                        harga_satuan=Decimal(str(allocation.harga_satuan or detail.harga_satuan or 0)),
-                    ))
-            if not receipt_details:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Rincian estimasi untuk PO {po.nomor_po} tidak ditemukan.",
+            if not receipt_already_confirmed:
+                receipt_details = []
+                for detail in transaction.details:
+                    for allocation in detail.alokasi:
+                        if allocation.po_id != po_id or not allocation.po_detail_id:
+                            continue
+                        receipt_details.append(schemas.POSupplierReceiptDetail(
+                            po_detail_id=allocation.po_detail_id,
+                            item_id=detail.item_id,
+                            nama_item=detail.nama_item,
+                            satuan=detail.satuan,
+                            qty_diterima=Decimal(str(allocation.qty_alokasi or 0)),
+                            harga_satuan=Decimal(str(allocation.harga_satuan or detail.harga_satuan or 0)),
+                        ))
+                if not receipt_details:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Rincian estimasi untuk PO {po.nomor_po} tidak ditemukan.",
+                    )
+                receipt_payload = schemas.POSupplierReceiptSubmit(
+                    supplier_id=supplier_id,
+                    tanggal_nota=mutasi.tanggal,
+                    nomor_nota=f"REKON-MUTASI-{mutasi.id}",
+                    details=receipt_details,
                 )
-            receipt_payload = schemas.POSupplierReceiptSubmit(
-                supplier_id=supplier_id,
-                tanggal_nota=mutasi.tanggal,
-                nomor_nota=f"REKON-MUTASI-{mutasi.id}",
-                details=receipt_details,
-            )
-            transaction = record_po_supplier_receipt(
-                db,
-                po,
-                receipt_payload,
-                current_user.id,
-                final=True,
-            )
+                transaction = record_po_supplier_receipt(
+                    db,
+                    po,
+                    receipt_payload,
+                    current_user.id,
+                    final=True,
+                )
             transactions.append(transaction)
 
         debts = [

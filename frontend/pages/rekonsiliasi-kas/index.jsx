@@ -1307,7 +1307,7 @@ export default function RekonsiliasiKasPage() {
                         <div style={{ marginTop: 14, padding: 12, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 8 }}>
                           <strong style={{ fontSize: 13 }}>PO periode ini ({visiblePOCandidates.length})</strong>
                           <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
-                            Tidak ada transaksi aktual yang cukup relevan. Persetujuan akan memakai transaksi estimasi yang sudah dibuat dari PO, mengonfirmasi qty dan harga sesuai PO, lalu mencatat pembayaran mutasi. Pilih PO dari satu supplier saja; jika transfer kurang, sisa hutang tetap terbuka.
+                            Pilih PO dari supplier yang benar. Jika nota belum dicatat, sistem mengonfirmasi transaksi estimasi dari PO; jika sudah dicatat, sistem memakai transaksi aktual yang ada. Pembayaran mutasi dicatat ke hutang supplier, dan sisanya tetap terbuka bila transfer kurang.
                           </div>
                           {mutasi.kombinasi_po_nominal_pas?.length > 0 && (
                             <div style={{ marginBottom: 8, padding: 8, background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 6 }}>
@@ -1384,7 +1384,7 @@ export default function RekonsiliasiKasPage() {
                             disabled={!selectedPOIds.length}
                             onClick={() => handleMatchPO(mutasi.id)}
                           >
-                            Setujui & buat transaksi aktual
+                            Cocokkan PO & catat pembayaran
                           </button>
                         </div>
                       )}

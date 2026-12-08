@@ -803,6 +803,30 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(self.db.query(models.MutasiKasPO).count(), 1)
         self.assertEqual(self.db.query(models.PembayaranHutang).count(), 1)
 
+    def test_po_match_reuses_existing_confirmed_purchase_transaction(self):
+        po, supplier = self._po("Supplier Aqua")
+        transaction, debt = self._po_estimate(po, supplier)
+        transaction.receipt_status = "confirmed"
+        transaction.receipt_confirmed_at = datetime(2026, 11, 8, 10, 0)
+        transaction.receipt_finalized_at = datetime(2026, 11, 8, 10, 0)
+        mutasi = self._mutasi(25000)
+        self.db.commit()
+
+        result = cocokkan_mutasi_po(
+            mutasi.id,
+            {"pos": [{"po_id": po.id, "supplier_id": supplier.id}]},
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.assertEqual(result["transaksi_dikonfirmasi"][0]["id"], transaction.id)
+        self.db.refresh(debt)
+        self.assertEqual(debt.jumlah_terbayar, Decimal("25000.00"))
+        self.assertEqual(debt.sisa, Decimal("35000.00"))
+        self.assertEqual(self.db.query(models.POSupplierReceipt).count(), 0)
+        self.assertEqual(self.db.query(models.MutasiKasPO).count(), 1)
+        self.assertEqual(self.db.query(models.MutasiKasTransaksi).count(), 1)
+
     def test_po_match_records_partial_payment_and_keeps_remaining_debt(self):
         po, supplier = self._po("Supplier Aqua")
         transaction, debt = self._po_estimate(po, supplier)
