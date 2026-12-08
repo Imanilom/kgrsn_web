@@ -530,6 +530,9 @@ def _rank_po_candidates(
                     candidate["supplier_nama"], mutasi.deskripsi
                 ),
             )
+            supplier_matches = bool(matching_aliases) or candidate["kemiripan_supplier"] >= 65
+            if not supplier_matches:
+                continue
             candidate["selisih_nominal"] = round(
                 candidate["total_estimasi"] - float(mutasi.jumlah), 2
             )
@@ -561,7 +564,12 @@ def _transaction_in_payment_window(
     mutasi: models.MutasiKas,
     transaksi: models.TransaksiBelanja,
 ) -> bool:
-    return mutasi.tanggal - timedelta(days=9) <= transaksi.tanggal_belanja < mutasi.tanggal
+    period_start, period_end = _week_range(mutasi.tanggal)
+    return (
+        period_start <= transaksi.tanggal_belanja <= mutasi.tanggal
+        and transaksi.tanggal_belanja <= period_end
+        and transaksi.tanggal_belanja < mutasi.tanggal
+    )
 
 
 def _reference_found(reference: list[str], description_tokens: list[str]) -> bool:
@@ -1671,8 +1679,9 @@ def list_mutasi(
     ]
     candidate_transaction_ids = set()
     if candidate_mutasis:
-        candidate_start = min(mutasi.tanggal for mutasi in candidate_mutasis) - timedelta(days=9)
-        candidate_end = max(mutasi.tanggal for mutasi in candidate_mutasis)
+        candidate_periods = [_week_range(mutasi.tanggal) for mutasi in candidate_mutasis]
+        candidate_start = min(start for start, _ in candidate_periods)
+        candidate_end = max(end for _, end in candidate_periods)
         candidate_transaction_ids = {
             transaction_id
             for (transaction_id,) in db.query(models.TransaksiBelanja.id).filter(
@@ -1787,13 +1796,13 @@ def list_mutasi(
             and not linked_transactions.get(mutasi.id)
         ):
             window_transactions = []
-            for days_before in range(1, 10):
-                window_transactions.extend(
-                    transactions_by_date.get(
-                        mutasi.tanggal - timedelta(days=days_before),
-                        (),
-                    )
-                )
+            period_start, period_end = _week_range(mutasi.tanggal)
+            for transaction_date in sorted(
+                date
+                for date in transactions_by_date
+                if period_start <= date <= min(mutasi.tanggal, period_end)
+            ):
+                window_transactions.extend(transactions_by_date[transaction_date])
             candidates = _rank_candidates(
                 mutasi,
                 window_transactions,
@@ -1981,9 +1990,11 @@ def list_unmatched_transactions(
 ):
     if tanggal_selesai < tanggal_mulai:
         raise HTTPException(status_code=422, detail="Rentang tanggal tidak valid.")
+    period_start = tanggal_mulai
+    period_end = tanggal_selesai
     transactions = db.query(models.TransaksiBelanja).filter(
-        models.TransaksiBelanja.tanggal_belanja >= tanggal_mulai - timedelta(days=9),
-        models.TransaksiBelanja.tanggal_belanja < tanggal_selesai + timedelta(days=1),
+        models.TransaksiBelanja.tanggal_belanja >= period_start,
+        models.TransaksiBelanja.tanggal_belanja <= period_end,
         or_(
             models.TransaksiBelanja.auto_po_id.is_(None),
             models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
@@ -2421,7 +2432,7 @@ def cocokkan_mutasi(
         if not _transaction_in_payment_window(mutasi, transaksi):
             raise HTTPException(
                 status_code=400,
-                detail="Tanggal belanja harus berada dalam 9 hari sebelum tanggal pembayaran.",
+                detail="Tanggal belanja harus berada dalam periode Minggu–Sabtu yang sama dengan tanggal pembayaran.",
             )
 
     if not allocations:

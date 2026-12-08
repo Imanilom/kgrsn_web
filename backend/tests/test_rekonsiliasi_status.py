@@ -258,8 +258,8 @@ class RekonsiliasiStatusTests(unittest.TestCase):
     def test_payment_window_excludes_same_day_and_future_purchases(self):
         mutasi = _mutasi()
         mutasi.tanggal = date(2026, 11, 7)
-        boundary = SimpleNamespace(tanggal_belanja=date(2026, 10, 29))
-        older = SimpleNamespace(tanggal_belanja=date(2026, 10, 28))
+        boundary = SimpleNamespace(tanggal_belanja=date(2026, 11, 1))
+        older = SimpleNamespace(tanggal_belanja=date(2026, 10, 31))
         same_day = SimpleNamespace(tanggal_belanja=date(2026, 11, 7))
         future = SimpleNamespace(tanggal_belanja=date(2026, 11, 8))
 

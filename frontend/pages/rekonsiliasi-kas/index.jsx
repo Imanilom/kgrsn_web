@@ -637,7 +637,7 @@ export default function RekonsiliasiKasPage() {
       <div className="page-header">
         <div>
           <h1 className="page-title">🏦 Cocokkan Mutasi Kas</h1>
-          <p className="page-subtitle">Cocokkan debit dengan satu atau beberapa transaksi belanja dari 9 hari sebelum pembayaran; transaksi dapat dibayar melalui beberapa transfer.</p>
+          <p className="page-subtitle">Cocokkan debit dengan satu atau beberapa transaksi belanja pada periode Minggu–Sabtu yang sama; cocokkan berdasarkan tanggal, nama supplier, dan nominal.</p>
         </div>
       </div>
 
@@ -687,7 +687,7 @@ export default function RekonsiliasiKasPage() {
           {uploading && <span style={{ fontSize: 13, color: "var(--color-muted)" }}>Mengimpor dan membaca seluruh sheet...</span>}
         </div>
         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 8 }}>
-          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat belanja dibatasi ke tanggal 9 hari sebelum pembayaran dan harus bertanggal lebih awal. Pencocokan otomatis tetap memakai nominal yang sama; pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
+          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat dicari pada periode Minggu–Sabtu yang sama dan harus bertanggal tidak setelah pembayaran. Pencocokan otomatis memakai tanggal, nama supplier/alias, serta nominal yang sama. Pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
         </div>
       </div>
 

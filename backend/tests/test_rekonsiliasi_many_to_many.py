@@ -171,9 +171,9 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(transaction_queries, [])
 
-    def test_candidate_ranking_only_receives_transactions_in_nine_day_window(self):
+    def test_candidate_ranking_only_receives_transactions_in_sunday_saturday_period(self):
         earliest = self._transaction(
-            "TRX-EARLIEST", "Supplier A", 1000, date(2026, 10, 31)
+            "TRX-EARLIEST", "Supplier A", 1000, date(2026, 11, 8)
         )
         self._transaction("TRX-TOO_OLD", "Supplier A", 1000, date(2026, 10, 30))
         latest = self._transaction(
@@ -554,9 +554,9 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual([candidate["id"] for candidate in candidates], [matching.id])
         self.assertEqual(candidates[0]["selisih_nominal"], 250)
 
-    def test_candidate_search_only_includes_purchases_in_nine_days_before_payment(self):
+    def test_candidate_search_only_includes_purchases_in_sunday_saturday_period(self):
         in_window = self._transaction(
-            "TRX-IN", "Supplier Dicari", 1250, date(2026, 10, 29)
+            "TRX-IN", "Supplier Dicari", 1250, date(2026, 11, 6)
         )
         self._transaction("TRX-OLD", "Supplier Dicari", 1000, date(2026, 10, 1))
         self._transaction("TRX-SAME-DAY", "Supplier Dicari", 1000, date(2026, 11, 7))
@@ -850,7 +850,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             "TRX-OPEN",
             "Supplier A",
             30000,
-            date(2026, 11, 7),
+            date(2026, 11, 9),
         )
         paid_transaction = self._transaction(
             "TRX-PAID",
