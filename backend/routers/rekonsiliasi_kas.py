@@ -495,6 +495,7 @@ def _rank_po_candidates(
     supplier_data_by_po=None,
     supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
     require_supplier_match: bool = True,
+    limit: int | None = 30,
 ) -> list[dict]:
     candidates = []
     recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
@@ -547,7 +548,7 @@ def _rank_po_candidates(
         item["tanggal_po"],
         item["nomor_po"],
     ))
-    return candidates[:30]
+    return candidates if limit is None else candidates[:limit]
 
 
 def _match_tokens(value: str) -> list[str]:
@@ -2404,6 +2405,7 @@ def cari_kandidat_po(
         db,
         supplier_aliases=_supplier_aliases_by_name(db),
         require_supplier_match=False,
+        limit=None,
     )
     query_tokens = set(_match_tokens(query))
     filtered = []

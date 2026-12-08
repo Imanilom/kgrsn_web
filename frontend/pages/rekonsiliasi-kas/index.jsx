@@ -256,31 +256,56 @@ export default function RekonsiliasiKasPage() {
       const query = value.trim();
       if (!query) return;
       timers.push(setTimeout(() => {
-        Promise.all([
+        Promise.allSettled([
           rekonsiliasiKasApi.candidates(mutasiId, query),
           rekonsiliasiKasApi.poCandidates(mutasiId, query),
           rekonsiliasiKasApi.invoiceCandidates(mutasiId, query),
         ])
-          .then(([transactionResponse, poResponse, invoiceResponse]) => {
+          .then(([transactionResult, poResult, invoiceResult]) => {
             if (active) {
+              const transactionItems = transactionResult.status === "fulfilled"
+                ? transactionResult.value.data
+                : [];
+              const poItems = poResult.status === "fulfilled"
+                ? poResult.value.data
+                : [];
+              const invoiceItems = invoiceResult.status === "fulfilled"
+                ? invoiceResult.value.data
+                : [];
               setSearchedCandidates(previous => ({
                 ...previous,
                 [mutasiId]: {
                   query,
-                  items: transactionResponse.data,
-                  poItems: poResponse.data,
-                  invoiceItems: invoiceResponse.data,
+                  items: transactionItems,
+                  poItems,
+                  invoiceItems,
                   allItems: [...new Map([
                     ...(previous[mutasiId]?.allItems || []),
-                    ...transactionResponse.data,
+                    ...transactionItems,
                   ].map(item => [item.id, item])).values()],
+                  allPOItems: [...new Map([
+                    ...(previous[mutasiId]?.allPOItems || []),
+                    ...poItems,
+                  ].map(item => [`${item.po_id}:${item.supplier_id}`, item])).values()],
+                  allInvoiceItems: [...new Map([
+                    ...(previous[mutasiId]?.allInvoiceItems || []),
+                    ...invoiceItems,
+                  ].map(item => [`${item.invoice_id}:${item.supplier_id}`, item])).values()],
                 },
               }));
+              const failures = [
+                ["transaksi belanja", transactionResult],
+                ["PO", poResult],
+                ["invoice", invoiceResult],
+              ].filter(([, result]) => result.status === "rejected");
+              if (failures.length) {
+                const detail = failures.map(([source, result]) => (
+                  result.reason?.response?.data?.detail || `gagal mencari ${source}`
+                ));
+                setError(detail.join("; "));
+              }
             }
           })
-          .catch(e => {
-            if (active) setError(e.response?.data?.detail || "Gagal mencari transaksi belanja.");
-          });
       }, 250));
     });
     return () => {
@@ -602,7 +627,7 @@ export default function RekonsiliasiKasPage() {
     const candidates = searchedCandidates[mutasiId]?.poItems
       ? [...new Map([
         ...(mutasi?.po_kandidat || []),
-        ...searchedCandidates[mutasiId].poItems,
+        ...(searchedCandidates[mutasiId].allPOItems || []),
       ].map(item => [`${item.po_id}:${item.supplier_id}`, item])).values()]
       : (mutasi?.po_kandidat || []);
     const selectedIds = selectedPOs[mutasiId] || [];
@@ -634,7 +659,7 @@ export default function RekonsiliasiKasPage() {
   };
 
   const handleMatchInvoice = async (mutasiId) => {
-    const invoices = (searchedCandidates[mutasiId]?.invoiceItems || []);
+    const invoices = (searchedCandidates[mutasiId]?.allInvoiceItems || []);
     const selectedIds = selectedInvoices[mutasiId] || [];
     const selections = invoices
       .filter(item => selectedIds.includes(`${item.invoice_id}:${item.supplier_id}`))
@@ -1024,7 +1049,6 @@ export default function RekonsiliasiKasPage() {
               || item.kemiripan_item >= 70
               || item.kemiripan_lokasi_po >= 85
             );
-            const hasCandidates = hasRelevantTransaction || poCandidates.length > 0;
             const selectedIds = selected[mutasi.id] || [];
             const selectedPOIds = selectedPOs[mutasi.id] || [];
             const search = (candidateSearch[mutasi.id] || "").trim();
@@ -1040,6 +1064,11 @@ export default function RekonsiliasiKasPage() {
             const visibleInvoiceCandidates = search && searchResult?.query === search
               ? (searchResult.invoiceItems || [])
               : [];
+            const hasCandidates = hasRelevantTransaction
+              || poCandidates.length > 0
+              || visibleCandidates.length > 0
+              || visiblePOCandidates.length > 0
+              || visibleInvoiceCandidates.length > 0;
             const selectedPOSupplierIds = [...new Set(
               visiblePOCandidates
                 .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
@@ -1174,11 +1203,11 @@ export default function RekonsiliasiKasPage() {
                           })}
                         </div>
                       )}
-                      <label className="form-label">Cari dan pilih transaksi belanja (bisa lebih dari satu)</label>
+                      <label className="form-label">Cari supplier untuk mencocokkan 3 sumber</label>
                       <input
                         className="form-control"
                         type="search"
-                        placeholder="Cari nomor transaksi atau supplier..."
+                        placeholder="Nama supplier, nomor BLJ, PO, atau invoice..."
                         value={candidateSearch[mutasi.id] || ""}
                         onChange={e => setCandidateSearch(p => ({ ...p, [mutasi.id]: e.target.value }))}
                         style={{ marginBottom: 8 }}
@@ -1274,9 +1303,9 @@ export default function RekonsiliasiKasPage() {
                       {!hasRelevantTransaction && !search && (
                         <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 5 }}>Belum ada transaksi dengan kecocokan kuat. Periksa referensi PO minggu ini atau cari transaksi berdasarkan supplier, nomor, maupun item.</div>
                       )}
-                      {visiblePOCandidates.length > 0 && (
+                      {(visiblePOCandidates.length > 0 || (search && searchResult?.query === search)) && (
                         <div style={{ marginTop: 14, padding: 12, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 8 }}>
-                          <strong style={{ fontSize: 13 }}>PO minggu ini per supplier</strong>
+                          <strong style={{ fontSize: 13 }}>PO periode ini ({visiblePOCandidates.length})</strong>
                           <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
                             Tidak ada transaksi aktual yang cukup relevan. Persetujuan akan memakai transaksi estimasi yang sudah dibuat dari PO, mengonfirmasi qty dan harga sesuai PO, lalu mencatat pembayaran mutasi. Pilih PO dari satu supplier saja; jika transfer kurang, sisa hutang tetap terbuka.
                           </div>
@@ -1334,6 +1363,11 @@ export default function RekonsiliasiKasPage() {
                                 </label>
                               );
                             })}
+                            {!visiblePOCandidates.length && (
+                              <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>
+                                Tidak ditemukan PO untuk supplier atau kata kunci ini pada periode terpilih.
+                              </div>
+                            )}
                           </div>
                           {selectedPOIds.length > 0 && (
                             <div style={{ fontSize: 12, marginTop: 8, color: "var(--color-muted)" }}>
@@ -1354,9 +1388,9 @@ export default function RekonsiliasiKasPage() {
                           </button>
                         </div>
                       )}
-                      {visibleInvoiceCandidates.length > 0 && (
+                      {(visibleInvoiceCandidates.length > 0 || (search && searchResult?.query === search)) && (
                         <div style={{ marginTop: 14, padding: 12, background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 8 }}>
-                          <strong style={{ fontSize: 13 }}>Invoice periode ini</strong>
+                          <strong style={{ fontSize: 13 }}>Invoice periode ini ({visibleInvoiceCandidates.length})</strong>
                           <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
                             Kandidat pencocokan invoice berdasarkan nomor invoice, supplier, item, tanggal, dan nominal.
                           </div>
@@ -1387,6 +1421,11 @@ export default function RekonsiliasiKasPage() {
                                 </label>
                               );
                             })}
+                            {!visibleInvoiceCandidates.length && (
+                              <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>
+                                Tidak ditemukan invoice untuk supplier atau kata kunci ini pada periode terpilih.
+                              </div>
+                            )}
                           </div>
                           <button
                             className="btn btn-primary btn-sm"

@@ -29,6 +29,8 @@ from routers.rekonsiliasi_kas import (
     _normalize_supplier_alias,
     _transaction_balance_map,
     _update_existing_mutasi_description,
+    cari_kandidat_invoice,
+    cari_kandidat_po,
     cari_kandidat_transaksi,
     classify_non_purchase,
     cocokkan_mutasi,
@@ -573,6 +575,113 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         )
 
         self.assertEqual([candidate["id"] for candidate in candidates], [in_window.id])
+
+    def test_po_search_finds_entered_supplier_beyond_default_candidate_limit(self):
+        dapur = models.Dapur(kode="D-PO-SEARCH", nama="Dapur Pencarian")
+        self.db.add(dapur)
+        self.db.flush()
+        for index in range(31):
+            supplier = models.Supplier(
+                kode=f"S-PO-SEARCH-{index}",
+                nama="Sri Yatun" if index == 0 else f"Supplier {index:02d}",
+            )
+            self.db.add(supplier)
+            self.db.flush()
+            po = models.PurchaseOrder(
+                nomor_po=f"PO-SEARCH-{index}",
+                dapur_id=dapur.id,
+                tanggal_po=date(2026, 11, 4),
+                status=models.POStatus.approved,
+            )
+            self.db.add(po)
+            self.db.flush()
+            self.db.add(models.PODetail(
+                po_id=po.id,
+                supplier_id=supplier.id,
+                nama_item_raw="Bumbu",
+                qty=Decimal("1"),
+                satuan="kg",
+                harga_satuan=Decimal("1000"),
+            ))
+        target_supplier = models.Supplier(
+            kode="S-PO-SEARCH-TARGET",
+            nama="H Zaenal",
+        )
+        self.db.add(target_supplier)
+        self.db.flush()
+        target_po = models.PurchaseOrder(
+            nomor_po="PO-SEARCH-TARGET",
+            dapur_id=dapur.id,
+            tanggal_po=date(2026, 11, 4),
+            status=models.POStatus.approved,
+        )
+        self.db.add(target_po)
+        self.db.flush()
+        self.db.add(models.PODetail(
+            po_id=target_po.id,
+            supplier_id=target_supplier.id,
+            nama_item_raw="Bumbu",
+            qty=Decimal("1"),
+            satuan="kg",
+            harga_satuan=Decimal("1000"),
+        ))
+        mutasi = self._mutasi(1000)
+        mutasi.tanggal = date(2026, 11, 6)
+        mutasi.deskripsi = "Transfer Sri Yatun"
+        self.db.commit()
+
+        candidates = cari_kandidat_po(
+            mutasi.id,
+            "H Zaenal",
+            self.db,
+            object(),
+        )
+
+        self.assertEqual(
+            [(candidate["po_id"], candidate["supplier_nama"]) for candidate in candidates],
+            [(target_po.id, "H Zaenal")],
+        )
+
+    def test_invoice_search_returns_selected_supplier_in_same_week(self):
+        po, supplier = self._po(
+            "H Zaenal",
+            purchase_date=date(2026, 11, 4),
+        )
+        invoice = models.Invoice(
+            nomor_invoice="INV-TEST-SUPPLIER",
+            po_id=po.id,
+            tanggal_invoice=date(2026, 11, 5),
+            subtotal=Decimal("2500"),
+            total=Decimal("2500"),
+            status=models.InvoiceStatus.unpaid,
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            po_detail_id=po.details[0].id,
+            supplier_id=supplier.id,
+            nama_item="Galon Aqua",
+            qty=Decimal("1"),
+            harga_beli=Decimal("2500"),
+            subtotal=Decimal("2500"),
+        ))
+        mutasi = self._mutasi(2500)
+        mutasi.tanggal = date(2026, 11, 6)
+        self.db.commit()
+
+        candidates = cari_kandidat_invoice(
+            mutasi.id,
+            "H Zaenal",
+            self.db,
+            object(),
+        )
+
+        self.assertEqual(
+            [(candidate["invoice_id"], candidate["supplier_nama"]) for candidate in candidates],
+            [(invoice.id, "H Zaenal")],
+        )
 
     def test_manual_match_rejects_purchase_outside_nine_day_window(self):
         too_old = self._transaction(
