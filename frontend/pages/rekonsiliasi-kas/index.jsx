@@ -47,6 +47,7 @@ export default function RekonsiliasiKasPage() {
   const [selected, setSelected] = useState({});
   const [selectedAllocations, setSelectedAllocations] = useState({});
   const [selectedPOs, setSelectedPOs] = useState({});
+  const [selectedInvoices, setSelectedInvoices] = useState({});
   const [candidateSearch, setCandidateSearch] = useState({});
   const [searchedCandidates, setSearchedCandidates] = useState({});
   const period = useMemo(() => getSundaySaturdayRange(weekDate), [weekDate]);
@@ -113,6 +114,13 @@ export default function RekonsiliasiKasPage() {
       setSelectedPOs(Object.fromEntries(
         response.data
           .filter(item => !item.transaksi_belanja && item.po_kandidat?.length)
+          .map(item => [item.id, []])
+      ));
+      setSelectedInvoices(Object.fromEntries(
+        response.data.map(item => [item.id, []])
+      ));
+      setSelectedInvoices(Object.fromEntries(
+        response.data
           .map(item => [item.id, []])
       ));
       setUnmatchedLoading(true);
@@ -251,8 +259,9 @@ export default function RekonsiliasiKasPage() {
         Promise.all([
           rekonsiliasiKasApi.candidates(mutasiId, query),
           rekonsiliasiKasApi.poCandidates(mutasiId, query),
+          rekonsiliasiKasApi.invoiceCandidates(mutasiId, query),
         ])
-          .then(([transactionResponse, poResponse]) => {
+          .then(([transactionResponse, poResponse, invoiceResponse]) => {
             if (active) {
               setSearchedCandidates(previous => ({
                 ...previous,
@@ -260,6 +269,7 @@ export default function RekonsiliasiKasPage() {
                   query,
                   items: transactionResponse.data,
                   poItems: poResponse.data,
+                  invoiceItems: invoiceResponse.data,
                   allItems: [...new Map([
                     ...(previous[mutasiId]?.allItems || []),
                     ...transactionResponse.data,
@@ -620,6 +630,34 @@ export default function RekonsiliasiKasPage() {
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mencocokkan mutasi dengan PO.");
+    }
+  };
+
+  const handleMatchInvoice = async (mutasiId) => {
+    const invoices = (searchedCandidates[mutasiId]?.invoiceItems || []);
+    const selectedIds = selectedInvoices[mutasiId] || [];
+    const selections = invoices
+      .filter(item => selectedIds.includes(`${item.invoice_id}:${item.supplier_id}`))
+      .map(item => ({ invoice_id: item.invoice_id, supplier_id: item.supplier_id }));
+    if (!selections.length) {
+      setError("Pilih setidaknya satu invoice.");
+      return;
+    }
+    if (new Set(selections.map(item => item.supplier_id)).size !== 1) {
+      setError("Satu transfer hanya dapat dicocokkan untuk satu supplier.");
+      return;
+    }
+    if (!confirm(
+      "Cocokkan mutasi ini dengan invoice terpilih? Pembayaran akan dicatat ke hutang supplier terkait."
+    )) return;
+    setError("");
+    setMessage("");
+    try {
+      const response = await rekonsiliasiKasApi.matchInvoice(mutasiId, selections);
+      setMessage(`Invoice dicocokkan; pembayaran ${formatRupiah(response.data.jumlah_dibayar)} dicatat.`);
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mencocokkan mutasi dengan invoice.");
     }
   };
 
@@ -999,6 +1037,9 @@ export default function RekonsiliasiKasPage() {
             const visiblePOCandidates = search && searchResult?.query === search
               ? (searchResult.poItems || [])
               : poCandidates;
+            const visibleInvoiceCandidates = search && searchResult?.query === search
+              ? (searchResult.invoiceItems || [])
+              : [];
             const selectedPOSupplierIds = [...new Set(
               visiblePOCandidates
                 .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
@@ -1310,6 +1351,50 @@ export default function RekonsiliasiKasPage() {
                             onClick={() => handleMatchPO(mutasi.id)}
                           >
                             Setujui & buat transaksi aktual
+                          </button>
+                        </div>
+                      )}
+                      {visibleInvoiceCandidates.length > 0 && (
+                        <div style={{ marginTop: 14, padding: 12, background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 8 }}>
+                          <strong style={{ fontSize: 13 }}>Invoice periode ini</strong>
+                          <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
+                            Kandidat pencocokan invoice berdasarkan nomor invoice, supplier, item, tanggal, dan nominal.
+                          </div>
+                          <div style={{ maxHeight: 260, overflowY: "auto" }}>
+                            {visibleInvoiceCandidates.map(invoice => {
+                              const key = `${invoice.invoice_id}:${invoice.supplier_id}`;
+                              return (
+                                <label key={key} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "8px 0", borderTop: "1px solid #dbeafe", cursor: "pointer", fontSize: 12 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={(selectedInvoices[mutasi.id] || []).includes(key)}
+                                    onChange={event => setSelectedInvoices(previous => ({
+                                      ...previous,
+                                      [mutasi.id]: event.target.checked
+                                        ? [...(previous[mutasi.id] || []), key]
+                                        : (previous[mutasi.id] || []).filter(id => id !== key),
+                                    }))}
+                                  />
+                                  <span>
+                                    <strong>{invoice.supplier_nama}</strong> • {invoice.nomor_invoice} • {formatDate(invoice.tanggal_invoice)} • {invoice.dapur || "-"}
+                                    <div style={{ color: "var(--color-muted)", marginTop: 2 }}>
+                                      {invoice.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
+                                    </div>
+                                    <div style={{ fontWeight: 700, marginTop: 2 }}>
+                                      Invoice {formatRupiah(invoice.total)} • {formatSelisihTransfer(mutasi.jumlah, invoice.total)}
+                                    </div>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <button
+                            className="btn btn-primary btn-sm"
+                            style={{ marginTop: 8 }}
+                            disabled={!(selectedInvoices[mutasi.id] || []).length}
+                            onClick={() => handleMatchInvoice(mutasi.id)}
+                          >
+                            Cocokkan invoice & catat pembayaran
                           </button>
                         </div>
                       )}

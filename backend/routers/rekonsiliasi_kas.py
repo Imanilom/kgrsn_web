@@ -2424,6 +2424,318 @@ def cari_kandidat_po(
     return filtered[:50]
 
 
+@router.get("/{mutasi_id}/invoice-candidates")
+def cari_kandidat_invoice(
+    mutasi_id: int,
+    q: str,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    if mutasi.jenis != "debit":
+        raise HTTPException(status_code=400, detail="Arus kas masuk tidak memiliki kandidat invoice.")
+
+    query = q.strip().casefold()
+    if not query:
+        return []
+
+    period_start, period_end = _week_range(mutasi.tanggal)
+    invoices = db.query(models.Invoice).options(
+        joinedload(models.Invoice.dapur),
+        joinedload(models.Invoice.po),
+        selectinload(models.Invoice.details).joinedload(models.InvoiceDetail.supplier),
+        selectinload(models.Invoice.details).joinedload(models.InvoiceDetail.po_detail),
+    ).filter(
+        models.Invoice.tanggal_invoice >= period_start,
+        models.Invoice.tanggal_invoice <= period_end,
+        models.Invoice.status != models.InvoiceStatus.cancelled,
+        models.Invoice.is_draft == False,
+    ).all()
+
+    query_tokens = set(_match_tokens(query))
+    results = []
+    for invoice in invoices:
+        supplier_totals = {}
+        po_ids = set()
+        items = []
+        for detail in invoice.details:
+            supplier = detail.supplier
+            if supplier is None and detail.po_detail is not None:
+                supplier = detail.po_detail.supplier
+            if supplier is None:
+                continue
+            subtotal = Decimal(str(detail.subtotal or 0))
+            supplier_totals.setdefault(supplier.id, {
+                "supplier": supplier,
+                "total": Decimal(0),
+                "items": [],
+            })
+            supplier_totals[supplier.id]["total"] += subtotal
+            supplier_totals[supplier.id]["items"].append({
+                "nama_item": detail.nama_item,
+                "qty": float(detail.qty or 0),
+                "satuan": detail.satuan,
+                "subtotal": float(subtotal),
+            })
+            if detail.po_detail is not None:
+                po_ids.add(detail.po_detail.po_id)
+            items.append(detail.nama_item)
+        if invoice.po_id:
+            po_ids.add(invoice.po_id)
+
+        for supplier_id, data in supplier_totals.items():
+            supplier = data["supplier"]
+            searchable = " ".join([
+                invoice.nomor_invoice,
+                supplier.nama,
+                invoice.dapur.nama if invoice.dapur else "",
+                " ".join(items),
+            ]).casefold()
+            searchable_tokens = set(_match_tokens(searchable))
+            if (
+                query not in searchable
+                and not (
+                    query_tokens
+                    and query_tokens.issubset(searchable_tokens)
+                )
+            ):
+                continue
+            matching_aliases = [
+                alias for alias in _supplier_aliases_by_name(db).get(
+                    _extract_recipient_alias(mutasi.deskripsi),
+                    [],
+                )
+                if alias.supplier_id == supplier_id
+            ]
+            supplier_similarity = max(
+                100 if matching_aliases else 0,
+                _text_similarity(supplier.nama, mutasi.deskripsi),
+            )
+            results.append({
+                "invoice_id": invoice.id,
+                "nomor_invoice": invoice.nomor_invoice,
+                "tanggal_invoice": invoice.tanggal_invoice.isoformat(),
+                "supplier_id": supplier_id,
+                "supplier_nama": supplier.nama,
+                "dapur": invoice.dapur.nama if invoice.dapur else "",
+                "po_ids": sorted(po_ids),
+                "total": float(data["total"]),
+                "selisih_nominal": round(float(data["total"]) - float(mutasi.jumlah), 2),
+                "penerima_cocok": bool(matching_aliases),
+                "kemiripan_supplier": supplier_similarity,
+                "items": data["items"],
+            })
+
+    results.sort(key=lambda item: (
+        -item["penerima_cocok"],
+        -item["kemiripan_supplier"],
+        abs(item["selisih_nominal"]),
+        item["tanggal_invoice"],
+        item["nomor_invoice"],
+    ))
+    return results[:50]
+
+
+@router.post("/{mutasi_id}/match-invoice")
+def cocokkan_mutasi_invoice(
+    mutasi_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    raw_invoices = payload.get("invoices")
+    if not isinstance(raw_invoices, list) or not raw_invoices:
+        raise HTTPException(status_code=422, detail="Pilih setidaknya satu invoice.")
+
+    selections = []
+    try:
+        for item in raw_invoices:
+            selection = (int(item["invoice_id"]), int(item["supplier_id"]))
+            if selection not in selections:
+                selections.append(selection)
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Pilihan invoice atau supplier tidak valid.") from None
+    if len({supplier_id for _, supplier_id in selections}) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Satu transfer hanya dapat dicocokkan untuk satu supplier.",
+        )
+
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    if mutasi.jenis != "debit":
+        raise HTTPException(status_code=400, detail="Arus kas masuk tidak dicocokkan dengan invoice.")
+
+    week_start, week_end = _week_range(mutasi.tanggal)
+    debts = []
+    linked_pos = []
+    linked_transactions = []
+    for invoice_id, supplier_id in selections:
+        invoice = db.query(models.Invoice).options(
+            selectinload(models.Invoice.details).joinedload(models.InvoiceDetail.po_detail),
+        ).filter(
+            models.Invoice.id == invoice_id,
+            models.Invoice.tanggal_invoice >= week_start,
+            models.Invoice.tanggal_invoice <= week_end,
+            models.Invoice.status != models.InvoiceStatus.cancelled,
+            models.Invoice.is_draft == False,
+        ).with_for_update().first()
+        if not invoice:
+            raise HTTPException(
+                status_code=400,
+                detail="Invoice harus berada dalam periode Minggu–Sabtu yang sama.",
+            )
+
+        po_ids = {invoice.po_id} if invoice.po_id else set()
+        po_ids.update(
+            detail.po_detail.po_id
+            for detail in invoice.details
+            if detail.po_detail is not None
+        )
+        matched_supplier = any(
+            detail.supplier_id == supplier_id
+            or (
+                detail.po_detail is not None
+                and detail.po_detail.supplier_id == supplier_id
+            )
+            for detail in invoice.details
+        )
+        if not matched_supplier:
+            raise HTTPException(
+                status_code=400,
+                detail="Supplier tidak terdaftar pada invoice yang dipilih.",
+            )
+
+        for po_id in sorted(po_id for po_id in po_ids if po_id is not None):
+            debt = db.query(models.HutangSupplier).filter(
+                models.HutangSupplier.supplier_id == supplier_id,
+                models.HutangSupplier.po_id == po_id,
+            ).with_for_update().first()
+            if debt is None:
+                continue
+            debts.append(debt)
+            linked_pos.append((po_id, supplier_id))
+            transaction = db.query(models.TransaksiBelanja).filter(
+                models.TransaksiBelanja.hutang_id == debt.id
+            ).first()
+            if transaction:
+                linked_transactions.append(transaction)
+
+    debts = list({debt.id: debt for debt in debts}.values())
+    if not debts:
+        raise HTTPException(
+            status_code=409,
+            detail="Hutang supplier untuk invoice yang dipilih tidak ditemukan.",
+        )
+
+    outstanding = sum(
+        (max(Decimal(str(debt.sisa or 0)), Decimal(0)) for debt in debts),
+        Decimal(0),
+    )
+    transfer_amount = Decimal(str(mutasi.jumlah))
+    if transfer_amount <= 0 or transfer_amount > outstanding:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nominal transfer harus positif dan tidak boleh melebihi sisa hutang "
+                f"invoice terpilih ({outstanding})."
+            ),
+        )
+
+    remaining = transfer_amount
+    allocations = {}
+    for debt in debts:
+        payment_amount = min(
+            remaining,
+            max(Decimal(str(debt.sisa or 0)), Decimal(0)),
+        )
+        if payment_amount <= 0:
+            continue
+        db.add(models.PembayaranHutang(
+            hutang_id=debt.id,
+            tanggal_bayar=mutasi.tanggal,
+            jumlah_bayar=payment_amount,
+            metode="transfer",
+            referensi=f"Mutasi kas #{mutasi.id}",
+            catatan="Pembayaran dicatat melalui pencocokan invoice.",
+            created_by=current_user.id,
+        ))
+        debt.jumlah_terbayar = Decimal(str(debt.jumlah_terbayar or 0)) + payment_amount
+        debt.sisa = Decimal(str(debt.jumlah or 0)) - debt.jumlah_terbayar
+        debt.status = (
+            models.HutangStatus.lunas if debt.sisa == 0
+            else models.HutangStatus.sebagian
+        )
+        remaining -= payment_amount
+        for transaction in linked_transactions:
+            if transaction.hutang_id == debt.id:
+                allocations[transaction.id] = payment_amount
+                transaction.status = (
+                    models.BelanjaStatus.lunas if debt.sisa == 0
+                    else models.BelanjaStatus.sebagian
+                )
+
+    unique_pos = list(dict.fromkeys(linked_pos))
+    db.add_all([
+        models.MutasiKasPO(
+            mutasi_kas_id=mutasi.id,
+            po_id=po_id,
+            supplier_id=supplier_id,
+        )
+        for po_id, supplier_id in unique_pos
+    ])
+    db.add_all([
+        models.MutasiKasTransaksi(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction_id,
+            jumlah_dialokasikan=amount,
+        )
+        for transaction_id, amount in allocations.items()
+    ])
+    _write_audit(
+        db,
+        mutasi,
+        "match_invoice",
+        "manual",
+        current_user.id,
+        {
+            "invoice_supplier": [
+                {"invoice_id": invoice_id, "supplier_id": supplier_id}
+                for invoice_id, supplier_id in selections
+            ],
+            "po_supplier": [
+                {"po_id": po_id, "supplier_id": supplier_id}
+                for po_id, supplier_id in unique_pos
+            ],
+            "jumlah_dibayar": str(transfer_amount),
+        },
+    )
+    _learn_supplier_alias(
+        db,
+        mutasi.deskripsi,
+        selections[0][1],
+        current_user.id,
+    )
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Invoice sudah dicocokkan untuk mutasi ini.") from error
+    return {
+        "message": "Invoice dicocokkan dan pembayaran mutasi dicatat.",
+        "jumlah_dibayar": float(transfer_amount),
+    }
+
+
 @router.post("/{mutasi_id}/match")
 def cocokkan_mutasi(
     mutasi_id: int,
