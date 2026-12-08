@@ -4,6 +4,9 @@ import { laporanApi, dapurApi } from "@/lib/api";
 import Link from "next/link";
 
 const formatRupiah = (v) => `Rp ${parseFloat(v || 0).toLocaleString("id-ID")}`;
+const formatDateInput = value => (
+  `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`
+);
 const BULAN = ["", "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Ags", "Sep", "Okt", "Nov", "Des"];
 const BULAN_FULL = ["", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
   "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
@@ -72,9 +75,8 @@ function BarChart({ data, bulan, formatRupiah }) {
 
 export default function LaporanPage() {
   const now = new Date();
-  const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
-  const [startDate, setStartDate] = useState(firstDay.toISOString().split("T")[0]);
-  const [endDate, setEndDate] = useState(now.toISOString().split("T")[0]);
+  const [startDate, setStartDate] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`);
+  const [endDate, setEndDate] = useState(formatDateInput(now));
 
   // Data per-grup L/R (gabungan + terpisah)
   const [grups, setGrups] = useState([]);
@@ -83,6 +85,7 @@ export default function LaporanPage() {
 
   // Data lain
   const [hutangPiutang, setHutangPiutang] = useState(null);
+  const [belanjaAktual, setBelanjaAktual] = useState(null);
   const [ringkasan, setRingkasan] = useState(null);
   const [loading, setLoading] = useState(false);
 
@@ -90,9 +93,10 @@ export default function LaporanPage() {
     setLoading(true);
     try {
       const tahunForTrend = parseInt(startDate.split("-")[0]) || new Date().getFullYear();
-      const [perGrupRes, belanjaPerGrupRes, hp, rs] = await Promise.all([
+      const [perGrupRes, belanjaPerGrupRes, belanjaRes, hp, rs] = await Promise.all([
         laporanApi.labaRugiPerGrup(startDate, endDate),
         laporanApi.pembelianPerGrup(startDate, endDate),
+        laporanApi.pembelanjaan(startDate, endDate),
         laporanApi.hutangPiutang(),
         laporanApi.ringkasan(tahunForTrend),
       ]);
@@ -100,6 +104,7 @@ export default function LaporanPage() {
       setGrups(newGrups);
       setGrupsBelanja(belanjaPerGrupRes.data.grups || []);
       setSelectedGrupIdx(idx => (idx >= newGrups.length ? 0 : idx));
+      setBelanjaAktual(belanjaRes.data);
       setHutangPiutang(hp.data);
       setRingkasan(rs.data);
     } catch (e) { console.error(e); }
@@ -126,7 +131,7 @@ export default function LaporanPage() {
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 800, margin: 0 }}>📈 Dashboard Laporan Keuangan</h1>
           <p style={{ color: "var(--color-muted)", margin: "4px 0 0", fontSize: 13 }}>
-            Ringkasan keuangan perusahaan — pembelanjaan, pendapatan &amp; laba
+            Pendapatan dari invoice terbayar, belanja dari BLJ aktual, dan saldo hutang supplier
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -210,15 +215,23 @@ export default function LaporanPage() {
           )}
           {/* KPI Row */}
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 16, marginBottom: 24 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16, marginBottom: 24 }}>
             <KPICard icon="💰" label="Pendapatan" accent="#10b981" color="#059669"
               href="/invoice?status=paid"
               value={formatRupiah(labaRugi.pendapatan?.invoice_terbayar)}
               sub={`Invoice terbayar — klik untuk lihat`} />
-            <KPICard icon="🛒" label="HPP (Pembelian)" accent="#ef4444" color="#dc2626"
+            <KPICard icon="🛒" label="Belanja Aktual" accent="#ef4444" color="#dc2626"
               href="/belanja"
+              value={formatRupiah(belanjaAktual?.total_nilai_pembelanjaan)}
+              sub={`${belanjaAktual?.total_transaksi || 0} transaksi BLJ pada periode`} />
+            <KPICard icon="📦" label="HPP Invoice" accent="#f97316" color="#c2410c"
+              href="/laporan/laba-rugi"
               value={formatRupiah(labaRugi.harga_pokok_pembelian?.total)}
-              sub="Klik untuk lihat transaksi belanja" />
+              sub="Qty realisasi × harga beli pada invoice terbayar" />
+            <KPICard icon="🔴" label="Sisa Hutang Supplier" accent="#dc2626" color="#b91c1c"
+              href="/hutang"
+              value={formatRupiah(hutangPiutang?.hutang?.sisa)}
+              sub="Saldo berjalan dari laporan hutang supplier" />
             <KPICard icon="⚙️" label="Biaya Operasional" accent="#f59e0b" color="#b45309"
               href="/operasional"
               value={formatRupiah(labaRugi.biaya_operasional?.total)}
@@ -344,27 +357,33 @@ export default function LaporanPage() {
                 <div>
                   <div style={{ fontWeight: 800, fontSize: 14 }}>🛒 Rincian Pembelanjaan — {belanjaGrup.grup_label}</div>
                   <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 2 }}>
-                    Berdasarkan PO (approved/delivered/invoiced) dalam periode ini
+                    Berdasarkan BLJ aktual yang dialokasikan ke dapur. PO ditampilkan terpisah sebagai nilai rencana.
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <div style={{ textAlign: "right" }}>
-                    <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Total Belanja</div>
+                    <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Belanja Aktual</div>
                     <div style={{ fontSize: 16, fontWeight: 800, color: "#dc2626" }}>{formatRupiah(belanjaGrup.total_nilai_pembelanjaan)}</div>
                   </div>
                   <div style={{ textAlign: "right", borderLeft: "1px solid var(--color-border)", paddingLeft: 12 }}>
-                    <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Jumlah PO</div>
-                    <div style={{ fontSize: 16, fontWeight: 800 }}>{belanjaGrup.total_po}</div>
+                    <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Nilai PO Rencana</div>
+                    <div style={{ fontSize: 16, fontWeight: 800 }}>{formatRupiah(belanjaGrup.total_nilai_po)}</div>
                   </div>
                 </div>
               </div>
+
+              {belanjaAktual?.belanja_tidak_teralokasi > 0 && (
+                <div style={{ padding: "10px 20px", background: "#fffbeb", color: "#92400e", fontSize: 12, borderBottom: "1px solid #fde68a" }}>
+                  {formatRupiah(belanjaAktual.belanja_tidak_teralokasi)} belanja BLJ belum teralokasi ke dapur; nilai ini masuk total belanja perusahaan, tetapi tidak dibebankan ke rincian dapur.
+                </div>
+              )}
 
               {belanjaGrup.per_dapur?.length > 0 ? (
                 <div style={{ padding: "12px 20px" }}>
                   {/* Header */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 120px 80px 100px", gap: 12, padding: "6px 0 10px", borderBottom: "1px solid var(--color-border)", marginBottom: 4 }}>
                     <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase" }}>Dapur</div>
-                    <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", textAlign: "right" }}>Jumlah PO</div>
+                    <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", textAlign: "right" }}>Transaksi BLJ</div>
                     <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", textAlign: "right" }}>%</div>
                     <div style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", textAlign: "right" }}>Total</div>
                   </div>
@@ -384,7 +403,7 @@ export default function LaporanPage() {
                             <div style={{ height: "100%", width: `${pct}%`, borderRadius: 99, background: "#ef4444", transition: "width 0.5s ease" }} />
                           </div>
                         </div>
-                        <div style={{ fontSize: 13, textAlign: "right", color: "var(--color-muted)" }}>{d.jumlah_po} PO</div>
+                        <div style={{ fontSize: 13, textAlign: "right", color: "var(--color-muted)" }}>{d.jumlah_transaksi} BLJ</div>
                         <div style={{ fontSize: 13, textAlign: "right", color: "var(--color-muted)", fontWeight: 600 }}>{pct}%</div>
                         <div style={{ fontSize: 13, textAlign: "right", fontWeight: 700, color: "#dc2626" }}>{formatRupiah(d.total)}</div>
                       </div>
@@ -393,7 +412,7 @@ export default function LaporanPage() {
                   {/* Total row */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 120px 80px 100px", gap: 12, padding: "10px 0 2px", borderTop: "2px solid var(--color-border)", marginTop: 4 }}>
                     <div style={{ fontSize: 13, fontWeight: 800 }}>Total</div>
-                    <div style={{ fontSize: 13, textAlign: "right", fontWeight: 700 }}>{belanjaGrup.total_po} PO</div>
+                    <div style={{ fontSize: 13, textAlign: "right", fontWeight: 700 }}>{belanjaGrup.total_transaksi} BLJ</div>
                     <div style={{ fontSize: 13, textAlign: "right", fontWeight: 700 }}>100%</div>
                     <div style={{ fontSize: 13, textAlign: "right", fontWeight: 800, color: "#dc2626" }}>{formatRupiah(belanjaGrup.total_nilai_pembelanjaan)}</div>
                   </div>

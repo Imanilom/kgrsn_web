@@ -3,8 +3,8 @@ Laporan Keuangan router.
 Menyediakan berbagai laporan: pembelanjaan, margin, operasional, laba-rugi.
 """
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, extract
+from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import extract, func, or_
 from typing import Optional
 from datetime import date
 from decimal import Decimal
@@ -27,7 +27,7 @@ def _require_finance(user):
 
 def _hitung_pembelanjaan(db: Session, tgl_mulai, tgl_selesai, dapur_ids=None):
     """
-    Helper bersama untuk menghitung laporan pembelanjaan.
+    Helper bersama untuk menghitung belanja aktual dari transaksi BLJ.
     dapur_ids: list int | None (None = semua dapur)
     """
     po_q = db.query(models.PurchaseOrder).filter(
@@ -42,28 +42,140 @@ def _hitung_pembelanjaan(db: Session, tgl_mulai, tgl_selesai, dapur_ids=None):
 
     po_list = po_q.all()
     total_po = len(po_list)
-    total_nilai = sum(float(po.total_nilai or 0) for po in po_list)
+    nilai_po = sum(Decimal(str(po.total_nilai or 0)) for po in po_list)
 
-    # Per dapur (di dalam grup ini)
+    transactions = db.query(models.TransaksiBelanja).options(
+        selectinload(models.TransaksiBelanja.details)
+        .selectinload(models.TransaksiBelanjDetail.alokasi)
+        .joinedload(models.BelanjaPOAlokasi.po)
+        .joinedload(models.PurchaseOrder.dapur),
+        selectinload(models.TransaksiBelanja.details)
+        .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
+        .joinedload(models.BelanjaPOTambahan.po)
+        .joinedload(models.PurchaseOrder.dapur),
+    ).filter(
+        models.TransaksiBelanja.tanggal_belanja >= tgl_mulai,
+        models.TransaksiBelanja.tanggal_belanja <= tgl_selesai,
+        or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+        ),
+    ).all()
+
+    selected_dapur_ids = set(dapur_ids or [])
     per_dapur_map = {}
-    for po in po_list:
-        dk = po.dapur_id
-        if dk not in per_dapur_map:
-            per_dapur_map[dk] = {"dapur_id": dk, "nama": "", "jumlah_po": 0, "total": 0}
-        per_dapur_map[dk]["jumlah_po"] += 1
-        per_dapur_map[dk]["total"] += float(po.total_nilai or 0)
+    transaction_total = Decimal(0)
+    unallocated_total = Decimal(0)
+    unallocated_transaction_count = 0
+    selected_transaction_ids = set()
 
-    # Isi nama dapur
-    if per_dapur_map:
-        d_list = db.query(models.Dapur).filter(models.Dapur.id.in_(list(per_dapur_map.keys()))).all()
-        d_map = {d.id: d.nama for d in d_list}
-        for v in per_dapur_map.values():
-            v["nama"] = d_map.get(v["dapur_id"], "")
+    def add_allocation(dapur_id, amount, transaction_id):
+        if dapur_id is None:
+            return
+        value = Decimal(str(amount or 0))
+        if selected_dapur_ids and dapur_id not in selected_dapur_ids:
+            return
+        entry = per_dapur_map.setdefault(
+            dapur_id,
+            {"dapur_id": dapur_id, "nama": "", "jumlah_po": 0, "jumlah_transaksi": 0, "total": Decimal(0)},
+        )
+        entry["total"] += value
+        selected_transaction_ids.add((dapur_id, transaction_id))
+
+    for transaction in transactions:
+        total = Decimal(str(transaction.total or 0))
+        transaction_total += total
+        transaction_allocated = Decimal(0)
+        for detail in transaction.details:
+            for allocation in detail.alokasi:
+                if allocation.status == "superseded" or not allocation.po:
+                    continue
+                amount = allocation.subtotal or (
+                    Decimal(str(allocation.qty_alokasi or 0))
+                    * Decimal(str(allocation.harga_satuan or 0))
+                )
+                transaction_allocated += Decimal(str(amount or 0))
+                add_allocation(
+                    allocation.po.dapur_id,
+                    amount,
+                    transaction.id,
+                )
+            for allocation in detail.alokasi_tambahan:
+                if not allocation.po:
+                    continue
+                amount = allocation.subtotal or (
+                    Decimal(str(allocation.qty_alokasi or 0))
+                    * Decimal(str(allocation.harga_satuan or 0))
+                )
+                transaction_allocated += Decimal(str(amount or 0))
+                add_allocation(
+                    allocation.po.dapur_id,
+                    amount,
+                    transaction.id,
+                )
+        if not selected_dapur_ids:
+            unallocated = max(total - transaction_allocated, Decimal(0))
+            if unallocated:
+                unallocated_total += unallocated
+                unallocated_transaction_count += 1
+
+    dapur_ids_to_load = list(per_dapur_map)
+    if dapur_ids_to_load:
+        dapur_names = {
+            dapur.id: dapur.nama
+            for dapur in db.query(models.Dapur).filter(
+                models.Dapur.id.in_(dapur_ids_to_load)
+            ).all()
+        }
+        for dapur_id, entry in per_dapur_map.items():
+            entry["nama"] = dapur_names.get(dapur_id, "")
+            entry["jumlah_transaksi"] = len({
+                transaction_id
+                for allocated_dapur_id, transaction_id in selected_transaction_ids
+                if allocated_dapur_id == dapur_id
+            })
+            entry["jumlah_po"] = sum(
+                1 for po in po_list if po.dapur_id == dapur_id
+            )
+
+    if not selected_dapur_ids and unallocated_total:
+        per_dapur_map[None] = {
+            "dapur_id": None,
+            "nama": "Belum dialokasikan ke dapur",
+            "jumlah_po": 0,
+            "jumlah_transaksi": unallocated_transaction_count,
+            "total": unallocated_total,
+        }
+
+    if selected_dapur_ids:
+        total_nilai = sum(
+            (entry["total"] for dapur_id, entry in per_dapur_map.items()
+             if dapur_id in selected_dapur_ids),
+            Decimal(0),
+        )
+        jumlah_transaksi = len({
+            transaction_id
+            for dapur_id, transaction_id in selected_transaction_ids
+            if dapur_id in selected_dapur_ids
+        })
+    else:
+        total_nilai = transaction_total
+        jumlah_transaksi = len(transactions)
 
     return {
         "total_po": total_po,
-        "total_nilai_pembelanjaan": total_nilai,
-        "per_dapur": sorted(per_dapur_map.values(), key=lambda x: x["total"], reverse=True),
+        "total_nilai_po": float(nilai_po),
+        "total_transaksi": jumlah_transaksi,
+        "total_nilai_pembelanjaan": float(total_nilai),
+        "belanja_tidak_teralokasi": float(unallocated_total),
+        "per_dapur": sorted(
+            (
+                {**entry, "total": float(entry["total"])}
+                for entry in per_dapur_map.values()
+            ),
+            key=lambda item: item["total"],
+            reverse=True,
+        ),
     }
 
 
@@ -152,10 +264,13 @@ def laporan_pembelanjaan_per_grup(
         lap["dapur_list"] = [{"id": dapur.id, "nama": dapur.nama, "kode": dapur.kode}]
         grups.append(lap)
 
+    semua_dapur = _hitung_pembelanjaan(db, tgl_mulai, tgl_selesai)
     return {
         "periode": f"{tgl_mulai.strftime('%d %b %Y')} - {tgl_selesai.strftime('%d %b %Y')}",
         "start_date": tgl_mulai.isoformat(),
         "end_date": tgl_selesai.isoformat(),
+        "total_belanja_aktual_semua_dapur": semua_dapur["total_nilai_pembelanjaan"],
+        "belanja_tidak_teralokasi_semua_dapur": semua_dapur["belanja_tidak_teralokasi"],
         "grups": grups,
     }
 
@@ -431,7 +546,12 @@ def _hitung_laba_rugi(
 
     # ── HPP ───────────────────────────────────────────────────────────────────
     hpp_base = db.query(
-        func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_beli)
+        func.sum(
+            func.coalesce(
+                models.InvoiceDetail.qty_realisasi,
+                models.InvoiceDetail.qty,
+            ) * models.InvoiceDetail.harga_beli
+        )
     ).join(
         models.Invoice, models.Invoice.id == models.InvoiceDetail.invoice_id
     ).filter(
@@ -508,7 +628,7 @@ def _hitung_laba_rugi(
             "total_belanja": hpp,
             "total_po": hpp,
             "sumber": "InvoiceDetail",
-            "catatan": "Qty x harga beli dari invoice berstatus PAID",
+            "catatan": "Qty realisasi (fallback ke Qty invoice) x harga beli dari invoice berstatus PAID",
         },
         "biaya_operasional": {
             "total": operasional,
@@ -679,7 +799,12 @@ def laporan_ringkasan(
         pendapatan = float(pendapatan_q.scalar() or 0)
         
         hpp_q = db.query(
-            func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_beli)
+            func.sum(
+                func.coalesce(
+                    models.InvoiceDetail.qty_realisasi,
+                    models.InvoiceDetail.qty,
+                ) * models.InvoiceDetail.harga_beli
+            )
         ).join(
             models.Invoice, models.Invoice.id == models.InvoiceDetail.invoice_id
         ).filter(
