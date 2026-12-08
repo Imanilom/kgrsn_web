@@ -248,17 +248,21 @@ export default function RekonsiliasiKasPage() {
       const query = value.trim();
       if (!query) return;
       timers.push(setTimeout(() => {
-        rekonsiliasiKasApi.candidates(mutasiId, query)
-          .then(response => {
+        Promise.all([
+          rekonsiliasiKasApi.candidates(mutasiId, query),
+          rekonsiliasiKasApi.poCandidates(mutasiId, query),
+        ])
+          .then(([transactionResponse, poResponse]) => {
             if (active) {
               setSearchedCandidates(previous => ({
                 ...previous,
                 [mutasiId]: {
                   query,
-                  items: response.data,
+                  items: transactionResponse.data,
+                  poItems: poResponse.data,
                   allItems: [...new Map([
                     ...(previous[mutasiId]?.allItems || []),
-                    ...response.data,
+                    ...transactionResponse.data,
                   ].map(item => [item.id, item])).values()],
                 },
               }));
@@ -584,7 +588,13 @@ export default function RekonsiliasiKasPage() {
   };
 
   const handleMatchPO = async (mutasiId) => {
-    const candidates = mutasis.find(item => item.id === mutasiId)?.po_kandidat || [];
+    const mutasi = mutasis.find(item => item.id === mutasiId);
+    const candidates = searchedCandidates[mutasiId]?.poItems
+      ? [...new Map([
+        ...(mutasi?.po_kandidat || []),
+        ...searchedCandidates[mutasiId].poItems,
+      ].map(item => [`${item.po_id}:${item.supplier_id}`, item])).values()]
+      : (mutasi?.po_kandidat || []);
     const selectedIds = selectedPOs[mutasiId] || [];
     const pos = candidates
       .filter(item => selectedIds.includes(`${item.po_id}:${item.supplier_id}`))
@@ -979,11 +989,6 @@ export default function RekonsiliasiKasPage() {
             const hasCandidates = hasRelevantTransaction || poCandidates.length > 0;
             const selectedIds = selected[mutasi.id] || [];
             const selectedPOIds = selectedPOs[mutasi.id] || [];
-            const selectedPOSupplierIds = [...new Set(
-              poCandidates
-                .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
-                .map(po => String(po.supplier_id))
-            )];
             const search = (candidateSearch[mutasi.id] || "").trim();
             const searchResult = searchedCandidates[mutasi.id];
             const visibleCandidates = search && searchResult?.query === search
@@ -991,6 +996,14 @@ export default function RekonsiliasiKasPage() {
               : (mutasi.kandidat || []).filter(item =>
                 !search || `${item.nomor_transaksi} ${item.supplier_nama || ""}`.toLocaleLowerCase("id").includes(search.toLocaleLowerCase("id"))
               );
+            const visiblePOCandidates = search && searchResult?.query === search
+              ? (searchResult.poItems || [])
+              : poCandidates;
+            const selectedPOSupplierIds = [...new Set(
+              visiblePOCandidates
+                .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
+                .map(po => String(po.supplier_id))
+            )];
             const candidatePool = [
               ...(mutasi.kandidat || []),
               ...(searchResult?.allItems || []),
@@ -1220,7 +1233,7 @@ export default function RekonsiliasiKasPage() {
                       {!hasRelevantTransaction && !search && (
                         <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 5 }}>Belum ada transaksi dengan kecocokan kuat. Periksa referensi PO minggu ini atau cari transaksi berdasarkan supplier, nomor, maupun item.</div>
                       )}
-                      {poCandidates.length > 0 && (
+                      {visiblePOCandidates.length > 0 && (
                         <div style={{ marginTop: 14, padding: 12, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 8 }}>
                           <strong style={{ fontSize: 13 }}>PO minggu ini per supplier</strong>
                           <div style={{ fontSize: 12, color: "var(--color-muted)", margin: "4px 0 8px" }}>
@@ -1241,14 +1254,14 @@ export default function RekonsiliasiKasPage() {
                                   onClick={() => handleApplyPOCombination(mutasi.id, combination)}
                                 >
                                   {combination.map(item => (
-                                    poCandidates.find(po => po.po_id === item.po_id && po.supplier_id === item.supplier_id)?.nomor_po || item.po_id
+                                    visiblePOCandidates.find(po => po.po_id === item.po_id && po.supplier_id === item.supplier_id)?.nomor_po || item.po_id
                                   )).join(" + ")}
                                 </button>
                               ))}
                             </div>
                           )}
                           <div style={{ maxHeight: 260, overflowY: "auto" }}>
-                            {poCandidates.map(po => {
+                            {visiblePOCandidates.map(po => {
                               const key = `${po.po_id}:${po.supplier_id}`;
                               return (
                                 <label key={key} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "8px 0", borderTop: "1px solid #f1f5f9", cursor: "pointer", fontSize: 12 }}>
@@ -1284,7 +1297,7 @@ export default function RekonsiliasiKasPage() {
                           {selectedPOIds.length > 0 && (
                             <div style={{ fontSize: 12, marginTop: 8, color: "var(--color-muted)" }}>
                               {selectedPOIds.length} referensi PO dipilih • Estimasi gabungan {formatRupiah(
-                                poCandidates
+                                visiblePOCandidates
                                   .filter(po => selectedPOIds.includes(`${po.po_id}:${po.supplier_id}`))
                                   .reduce((total, po) => total + Number(po.total_estimasi || 0), 0)
                               )} • Bandingkan dengan transfer {formatRupiah(mutasi.jumlah)}.

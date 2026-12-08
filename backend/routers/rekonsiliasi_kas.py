@@ -494,6 +494,7 @@ def _rank_po_candidates(
     db: Session,
     supplier_data_by_po=None,
     supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None = None,
+    require_supplier_match: bool = True,
 ) -> list[dict]:
     candidates = []
     recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
@@ -530,9 +531,10 @@ def _rank_po_candidates(
                     candidate["supplier_nama"], mutasi.deskripsi
                 ),
             )
-            supplier_matches = bool(matching_aliases) or candidate["kemiripan_supplier"] >= 65
-            if not supplier_matches:
-                continue
+            if require_supplier_match:
+                supplier_matches = bool(matching_aliases) or candidate["kemiripan_supplier"] >= 65
+                if not supplier_matches:
+                    continue
             candidate["selisih_nominal"] = round(
                 candidate["total_estimasi"] - float(mutasi.jumlah), 2
             )
@@ -2320,6 +2322,7 @@ def cari_kandidat_transaksi(
         return []
 
     pattern = f"%{query}%"
+    period_start, period_end = _week_range(mutasi.tanggal)
     transactions = db.query(models.TransaksiBelanja).outerjoin(
         models.Supplier,
         models.TransaksiBelanja.supplier_id == models.Supplier.id,
@@ -2334,7 +2337,10 @@ def cari_kandidat_transaksi(
     ), or_(
         models.TransaksiBelanja.auto_po_id.is_(None),
         models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-    )).distinct().options(
+    ),
+        models.TransaksiBelanja.tanggal_belanja >= period_start,
+        models.TransaksiBelanja.tanggal_belanja < mutasi.tanggal,
+    ).distinct().options(
         joinedload(models.TransaksiBelanja.supplier),
         selectinload(models.TransaksiBelanja.details)
         .joinedload(models.TransaksiBelanjDetail.item),
@@ -2355,6 +2361,67 @@ def cari_kandidat_transaksi(
         supplier_aliases=_supplier_aliases_by_name(db),
         balance_by_transaction=balance_by_transaction,
     )
+
+
+@router.get("/{mutasi_id}/po-candidates")
+def cari_kandidat_po(
+    mutasi_id: int,
+    q: str,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    mutasi = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id == mutasi_id,
+        models.MutasiKas.duplicate_of_id.is_(None),
+    ).first()
+    if not mutasi:
+        raise HTTPException(status_code=404, detail="Mutasi kas tidak ditemukan.")
+    if mutasi.jenis != "debit":
+        raise HTTPException(status_code=400, detail="Arus kas masuk tidak memiliki kandidat PO.")
+
+    query = q.strip().casefold()
+    if not query:
+        return []
+
+    period_start, period_end = _week_range(mutasi.tanggal)
+    purchase_orders = db.query(models.PurchaseOrder).filter(
+        models.PurchaseOrder.tanggal_po >= period_start,
+        models.PurchaseOrder.tanggal_po <= period_end,
+        models.PurchaseOrder.status.in_((
+            models.POStatus.approved,
+            models.POStatus.delivered,
+            models.POStatus.invoiced,
+        )),
+    ).options(
+        joinedload(models.PurchaseOrder.dapur),
+        selectinload(models.PurchaseOrder.details).joinedload(models.PODetail.supplier),
+        selectinload(models.PurchaseOrder.details).joinedload(models.PODetail.item),
+    ).all()
+
+    candidates = _rank_po_candidates(
+        mutasi,
+        purchase_orders,
+        db,
+        supplier_aliases=_supplier_aliases_by_name(db),
+        require_supplier_match=False,
+    )
+    query_tokens = set(_match_tokens(query))
+    filtered = []
+    for candidate in candidates:
+        searchable = " ".join([
+            candidate["supplier_nama"],
+            candidate["nomor_po"],
+            candidate["dapur"],
+            " ".join(item["nama_item"] for item in candidate["items"]),
+        ]).casefold()
+        searchable_tokens = set(_match_tokens(searchable))
+        if (
+            query in searchable
+            or bool(query_tokens)
+            and query_tokens.issubset(searchable_tokens)
+        ):
+            filtered.append(candidate)
+    return filtered[:50]
 
 
 @router.post("/{mutasi_id}/match")
