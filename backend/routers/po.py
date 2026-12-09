@@ -1004,6 +1004,13 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
     transaction_map = {}
 
     def add_purchase_allocation(allocation, purchase_detail, transaction, po_detail, is_extra):
+        # A receipt transaction belongs only to its source/auto PO.
+        # Do not let the same confirmed transaction increase purchases on another PO.
+        if (
+            transaction.auto_po_id is not None
+            and transaction.auto_po_id != po.id
+        ):
+            return
         allocated_qty = Decimal(str(allocation.qty_alokasi or 0))
         allocated_total = Decimal(str(allocation.subtotal or 0))
         is_estimate = transaction.auto_po_id is not None and transaction.receipt_confirmed_at is None

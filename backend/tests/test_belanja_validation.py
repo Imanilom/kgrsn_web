@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -147,6 +147,66 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(transaction.details[0].qty_beli, Decimal("2"))
         self.assertEqual(allocation.qty_alokasi, Decimal("2"))
         self.assertEqual(self.po_detail.qty, Decimal("5.000"))
+
+    def test_confirmed_purchase_from_old_po_is_not_counted_on_new_po(self):
+        old_po = self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one()
+        old_po.status = models.POStatus.approved
+        old_po.tanggal_po = date(2026, 12, 6)
+        self.po_detail.qty = Decimal("10")
+
+        dapur = self.db.query(models.Dapur).filter_by(id=old_po.dapur_id).one()
+        new_po = models.PurchaseOrder(
+            nomor_po="PO-NEW",
+            dapur_id=dapur.id,
+            tanggal_po=date(2026, 12, 9),
+            status=models.POStatus.approved,
+        )
+        self.db.add(new_po)
+        self.db.flush()
+        new_detail = models.PODetail(
+            po_id=new_po.id,
+            nama_item_raw="Susu UHT",
+            qty=Decimal("10"),
+            satuan="Pcs",
+            harga_satuan=Decimal("18830"),
+        )
+        self.db.add(new_detail)
+        self.db.flush()
+
+        transaction = models.TransaksiBelanja(
+            nomor_transaksi="BLJ/2026/12/2045",
+            tanggal_belanja=date(2026, 12, 7),
+            total=Decimal("188300"),
+            auto_po_id=old_po.id,
+            receipt_confirmed_at=datetime(2026, 12, 6, 11, 40, 4),
+            receipt_status="confirmed",
+        )
+        self.db.add(transaction)
+        self.db.flush()
+        purchase_detail = models.TransaksiBelanjDetail(
+            transaksi_id=transaction.id,
+            nama_item="Susu UHT",
+            satuan="Pcs",
+            qty_beli=Decimal("10"),
+            harga_satuan=Decimal("18830"),
+            subtotal=Decimal("188300"),
+        )
+        self.db.add(purchase_detail)
+        self.db.flush()
+        self.db.add(models.BelanjaPOAlokasi(
+            detail_id=purchase_detail.id,
+            po_id=new_po.id,
+            po_detail_id=new_detail.id,
+            qty_alokasi=Decimal("10"),
+            harga_satuan=Decimal("18830"),
+            subtotal=Decimal("188300"),
+        ))
+        self.db.commit()
+
+        new_health = _po_purchase_health(self.db, new_po)
+        self.assertEqual(new_health["items"][0]["qty_terbeli"], 0)
+        self.assertEqual(new_health["items"][0]["qty_sisa"], 10)
+        self.assertEqual(len(new_health["transactions"]), 0)
 
     def test_rejects_allocation_to_cancelled_po(self):
         cancelled_po = models.PurchaseOrder(

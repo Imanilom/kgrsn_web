@@ -251,9 +251,19 @@ def sync_po_and_invoice_from_belanja(
     if not pos:
         return 0
 
-    all_aloks = db.query(models.BelanjaPOAlokasi).filter(
+    all_aloks = db.query(models.BelanjaPOAlokasi).join(
+        models.TransaksiBelanjDetail,
+        models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+    ).filter(
         models.BelanjaPOAlokasi.po_id.in_(po_ids),
         models.BelanjaPOAlokasi.status != "superseded",
+        or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+        ),
     ).all()
     aloks_by_po_detail = {}
     for a in all_aloks:
