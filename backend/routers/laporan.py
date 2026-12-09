@@ -108,6 +108,11 @@ def _hitung_pembelanjaan(db: Session, tgl_mulai, tgl_selesai, dapur_ids=None):
             for allocation in detail.alokasi_tambahan:
                 if not allocation.po:
                     continue
+                if (
+                    transaction.auto_po_id is not None
+                    and transaction.auto_po_id != allocation.po_id
+                ):
+                    continue
                 amount = allocation.subtotal or (
                     Decimal(str(allocation.qty_alokasi or 0))
                     * Decimal(str(allocation.harga_satuan or 0))

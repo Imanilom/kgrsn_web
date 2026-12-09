@@ -1,5 +1,5 @@
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -216,6 +216,128 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(actual_health["nilai_belanja_tambahan"], 500)
         actual_progress = get_po_belanja_status(self.po.id, self.db, None)
         self.assertEqual(actual_progress[0]["qty_terbeli"], 4)
+
+    def test_old_po_allocation_does_not_block_receipt_for_new_po(self):
+        milk = models.MasterItem(
+            kode_item="ITEM-SUSU-UHT",
+            nama_item="Susu UHT",
+            satuan="Pcs",
+        )
+        self.db.add(milk)
+        self.db.flush()
+        self.db.add(models.DapurItemSupplier(
+            dapur_id=self.po.dapur_id,
+            item_id=milk.id,
+            supplier_id=self.supplier.id,
+        ))
+        self.po.status = models.POStatus.approved
+        self.po.tanggal_po = date(2026, 12, 6)
+        self.po_detail.item_id = milk.id
+        self.po_detail.nama_item_raw = "Susu UHT"
+        self.po_detail.qty = Decimal("10")
+        self.po_detail.satuan = "Pcs"
+        self.po_detail.harga_satuan = Decimal("18780")
+        new_po = models.PurchaseOrder(
+            nomor_po="PO-SUSU-DEC-9",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 9),
+            status=models.POStatus.approved,
+        )
+        self.db.add(new_po)
+        self.db.flush()
+        new_detail = models.PODetail(
+            po_id=new_po.id,
+            item_id=milk.id,
+            nama_item_raw="Susu UHT",
+            qty=Decimal("10"),
+            satuan="Pcs",
+            harga_satuan=Decimal("18830"),
+        )
+        self.db.add(new_detail)
+        self.db.flush()
+
+        old_transaction = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-SUSU-OLD",
+            tanggal_belanja=date(2026, 12, 6),
+            supplier_id=self.supplier.id,
+            total=Decimal("376100"),
+            auto_po_id=self.po.id,
+            receipt_confirmed_at=datetime(2026, 12, 6, 12),
+            receipt_status="confirmed",
+        )
+        self.db.add(old_transaction)
+        self.db.flush()
+        old_detail = models.TransaksiBelanjDetail(
+            transaksi_id=old_transaction.id,
+            item_id=milk.id,
+            nama_item="Susu UHT",
+            satuan="Pcs",
+            qty_beli=Decimal("10"),
+            harga_satuan=Decimal("18780"),
+            subtotal=Decimal("187800"),
+        )
+        misplaced_detail = models.TransaksiBelanjDetail(
+            transaksi_id=old_transaction.id,
+            item_id=milk.id,
+            nama_item="Susu UHT",
+            satuan="Pcs",
+            qty_beli=Decimal("10"),
+            harga_satuan=Decimal("18830"),
+            subtotal=Decimal("188300"),
+        )
+        self.db.add_all([old_detail, misplaced_detail])
+        self.db.flush()
+        self.db.add_all([
+            models.BelanjaPOAlokasi(
+                detail_id=old_detail.id,
+                po_id=self.po.id,
+                po_detail_id=self.po_detail.id,
+                qty_alokasi=Decimal("10"),
+                harga_satuan=Decimal("18780"),
+                subtotal=Decimal("187800"),
+            ),
+            models.BelanjaPOAlokasi(
+                detail_id=misplaced_detail.id,
+                po_id=new_po.id,
+                po_detail_id=new_detail.id,
+                qty_alokasi=Decimal("10"),
+                harga_satuan=Decimal("18830"),
+                subtotal=Decimal("188300"),
+            ),
+        ])
+        self.db.commit()
+
+        create_provisional_supplier_purchases(self.db, new_po, user_id=1)
+        self.db.commit()
+        new_estimate = self.db.query(models.TransaksiBelanja).filter_by(
+            auto_po_id=new_po.id,
+            supplier_id=self.supplier.id,
+        ).one()
+        self.assertEqual(new_estimate.tanggal_belanja, new_po.tanggal_po)
+        self.assertEqual(_po_purchase_health(self.db, new_po)["items"][0]["qty_terbeli"], 0)
+        self.assertEqual(get_po_belanja_status(new_po.id, self.db, None)[0]["qty_terbeli"], 0)
+
+        receipt = confirm_po_supplier_receipt(
+            self.db,
+            new_po,
+            schemas.POSupplierReceiptConfirm(
+                supplier_id=self.supplier.id,
+                tanggal_terima=date(2026, 12, 9),
+                nomor_nota="NOTA-SUSU-DEC-9",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=new_detail.id,
+                    qty_diterima=Decimal("10"),
+                    harga_satuan=Decimal("18830"),
+                )],
+            ),
+            user_id=1,
+        )
+        self.db.commit()
+
+        self.assertEqual(receipt.tanggal_belanja, date(2026, 12, 9))
+        self.assertEqual(self.po_detail.qty, Decimal("10"))
+        self.assertEqual(_po_purchase_health(self.db, self.po)["items"][0]["qty_terbeli"], 10)
+        self.assertEqual(_po_purchase_health(self.db, new_po)["items"][0]["qty_terbeli"], 10)
 
     def test_approval_is_rejected_after_a_concurrent_approval_commits(self):
         approved = approve_po(

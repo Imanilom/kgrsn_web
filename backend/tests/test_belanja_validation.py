@@ -148,7 +148,7 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(allocation.qty_alokasi, Decimal("2"))
         self.assertEqual(self.po_detail.qty, Decimal("5.000"))
 
-    def test_confirmed_purchase_from_old_po_is_not_counted_on_new_po(self):
+    def test_old_auto_po_allocation_does_not_count_against_new_po(self):
         old_po = self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one()
         old_po.status = models.POStatus.approved
         old_po.tanggal_po = date(2026, 12, 6)
@@ -206,7 +206,7 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         new_health = _po_purchase_health(self.db, new_po)
         self.assertEqual(new_health["items"][0]["qty_terbeli"], 0)
         self.assertEqual(new_health["items"][0]["qty_sisa"], 10)
-        self.assertEqual(len(new_health["transactions"]), 0)
+        self.assertEqual(new_health["transactions"], [])
 
     def test_rejects_allocation_to_cancelled_po(self):
         cancelled_po = models.PurchaseOrder(

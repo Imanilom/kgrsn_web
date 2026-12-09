@@ -225,7 +225,7 @@ export default function PODetail() {
       .then(result => setDraftPurchaseOrders(result.data.data || []))
       .catch(err => setError(err.response?.data?.detail || "Gagal memuat PO draft tujuan"));
     setReceiptForm({
-      tanggal_nota: new Date().toISOString().slice(0, 10),
+      tanggal_nota: po.tanggal_po || new Date().toISOString().slice(0, 10),
       nomor_nota: "",
       details: supplier.details.map(detail => ({
         ...detail,
@@ -767,13 +767,18 @@ export default function PODetail() {
       detail,
     ]))
   );
+  const mappedSupplierByDetail = new Map(
+    (supplierReceiptStatus?.item_supplier_preferences || []).map(item => [
+      Number(item.po_detail_id),
+      item,
+    ])
+  );
   const hasRemainingUnpurchasedQty = (purchaseHealth?.items || []).some(item => (
     Number(item.qty_sisa || 0) > Number(item.qty_tidak_dibeli_stok_gudang || 0)
   ));
   const canPrepareSupplierReceipts = canManageSupplierReceipts
     && Boolean(supplierReceiptStatus)
     && hasRemainingUnpurchasedQty
-    && !hasOpenSupplierReceipt
     && ["approved", "delivered", "invoiced"].includes(po.status);
   const changedReceiptSupplierCount = receiptForm.details.filter(detail => (
     detail.po_detail_id
@@ -1230,7 +1235,7 @@ export default function PODetail() {
           {canPrepareSupplierReceipts && (
             <div className="alert alert-warning" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
               <span>
-                Masih ada sisa PO yang belum dicatat. Jika transaksinya sudah pernah diinput, cocokkan transaksi itu terlebih dahulu agar tidak tercatat dua kali.
+                Masih ada sisa PO. Siapkan atau sinkronkan estimasi agar setiap supplier memiliki form nota; qty baru dihitung terbeli setelah nota PO ini dicatat.
               </span>
               <button type="button" className="btn btn-primary btn-sm" onClick={handleSyncSupplierReceipts} disabled={syncingSupplierReceipts}>
                 {syncingSupplierReceipts ? "Menyiapkan..." : "Siapkan pencatatan nota"}
@@ -1263,6 +1268,7 @@ export default function PODetail() {
               );
               const receiptSupplier = receiptSupplierByDetail.get(Number(item.po_detail_id));
               const receiptDetail = receiptDetailByPoDetail.get(Number(item.po_detail_id));
+              const mappedSupplier = mappedSupplierByDetail.get(Number(item.po_detail_id));
               const receiptAlreadyRecorded = Boolean(receiptDetail?.has_receipt_record);
               return (
                 <div key={item.po_detail_id} style={{ padding: 10, background: ["lengkap", "selesai_stok_gudang"].includes(item.status) ? "#f0fdf4" : "#fffbeb", borderRadius: 8, fontSize: 12 }}>
@@ -1321,7 +1327,9 @@ export default function PODetail() {
                         )}
                         {!receiptSupplier && canManageSupplierReceipts && (
                           <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
-                            Supplier perlu dipetakan
+                            {mappedSupplier?.supplier_nama
+                              ? `Supplier ${mappedSupplier.supplier_nama} sudah dipetakan; siapkan nota di bawah`
+                              : "Supplier perlu dipetakan"}
                           </span>
                         )}
                       </div>

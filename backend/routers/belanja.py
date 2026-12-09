@@ -926,7 +926,10 @@ def update_belanja_estimate(
             models.TransaksiBelanja.id != transaction.id,
             or_(
                 models.TransaksiBelanja.auto_po_id.is_(None),
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                and_(
+                    models.TransaksiBelanja.auto_po_id == po.id,
+                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                ),
             ),
         ).scalar()
         qty = item.qty.quantize(Decimal("0.001"))
@@ -1159,7 +1162,10 @@ def adjust_po_transaction(
                 models.TransaksiBelanja.id != transaction.id,
                 or_(
                     models.TransaksiBelanja.auto_po_id.is_(None),
-                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                    and_(
+                        models.TransaksiBelanja.auto_po_id == po_detail.po_id,
+                        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                    ),
                 ),
             ).scalar()
             remaining_qty = max(

@@ -4,7 +4,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import OperationalError
 from typing import Optional
 from datetime import date, datetime, timedelta
@@ -792,7 +792,10 @@ def recommend_po_quantities(
     if selected_ids:
         actual_transaction = or_(
             models.TransaksiBelanja.auto_po_id.is_(None),
-            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            and_(
+                models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
         )
         allocated_rows = db.query(
             models.PurchaseOrder.tanggal_po,
@@ -1004,8 +1007,6 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
     transaction_map = {}
 
     def add_purchase_allocation(allocation, purchase_detail, transaction, po_detail, is_extra):
-        # A receipt transaction belongs only to its source/auto PO.
-        # Do not let the same confirmed transaction increase purchases on another PO.
         if (
             transaction.auto_po_id is not None
             and transaction.auto_po_id != po.id
@@ -1246,7 +1247,10 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         Decimal(str(allocation.subtotal or 0))
         for allocation in extra_allocations
         if allocation.detail.transaksi.auto_po_id is None
-        or allocation.detail.transaksi.receipt_confirmed_at is not None
+        or (
+            allocation.detail.transaksi.auto_po_id == po.id
+            and allocation.detail.transaksi.receipt_confirmed_at is not None
+        )
     )
     return {
         "po": {
@@ -1343,9 +1347,12 @@ def get_po_health_overview(
         and not invoices_by_po.get(po.id)
     ]
 
-    actual_purchase_filter = or_(
+    planned_actual_filter = or_(
         models.TransaksiBelanja.auto_po_id.is_(None),
-        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+        and_(
+            models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+        ),
     )
     planned_allocations = db.query(
         models.BelanjaPOAlokasi.detail_id.label("detail_id"),
@@ -1357,7 +1364,7 @@ def get_po_health_overview(
         models.TransaksiBelanja,
         models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
     ).filter(
-        actual_purchase_filter,
+        planned_actual_filter,
         models.BelanjaPOAlokasi.status != "superseded",
     ).group_by(models.BelanjaPOAlokasi.detail_id).subquery()
     extra_allocations = db.query(
@@ -1370,11 +1377,21 @@ def get_po_health_overview(
         models.TransaksiBelanja,
         models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
     ).filter(
-        actual_purchase_filter
+        or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            and_(
+                models.TransaksiBelanja.auto_po_id == models.BelanjaPOTambahan.po_id,
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
+        )
     ).group_by(models.BelanjaPOTambahan.detail_id).subquery()
     allocated_qty_expr = (
         func.coalesce(planned_allocations.c.qty, 0)
         + func.coalesce(extra_allocations.c.qty, 0)
+    )
+    actual_transaction_filter = or_(
+        models.TransaksiBelanja.auto_po_id.is_(None),
+        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
     )
     purchase_details = db.query(models.TransaksiBelanjDetail).join(
         models.TransaksiBelanja,
@@ -1386,7 +1403,7 @@ def get_po_health_overview(
         extra_allocations,
         extra_allocations.c.detail_id == models.TransaksiBelanjDetail.id,
     ).filter(
-        actual_purchase_filter,
+        actual_transaction_filter,
         func.coalesce(models.TransaksiBelanjDetail.qty_beli, 0) != allocated_qty_expr
     ).options(
         joinedload(models.TransaksiBelanjDetail.transaksi)
@@ -1468,7 +1485,7 @@ def get_po_health_overview(
             models.TransaksiBelanja,
             models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
         ).filter(
-            actual_purchase_filter
+            planned_actual_filter
         ).group_by(models.BelanjaPOAlokasi.po_detail_id).all():
             planned_quantities[detail_id] = Decimal(str(qty or 0))
     outstanding_po_lines = sum(
@@ -1763,7 +1780,10 @@ def get_po_belanja_status(
             models.BelanjaPOAlokasi.status != "superseded",
             or_(
                 models.TransaksiBelanja.auto_po_id.is_(None),
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                and_(
+                    models.TransaksiBelanja.auto_po_id == po_id,
+                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                ),
             ),
         ).scalar()
         qty_sisa = float(d.qty) - float(qty_terbeli)
@@ -2092,9 +2112,19 @@ def save_po_supplier_mapping(
             raise HTTPException(status_code=409, detail="Supplier item ini sudah dipetakan")
         allocated_qty = db.query(
             func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+        ).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
         ).filter(
             models.BelanjaPOAlokasi.po_detail_id == detail.id,
             models.BelanjaPOAlokasi.status != "superseded",
+            or_(
+                models.TransaksiBelanja.auto_po_id.is_(None),
+                models.TransaksiBelanja.auto_po_id == po.id,
+            ),
         ).scalar()
         if Decimal(str(allocated_qty or 0)) >= Decimal(str(detail.qty or 0)):
             raise HTTPException(status_code=409, detail="Seluruh qty item ini sudah tercatat pada transaksi belanja")
