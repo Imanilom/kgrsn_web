@@ -655,8 +655,8 @@ export default function PODetail() {
   };
 
   const handleGenerateInvoice = async () => {
-    const pendingSupplierCount = supplierReceiptStatus?.suppliers
-      ?.filter(supplier => supplier.receipt_status !== "confirmed").length || 0;
+    const pendingSupplierCount = Array.from(receiptStatusBySupplier.values())
+      .filter(status => status !== "confirmed").length;
     if (pendingSupplierCount && !confirm(
       `${pendingSupplierCount} supplier belum mengonfirmasi nota. Generate invoice dari qty PO sekarang? Anda memilih untuk melanjutkan sebelum semua nota masuk.`
     )) return;
