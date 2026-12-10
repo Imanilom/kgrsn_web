@@ -360,6 +360,10 @@ export default function PODetail() {
       setError("Simpan perubahan supplier terlebih dahulu. Setelah pemetaan diperbarui, buka supplier yang benar untuk mencatat nota.");
       return;
     }
+    if (!final && receiptForm.details.some(detail => detail.shortage_action)) {
+      setError("Keputusan sisa qty, termasuk stok gudang, hanya disimpan saat Konfirmasi final.");
+      return;
+    }
     const alreadyReceivedDetail = receiptForm.details.find(detail => (
       detail.po_detail_id
       && Number(detail.qty_diterima || 0) > 0
