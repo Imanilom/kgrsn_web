@@ -217,7 +217,7 @@ export default function PODetail() {
 
   const openSupplierReceipt = (supplier) => {
     if (!supplier.has_remaining_qty) {
-      setError("Sisa PO untuk supplier ini sudah 0. Nota tidak dapat dicatat ulang.");
+      setError("Tidak ada sisa qty yang perlu dicatat untuk supplier ini. Periksa status pembelian dan stok gudang di ringkasan PO.");
       return;
     }
     setReceiptSupplierId(supplier.supplier_id);
@@ -1147,7 +1147,9 @@ export default function PODetail() {
                             <td>{!detail.po_detail_id
                               ? "Tambahan"
                               : isLockedFinalReceiptDetail(detail)
-                                ? "Sudah dicatat pada nota final"
+                                ? detail.shortage_action === "stock"
+                                  ? "Terpenuhi dari stok gudang"
+                                  : "Sudah dicatat pada nota final"
                               : Number(detail.qty_sisa || 0) <= 0
                                 ? "PO terpenuhi"
                                 : Number(detail.qty_diterima) <= 0

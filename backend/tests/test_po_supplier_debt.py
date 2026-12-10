@@ -1564,6 +1564,15 @@ class POSupplierDebtTests(unittest.TestCase):
         self.assertEqual(health["items"][0]["qty_rencana"], 5)
         self.assertEqual(health["items"][0]["qty_tidak_dibeli_stok_gudang"], 3)
         self.assertEqual(health["items"][0]["status"], "selesai_stok_gudang")
+        receipt_status = get_po_supplier_receipt_status(self.db, self.po)
+        supplier_receipt = receipt_status["suppliers"][0]
+        self.assertFalse(supplier_receipt["has_remaining_qty"])
+        self.assertEqual(supplier_receipt["details"][0]["qty_sisa_nota"], 0)
+        self.assertEqual(
+            supplier_receipt["details"][0]["qty_tidak_dibeli_stok_gudang"],
+            3,
+        )
+        self.assertEqual(supplier_receipt["details"][0]["shortage_action"], "stock")
 
     def test_shortage_follow_up_keeps_receipt_open_for_later_note(self):
         self.po.status = models.POStatus.approved
