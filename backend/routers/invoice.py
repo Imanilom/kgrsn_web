@@ -11,6 +11,11 @@ import models, schemas, auth
 from database import get_db
 from services.invoice_generator import generate_invoice_pdf, generate_invoice_pdf_with_margin
 from services.price_service import hitung_harga_jual
+from services.po_invoice_sync import recalculate_invoice_total
+from services.po_supplier_debt import (
+    refresh_po_supplier_receipt_statuses,
+    validate_po_detail_quantity,
+)
 
 router = APIRouter()
 
@@ -964,8 +969,27 @@ def update_invoice_detail(
     )
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice tidak ditemukan")
-    if invoice.status == models.InvoiceStatus.paid:
-        raise HTTPException(status_code=400, detail="Item pada invoice yang sudah lunas tidak dapat diedit")
+    if invoice.status in (models.InvoiceStatus.paid, models.InvoiceStatus.cancelled):
+        raise HTTPException(status_code=400, detail="Invoice lunas atau dibatalkan tidak dapat diedit")
+    if payload.qty is not None and payload.qty <= 0:
+        raise HTTPException(status_code=400, detail="Qty invoice harus lebih dari 0")
+    if any(
+        price is not None and price < 0
+        for price in (payload.harga_jual, payload.harga_beli)
+    ):
+        raise HTTPException(status_code=400, detail="Harga invoice tidak boleh negatif")
+    po_detail = None
+    if invoice.po_id and detail.po_detail_id:
+        po_detail = db.query(models.PODetail).filter(
+            models.PODetail.id == detail.po_detail_id
+        ).first()
+        if not po_detail or po_detail.po_id != invoice.po_id:
+            raise HTTPException(status_code=409, detail="Detail invoice tidak terhubung ke PO sumbernya")
+        if payload.qty is not None and payload.qty != po_detail.qty:
+            try:
+                validate_po_detail_quantity(db, po_detail, payload.qty)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
     if "supplier_id" in payload.model_fields_set:
         if payload.supplier_id is not None and not db.query(models.Supplier.id).filter(
             models.Supplier.id == payload.supplier_id,
@@ -990,30 +1014,56 @@ def update_invoice_detail(
 
     detail.subtotal = Decimal(str(detail.qty)) * Decimal(str(detail.harga_jual))
 
-    # Sinkronkan ke PO Detail dan Master Item / Master Harga agar data harga konsisten
-    if invoice.status != models.InvoiceStatus.paid and detail.po_detail_id:
-        po_det = db.query(models.PODetail).filter(models.PODetail.id == detail.po_detail_id).first()
-        if po_det:
+    if invoice.po_id and detail.po_detail_id:
+        if payload.nama_item is not None:
+            po_detail.nama_item_raw = detail.nama_item
+        if payload.qty is not None:
+            po_detail.qty = payload.qty
+            detail.qty_po = payload.qty
+        if payload.satuan is not None:
+            po_detail.satuan = detail.satuan
+        if payload.harga_beli is not None:
+            po_detail.harga_satuan = payload.harga_beli
+        if payload.harga_jual is not None:
+            po_detail.harga_jual = payload.harga_jual
+        po_detail.subtotal = Decimal(str(po_detail.qty or 0)) * Decimal(str(po_detail.harga_satuan or 0))
+        po = db.get(models.PurchaseOrder, invoice.po_id)
+        if po:
+            po.total_nilai = sum(
+                Decimal(str(item.qty or 0))
+                * Decimal(str(item.harga_jual or item.harga_satuan or 0))
+                for item in po.details
+            )
+            if payload.qty is not None:
+                refresh_po_supplier_receipt_statuses(db, po)
+    elif detail.po_detail_id:
+        # Preserve price synchronization for invoices generated from PO realizations.
+        po_detail = db.query(models.PODetail).filter(
+            models.PODetail.id == detail.po_detail_id
+        ).first()
+        if po_detail:
             if payload.harga_jual is not None:
-                po_det.harga_jual = payload.harga_jual
+                po_detail.harga_jual = payload.harga_jual
             if payload.harga_beli is not None:
-                po_det.harga_satuan = payload.harga_beli
-                po_det.subtotal = Decimal(str(po_det.qty or 0)) * Decimal(str(payload.harga_beli))
-            if po_det.item_id:
-                m_harga = db.query(models.MasterHarga).filter(
-                    models.MasterHarga.item_id == po_det.item_id,
-                    models.MasterHarga.berlaku_sampai.is_(None)
-                ).first()
-                if m_harga:
-                    if payload.harga_jual is not None:
-                        m_harga.harga_jual = payload.harga_jual
-                    if payload.harga_beli is not None:
-                        m_harga.harga_beli = payload.harga_beli
+                po_detail.harga_satuan = payload.harga_beli
+                po_detail.subtotal = Decimal(str(po_detail.qty or 0)) * Decimal(str(payload.harga_beli))
 
-    # Recalculate total invoice
-    total = sum(Decimal(str(d.subtotal or 0)) for d in invoice.details)
-    invoice.subtotal = total
-    invoice.total = total
+    if po_detail and po_detail.item_id:
+        m_harga = db.query(models.MasterHarga).filter(
+            models.MasterHarga.item_id == po_detail.item_id,
+            models.MasterHarga.berlaku_sampai.is_(None)
+        ).first()
+        if m_harga:
+            if payload.harga_jual is not None:
+                m_harga.harga_jual = payload.harga_jual
+            if payload.harga_beli is not None:
+                m_harga.harga_beli = payload.harga_beli
+
+    try:
+        recalculate_invoice_total(db, invoice)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     # Regenerate PDF Invoice
     if invoice.realisasi_id:

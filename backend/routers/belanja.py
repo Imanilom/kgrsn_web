@@ -231,6 +231,10 @@ def sync_po_and_invoice_from_belanja(
     """
     from routers.config import get_margin_persen
     from services.price_service import hitung_harga_jual
+    from services.po_invoice_sync import (
+        recalculate_invoice_total,
+        sync_invoice_detail_from_po,
+    )
 
     if po_ids is None:
         po_ids = [r[0] for r in db.query(models.BelanjaPOAlokasi.po_id).distinct().all()]
@@ -348,48 +352,38 @@ def sync_po_and_invoice_from_belanja(
         # Sinkronkan Invoices yang terhubung ke PO
         invs_for_po = invoices_by_po.get(po.id, [])
         for inv in invs_for_po:
-            # PENTING: Invoice yang sudah LUNAS (paid) tidak boleh diubah sama sekali
-            if inv.status == models.InvoiceStatus.paid:
+            if inv.status in (models.InvoiceStatus.paid, models.InvoiceStatus.cancelled):
                 continue
 
             inv_changed = False
             for inv_d in inv.details:
                 matching_d = next((x for x in po.details if x.id == inv_d.po_detail_id), None)
                 if matching_d:
-                    if inv.is_draft:
-                        planned_qty = Decimal(str(matching_d.qty or 0))
-                        if inv_d.qty != planned_qty or inv_d.qty_po != planned_qty:
-                            inv_d.qty = planned_qty
-                            inv_d.qty_po = planned_qty
-                            inv_d.subtotal = planned_qty * Decimal(str(inv_d.harga_jual or 0))
-                            inv_changed = True
-                    # Jika invoice sudah terbit (bukan draft), harga jual & subtotal dikunci!
-                    if not inv.is_draft:
-                        # Hanya update harga_beli untuk pencatatan margin internal jika berbeda,
-                        # tetapi JANGAN ubah harga_jual atau subtotal tagihan
-                        if inv_d.harga_beli != matching_d.harga_satuan:
-                            inv_d.harga_beli = matching_d.harga_satuan
-                    else:
-                        # Invoice masih draft / penawaran harga:
-                        if inv_d.harga_jual and inv_d.harga_jual > 0:
-                            if inv_d.harga_beli != matching_d.harga_satuan:
-                                inv_d.harga_beli = matching_d.harga_satuan
-                        else:
-                            if inv_d.harga_beli != matching_d.harga_satuan or inv_d.harga_jual != matching_d.harga_jual:
-                                inv_d.harga_beli = matching_d.harga_satuan
-                                inv_d.harga_jual = matching_d.harga_jual
-                                inv_d.subtotal = Decimal(str(inv_d.qty or 0)) * matching_d.harga_jual
-                                inv_changed = True
+                    old_values = (
+                        inv_d.nama_item,
+                        inv_d.qty,
+                        inv_d.qty_po,
+                        inv_d.satuan,
+                        inv_d.harga_beli,
+                        inv_d.harga_jual,
+                        inv_d.subtotal,
+                    )
+                    sync_invoice_detail_from_po(inv_d, matching_d)
+                    new_values = (
+                        inv_d.nama_item,
+                        inv_d.qty,
+                        inv_d.qty_po,
+                        inv_d.satuan,
+                        inv_d.harga_beli,
+                        inv_d.harga_jual,
+                        inv_d.subtotal,
+                    )
+                    inv_changed = inv_changed or old_values != new_values
 
-            # Hanya hitung ulang total & regenerasi PDF jika invoice berstatus draft dan ada perubahan harga jual
-            if inv_changed and inv.is_draft:
-                inv.subtotal = sum(Decimal(str(x.subtotal or 0)) for x in inv.details)
-                inv.total = inv.subtotal
+            if inv_changed:
+                recalculate_invoice_total(db, inv)
                 from routers.invoice import _generate_and_save_pdf
-                try:
-                    _generate_and_save_pdf(inv, db)
-                except Exception as e:
-                    print(f"Error regenerasi PDF invoice {inv.id}: {e}")
+                _generate_and_save_pdf(inv, db)
 
         # Sinkronkan PORealisasi
         rels_for_po = realisasis_by_po.get(po.id, [])

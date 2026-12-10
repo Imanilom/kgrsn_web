@@ -26,9 +26,15 @@ from services.po_supplier_debt import (
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
     reassign_po_supplier_details,
+    refresh_po_supplier_receipt_statuses,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
     set_future_dapur_item_supplier,
+    validate_po_detail_quantity,
+)
+from services.po_invoice_sync import (
+    recalculate_invoice_total,
+    sync_invoice_detail_from_po,
 )
 from routers.jadwal_pm import _limit_mingguan, _terpakai_mingguan, _terpakai_harian, _hitung_pagu_total_harian
 from routers.config import get_margin_persen
@@ -1112,6 +1118,7 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
 
     stock_shortages = db.query(
         models.POSupplierReceiptDetail.po_detail_id,
+        models.POSupplierReceipt.supplier_id,
         func.sum(models.POSupplierReceiptDetail.qty_kurang),
     ).join(
         models.POSupplierReceipt,
@@ -1120,12 +1127,22 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         models.POSupplierReceipt.po_id == po.id,
         models.POSupplierReceipt.is_final.is_(True),
         models.POSupplierReceiptDetail.shortage_action == "stock",
-    ).group_by(models.POSupplierReceiptDetail.po_detail_id).all()
-    stock_shortage_by_line = {
-        detail_id: Decimal(str(qty or 0))
-        for detail_id, qty in stock_shortages
-        if detail_id is not None
-    }
+    ).group_by(
+        models.POSupplierReceiptDetail.po_detail_id,
+        models.POSupplierReceipt.supplier_id,
+    ).all()
+    stock_shortage_by_line = {}
+    for detail_id, receipt_supplier_id, quantity in stock_shortages:
+        po_detail = po_detail_by_id.get(detail_id)
+        detail_supplier = (
+            resolve_supplier_for_po_detail(db, po_detail, po.dapur_id)
+            if po_detail else None
+        )
+        if detail_supplier and detail_supplier.id == receipt_supplier_id:
+            stock_shortage_by_line[detail_id] = (
+                stock_shortage_by_line.get(detail_id, Decimal(0))
+                + Decimal(str(quantity or 0))
+            )
 
     item_status = []
     for po_detail in po_details:
@@ -2451,6 +2468,14 @@ def update_po_detail(
     if po and po.status == models.POStatus.cancelled:
         raise HTTPException(status_code=400, detail="PO yang dibatalkan tidak dapat diedit")
 
+    if payload.qty is not None and payload.qty <= 0:
+        raise HTTPException(status_code=400, detail="Qty PO harus lebih dari 0")
+    if any(
+        price is not None and price < 0
+        for price in (payload.harga_satuan, payload.harga_jual)
+    ):
+        raise HTTPException(status_code=400, detail="Harga PO tidak boleh negatif")
+
     qty_changed = payload.qty is not None and payload.qty != detail.qty
     invoices = db.query(models.Invoice).options(
         selectinload(models.Invoice.details)
@@ -2458,16 +2483,18 @@ def update_po_detail(
         models.Invoice.po_id == detail.po_id,
         models.Invoice.status != models.InvoiceStatus.cancelled,
     ).all()
-    if qty_changed and any(
-        invoice.status == models.InvoiceStatus.paid or not invoice.is_draft
-        for invoice in invoices
-    ):
+    if any(invoice.status == models.InvoiceStatus.paid for invoice in invoices):
         raise HTTPException(
             status_code=409,
-            detail="Qty PO tidak dapat diubah karena invoice sudah diterbitkan atau lunas.",
+            detail="PO tidak dapat diedit karena invoice terkait sudah lunas.",
         )
-    
-    old_subtotal = detail.subtotal or Decimal(0)
+
+    if payload.qty is not None:
+        try:
+            validate_po_detail_quantity(db, detail, payload.qty)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     old_harga_satuan = detail.harga_satuan
     old_harga_jual = detail.harga_jual
 
@@ -2482,9 +2509,6 @@ def update_po_detail(
     detail.subtotal = new_qty * new_harga
     
     harga_changed = (detail.harga_satuan != old_harga_satuan) or (detail.harga_jual != old_harga_jual)
-    
-    if po:
-        po.total_nilai = (po.total_nilai or 0) - old_subtotal + detail.subtotal
         
     if harga_changed and detail.item_id:
         # Check current active MasterHarga
@@ -2533,39 +2557,34 @@ def update_po_detail(
             db.flush()
             from routers.master import _sync_po_prices_for_item
             _sync_po_prices_for_item(db, detail.item_id, hbeli, hjual)
-            
+
         if po:
             db.refresh(po)
     else:
         if po:
             _sync_po_details_from_master_harga(db, po)
 
-    # Sinkronkan invoice terkait jika ada HANYA untuk invoice DRAFT yang belum lunas
-    for inv in invoices:
-        # PENTING: Invoice yang sudah LUNAS (paid) atau sudah resmi terbit (bukan draft) TIDAK boleh diubah harganya
-        if inv.status == models.InvoiceStatus.paid or not inv.is_draft:
-            continue
+    if po:
+        po.total_nilai = sum(
+            Decimal(str(item.qty or 0))
+            * Decimal(str(item.harga_jual or item.harga_satuan or 0))
+            for item in po.details
+        )
+        if qty_changed:
+            refresh_po_supplier_receipt_statuses(db, po)
 
-        inv_changed = False
+    # Keep every unpaid invoice linked to this PO aligned with its source detail.
+    for inv in invoices:
         for inv_d in inv.details:
             if inv_d.po_detail_id == detail.id:
-                planned_qty = Decimal(str(detail.qty or 0))
-                if inv_d.qty != planned_qty or inv_d.qty_po != planned_qty:
-                    inv_d.qty = planned_qty
-                    inv_d.qty_po = planned_qty
-                    inv_changed = True
-                inv_d.harga_beli = detail.harga_satuan
-                inv_d.harga_jual = detail.harga_jual or detail.harga_satuan
-                inv_d.subtotal = Decimal(str(inv_d.qty or 0)) * inv_d.harga_jual
-                inv_changed = True
-        if inv_changed:
-            inv.subtotal = sum(Decimal(str(x.subtotal or 0)) for x in inv.details)
-            inv.total = inv.subtotal
-            from routers.invoice import _generate_and_save_pdf
-            try:
-                _generate_and_save_pdf(inv, db)
-            except Exception:
-                pass
+                sync_invoice_detail_from_po(inv_d, detail)
+        try:
+            recalculate_invoice_total(db, inv)
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        from routers.invoice import _generate_and_save_pdf
+        _generate_and_save_pdf(inv, db)
 
     db.commit()
     db.refresh(detail)

@@ -30,6 +30,94 @@ def _confirmed_po_allocation_filter(po_id):
     )
 
 
+def _po_detail_received_qty(db: Session, po_detail: models.PODetail) -> Decimal:
+    received = db.query(
+        func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
+    ).join(
+        models.TransaksiBelanjDetail,
+        models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+    ).filter(
+        models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
+        models.BelanjaPOAlokasi.po_id == po_detail.po_id,
+        models.BelanjaPOAlokasi.status != "superseded",
+        _confirmed_po_allocation_filter(po_detail.po_id),
+    ).scalar()
+    return Decimal(str(received or 0))
+
+
+def _po_detail_stock_qty(db: Session, po_detail: models.PODetail) -> Decimal:
+    supplier = resolve_supplier_for_po_detail(
+        db, po_detail, po_detail.po.dapur_id if po_detail.po else None
+    )
+    if not supplier:
+        return Decimal(0)
+    quantity = db.query(
+        func.coalesce(func.sum(models.POSupplierReceiptDetail.qty_kurang), 0)
+    ).join(
+        models.POSupplierReceipt,
+        models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+    ).filter(
+        models.POSupplierReceipt.po_id == po_detail.po_id,
+        models.POSupplierReceipt.supplier_id == supplier.id,
+        models.POSupplierReceipt.is_final.is_(True),
+        models.POSupplierReceiptDetail.po_detail_id == po_detail.id,
+        models.POSupplierReceiptDetail.shortage_action == "stock",
+    ).scalar()
+    return Decimal(str(quantity or 0))
+
+
+def validate_po_detail_quantity(
+    db: Session,
+    po_detail: models.PODetail,
+    quantity: Decimal,
+) -> None:
+    received = _po_detail_received_qty(db, po_detail)
+    if quantity < received:
+        raise ValueError(
+            f"Qty PO tidak boleh kurang dari qty yang sudah diterima supplier "
+            f"({received} {po_detail.satuan or 'unit'})."
+        )
+
+
+def refresh_po_supplier_receipt_statuses(
+    db: Session,
+    po: models.PurchaseOrder,
+) -> None:
+    transactions = db.query(models.TransaksiBelanja).filter(
+        models.TransaksiBelanja.auto_po_id == po.id,
+        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+    ).all()
+    for transaction in transactions:
+        supplier_key = _supplier_key(
+            transaction.supplier.nama
+            if transaction.supplier else transaction.supplier_nama
+        )
+        supplier_details = [
+            detail for detail in po.details
+            if (
+                supplier := resolve_supplier_for_po_detail(db, detail, po.dapur_id)
+            )
+            and _supplier_key(supplier.nama) == supplier_key
+        ]
+        has_open_quantity = any(
+            Decimal(str(detail.qty or 0))
+            - _po_detail_received_qty(db, detail)
+            - _po_detail_stock_qty(db, detail)
+            > 0
+            for detail in supplier_details
+        )
+        if has_open_quantity:
+            transaction.receipt_status = "partial"
+            transaction.receipt_finalized_at = None
+        else:
+            transaction.receipt_status = "confirmed"
+            if transaction.receipt_finalized_at is None:
+                transaction.receipt_finalized_at = datetime.now()
+
+
 def _supplier_key(value):
     normalized = unicodedata.normalize("NFKD", value or "")
     return re.sub(r"[^a-z0-9]", "", normalized.encode("ascii", "ignore").decode("ascii").lower())
@@ -1602,22 +1690,6 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
         if Decimal(str(allocated or 0)) < Decimal(str(detail.qty or 0)):
             required_detail_ids.add(detail.id)
     _, unresolved = _po_detail_supplier_map(db, po, required_detail_ids)
-    stock_shortages = db.query(
-        models.POSupplierReceiptDetail.po_detail_id,
-        func.sum(models.POSupplierReceiptDetail.qty_kurang),
-    ).join(
-        models.POSupplierReceipt,
-        models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
-    ).filter(
-        models.POSupplierReceipt.po_id == po.id,
-        models.POSupplierReceipt.is_final.is_(True),
-        models.POSupplierReceiptDetail.shortage_action == "stock",
-    ).group_by(models.POSupplierReceiptDetail.po_detail_id).all()
-    stock_shortage_by_detail = {
-        detail_id: Decimal(str(qty or 0))
-        for detail_id, qty in stock_shortages
-        if detail_id is not None
-    }
     transactions = (
         db.query(models.TransaksiBelanja)
         .filter(models.TransaksiBelanja.auto_po_id == po.id)
@@ -1651,27 +1723,11 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
             and _supplier_key(supplier.nama) == transaction_supplier_key
         ]
         for po_detail in supplier_po_details:
-            received = db.query(
-                func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
-            ).join(
-                models.TransaksiBelanjDetail,
-                models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
-            ).join(
-                models.TransaksiBelanja,
-                models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
-            ).filter(
-                models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
-                models.BelanjaPOAlokasi.status != "superseded",
-                _confirmed_po_allocation_filter(po.id),
-            ).scalar()
-            qty_received = Decimal(str(received or 0))
+            qty_received = _po_detail_received_qty(db, po_detail)
             qty_planned = Decimal(str(po_detail.qty or 0))
-            qty_remaining = max(qty_planned - qty_received, Decimal(0))
-            qty_stock = min(
-                qty_remaining,
-                stock_shortage_by_detail.get(po_detail.id, Decimal(0)),
-            )
-            qty_remaining_for_receipt = max(qty_remaining - qty_stock, Decimal(0))
+            qty_remaining_po = max(qty_planned - qty_received, Decimal(0))
+            qty_stock = min(qty_remaining_po, _po_detail_stock_qty(db, po_detail))
+            qty_remaining_for_receipt = max(qty_remaining_po - qty_stock, Decimal(0))
             price = Decimal(str(po_detail.harga_satuan or 0))
             planned_price = db.query(models.POSupplierReceiptDetail.harga_rencana).join(
                 models.POSupplierReceipt,
@@ -1684,7 +1740,7 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
                 models.POSupplierReceipt.id,
                 models.POSupplierReceiptDetail.id,
             ).first()
-            estimated_remaining += qty_remaining * price
+            estimated_remaining += qty_remaining_for_receipt * price
             details.append({
                 "po_detail_id": po_detail.id,
                 "item_id": po_detail.item_id,
@@ -1692,10 +1748,11 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
                     po_detail.item.nama_item if po_detail.item else "Item PO"
                 ),
                 "satuan": po_detail.satuan,
-                "qty": float(qty_remaining),
+                "qty": float(qty_remaining_for_receipt),
                 "qty_rencana": float(qty_planned),
                 "qty_diterima": float(qty_received),
-                "qty_sisa": float(qty_remaining),
+                "qty_sisa": float(qty_remaining_for_receipt),
+                "qty_sisa_po": float(qty_remaining_po),
                 "qty_sisa_nota": float(qty_remaining_for_receipt),
                 "qty_tidak_dibeli_stok_gudang": float(qty_stock),
                 "has_receipt_record": po_detail.id in latest_receipt_detail_by_po_id,
@@ -1720,7 +1777,8 @@ def get_po_supplier_receipt_status(db: Session, po: models.PurchaseOrder):
                     if po_detail.id in latest_receipt_detail_by_po_id else 1
                 ),
                 "status_baris": (
-                    "selesai" if qty_remaining == 0
+                    "selesai_stok_gudang" if qty_remaining_for_receipt == 0 and qty_stock > 0
+                    else "selesai" if qty_remaining_po == 0
                     else "sebagian" if qty_received > 0
                     else "belum"
                 ),
@@ -2193,7 +2251,19 @@ def record_po_supplier_receipt(
     }
     late_receipt = transaction.receipt_status == "confirmed"
     if late_receipt and supplier_detail_ids.issubset(recorded_detail_ids):
-        raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi final.")
+        has_open_quantity = False
+        for po_detail_id in supplier_detail_ids:
+            po_detail = details_by_id[po_detail_id]
+            remaining = (
+                Decimal(str(po_detail.qty or 0))
+                - _po_detail_received_qty(db, po_detail)
+                - _po_detail_stock_qty(db, po_detail)
+            )
+            if remaining > 0:
+                has_open_quantity = True
+                break
+        if not has_open_quantity:
+            raise ValueError("Nota supplier untuk PO ini sudah dikonfirmasi final.")
 
     submitted_ids = [row.po_detail_id for row in payload.details if row.po_detail_id is not None]
     if len(submitted_ids) != len(set(submitted_ids)):
@@ -2227,27 +2297,7 @@ def record_po_supplier_receipt(
                 f"sama dengan satuan PO ({po_detail.satuan}). Sistem tidak melakukan konversi."
             )
 
-        if late_receipt and po_detail.id in recorded_detail_ids:
-            if row.qty_diterima > 0:
-                raise ValueError(
-                    f"{po_detail.nama_item_raw or 'Item PO'} sudah dicatat pada nota final."
-                )
-            continue
-
-        current_received = db.query(
-            func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
-        ).join(
-            models.TransaksiBelanjDetail,
-            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
-        ).join(
-            models.TransaksiBelanja,
-            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
-        ).filter(
-            models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
-            models.BelanjaPOAlokasi.status != "superseded",
-            _confirmed_po_allocation_filter(locked_po.id),
-        ).scalar()
-        current_received = Decimal(str(current_received or 0))
+        current_received = _po_detail_received_qty(db, po_detail)
         received_by_detail[po_detail.id] = current_received
         qty_diterima_po = _receipt_qty_in_po_unit(row)
         if row.qty_diterima > 0 and qty_diterima_po <= 0:
@@ -2256,21 +2306,29 @@ def record_po_supplier_receipt(
             )
         cumulative_received = current_received + qty_diterima_po
         planned_qty = Decimal(str(po_detail.qty or 0))
+        previous_stock_qty = _po_detail_stock_qty(db, po_detail)
+        remaining_for_receipt = max(
+            planned_qty - current_received - previous_stock_qty,
+            Decimal(0),
+        )
         if row.qty_diterima > 0 and current_received >= planned_qty:
             raise ValueError(
                 f"{po_detail.nama_item_raw or 'Item PO'} sudah terpenuhi: "
                 f"{current_received} {po_detail.satuan or 'unit'} diterima dari PO. "
                 "Jangan catat ulang qty yang sudah dibeli."
             )
-        if cumulative_received > planned_qty:
+        if qty_diterima_po > remaining_for_receipt:
             raise ValueError(
-                f"Qty diterima melebihi sisa PO untuk "
+                f"Qty nota melebihi sisa PO yang belum diterima atau dipenuhi stok untuk "
                 f"{po_detail.nama_item_raw or 'item'}."
             )
         if row.qty_diterima > 0:
             has_received_qty = True
 
-        shortage = max(planned_qty - cumulative_received, Decimal(0))
+        shortage = max(
+            planned_qty - cumulative_received - previous_stock_qty,
+            Decimal(0),
+        )
         line_shortages[po_detail.id] = shortage
         action = row.shortage_action if final and shortage > 0 else None
         if final and shortage > 0:
@@ -2450,7 +2508,7 @@ def record_po_supplier_receipt(
             Decimal(0),
         )
         if action in {"cancel", "transfer"}:
-            po_detail.qty = received_total
+            po_detail.qty = received_total + _po_detail_stock_qty(db, po_detail)
             po_detail.subtotal = received_total * Decimal(str(po_detail.harga_satuan or 0))
             if action == "transfer":
                 target_po = decision["target_po"]

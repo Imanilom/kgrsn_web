@@ -12,6 +12,7 @@ import models
 import schemas
 from database import Base
 from routers.belanja import adjust_po_transaction
+from routers.invoice import update_invoice_detail
 from routers.po import update_po_detail
 
 
@@ -178,18 +179,33 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.assertEqual(invoice_detail.subtotal, Decimal("325.00"))
         self.assertEqual(invoice.total, Decimal("325.00"))
 
-    def test_po_quantity_update_rejects_already_issued_invoice(self):
+    def test_po_quantity_update_syncs_unpaid_issued_invoice(self):
         invoice = models.Invoice(
             nomor_invoice="INV-PO-ISSUED",
             po_id=self.po.id,
             dapur_id=self.po.dapur_id,
             tanggal_invoice=date(2026, 12, 1),
+            subtotal=Decimal("1300"),
+            total=Decimal("1300"),
             is_draft=False,
         )
         self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            urutan=0,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("2"),
+            qty_po=Decimal("2"),
+            satuan="kg",
+            harga_beli=Decimal("500"),
+            harga_jual=Decimal("650"),
+            subtotal=Decimal("1300"),
+        ))
         self.db.commit()
 
-        with self.assertRaises(HTTPException) as raised:
+        with patch("routers.invoice._generate_and_save_pdf"):
             update_po_detail(
                 self.po_detail.id,
                 schemas.PODetailUpdate(qty=Decimal("2.5")),
@@ -197,8 +213,62 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
                 SimpleNamespace(id=1),
             )
 
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(self.po_detail.qty, Decimal("2"))
+        invoice_detail = self.db.query(models.InvoiceDetail).filter_by(
+            invoice_id=invoice.id
+        ).one()
+        self.assertEqual(self.po_detail.qty, Decimal("2.5"))
+        self.assertEqual(invoice_detail.qty, Decimal("2.5"))
+        self.assertEqual(invoice_detail.qty_po, Decimal("2.5"))
+        self.assertEqual(invoice.total, Decimal("1625.0"))
+        self.assertEqual(self.po.total_nilai, Decimal("1625.0"))
+
+    def test_unpaid_invoice_detail_edits_sync_back_to_po(self):
+        invoice = models.Invoice(
+            nomor_invoice="INV-PO-EDIT-BACK",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=date(2026, 12, 1),
+            subtotal=Decimal("1300"),
+            total=Decimal("1300"),
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        invoice_detail = models.InvoiceDetail(
+            invoice_id=invoice.id,
+            urutan=0,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("2"),
+            qty_po=Decimal("2"),
+            satuan="kg",
+            harga_beli=Decimal("500"),
+            harga_jual=Decimal("650"),
+            subtotal=Decimal("1300"),
+        )
+        self.db.add(invoice_detail)
+        self.db.commit()
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            update_invoice_detail(
+                invoice_detail.id,
+                schemas.InvoiceDetailUpdate(
+                    nama_item="Beras Premium",
+                    qty=Decimal("2.5"),
+                    satuan="kg",
+                    harga_beli=Decimal("550"),
+                    harga_jual=Decimal("700"),
+                ),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+        self.assertEqual(self.po_detail.nama_item_raw, "Beras Premium")
+        self.assertEqual(self.po_detail.qty, Decimal("2.5"))
+        self.assertEqual(self.po_detail.harga_satuan, Decimal("550"))
+        self.assertEqual(self.po_detail.harga_jual, Decimal("700"))
+        self.assertEqual(self.po.total_nilai, Decimal("1750.0"))
+        self.assertEqual(invoice.total, Decimal("1750.0"))
 
     def test_price_and_supplier_update_sync_allocation_po_and_debt(self):
         debt = models.HutangSupplier(

@@ -31,6 +31,7 @@ from routers.po import (
     reassign_po_supplier_mappings,
     save_po_future_supplier_preference,
     save_po_supplier_mapping,
+    update_po_detail,
 )
 from services.po_supplier_debt import (
     apply_po_price_impacts,
@@ -1573,6 +1574,96 @@ class POSupplierDebtTests(unittest.TestCase):
             3,
         )
         self.assertEqual(supplier_receipt["details"][0]["shortage_action"], "stock")
+
+    def test_quantity_edit_reopens_final_receipt_for_remaining_supplier_qty(self):
+        self.po.status = models.POStatus.approved
+        self.po_detail.harga_jual = Decimal("1200")
+        create_provisional_supplier_purchases(self.db, self.po, user_id=1)
+        self.db.commit()
+
+        transaction = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 2),
+                nomor_nota="NOTA-STOCK-INITIAL",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("2"),
+                    harga_satuan=Decimal("1000"),
+                    shortage_action="stock",
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        invoice = models.Invoice(
+            nomor_invoice="INV-PO-REOPEN",
+            po_id=self.po.id,
+            dapur_id=self.po.dapur_id,
+            tanggal_invoice=date(2026, 12, 2),
+            subtotal=Decimal("6000"),
+            total=Decimal("6000"),
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        invoice_detail = models.InvoiceDetail(
+            invoice_id=invoice.id,
+            urutan=0,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("5"),
+            qty_po=Decimal("5"),
+            satuan="kg",
+            harga_beli=Decimal("1000"),
+            harga_jual=Decimal("1200"),
+            subtotal=Decimal("6000"),
+        )
+        self.db.add(invoice_detail)
+        self.db.commit()
+
+        with patch("routers.invoice._generate_and_save_pdf"):
+            update_po_detail(
+                self.po_detail.id,
+                schemas.PODetailUpdate(qty=Decimal("6")),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+        status = get_po_supplier_receipt_status(self.db, self.po)
+        self.assertEqual(transaction.receipt_status, "partial")
+        self.assertTrue(status["suppliers"][0]["has_remaining_qty"])
+        self.assertEqual(status["suppliers"][0]["details"][0]["qty_sisa"], 1)
+        self.assertEqual(invoice_detail.qty, Decimal("6"))
+        self.assertEqual(invoice.total, Decimal("7200.0"))
+
+        record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier.id,
+                tanggal_nota=date(2026, 12, 3),
+                nomor_nota="NOTA-STOCK-SUPPLEMENT",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=self.po_detail.id,
+                    qty_diterima=Decimal("1"),
+                    harga_satuan=Decimal("1000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        self.assertEqual(transaction.receipt_status, "confirmed")
+        self.assertEqual(transaction.total, Decimal("3000.00"))
+        self.assertFalse(
+            get_po_supplier_receipt_status(self.db, self.po)["suppliers"][0]["has_remaining_qty"]
+        )
 
     def test_shortage_follow_up_keeps_receipt_open_for_later_note(self):
         self.po.status = models.POStatus.approved

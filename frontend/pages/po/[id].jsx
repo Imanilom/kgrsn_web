@@ -329,7 +329,7 @@ export default function PODetail() {
   };
 
   const isLockedFinalReceiptDetail = detail => (
-    detail.late_receipt && detail.has_receipt_record
+    detail.has_receipt_record && Number(detail.qty_sisa || 0) <= 0
   );
 
   const receiptTotal = receiptForm.details.reduce(
@@ -1150,6 +1150,9 @@ export default function PODetail() {
                                 ? detail.shortage_action === "stock"
                                   ? "Terpenuhi dari stok gudang"
                                   : "Sudah dicatat pada nota final"
+                              : Number(detail.qty_tidak_dibeli_stok_gudang || 0) > 0
+                                && Number(detail.qty_sisa || 0) <= 0
+                                ? "Terpenuhi dari stok gudang"
                               : Number(detail.qty_sisa || 0) <= 0
                                 ? "PO terpenuhi"
                                 : Number(detail.qty_diterima) <= 0
