@@ -2489,7 +2489,9 @@ def update_po_detail(
             detail="PO tidak dapat diedit karena invoice terkait sudah lunas.",
         )
 
-    if payload.qty is not None:
+    # An unpaid invoice is regenerated from the corrected PO quantity; retain
+    # actual purchase records even when their quantity now exceeds the PO.
+    if payload.qty is not None and not invoices:
         try:
             validate_po_detail_quantity(db, detail, payload.qty)
         except ValueError as exc:
