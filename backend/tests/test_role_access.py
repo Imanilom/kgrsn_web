@@ -1,9 +1,16 @@
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 import models
+import schemas
 from auth import has_role_access
+from database import Base
 from routers.notifikasi import NotificationOut
+from routers.supplier import create_supplier
 
 
 class RoleAccessTests(unittest.TestCase):
@@ -65,7 +72,27 @@ class RoleAccessTests(unittest.TestCase):
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/notifikasi/"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/notifikasi/12/read"))
         self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "PUT", "/api/notifikasi/read-all"))
+        self.assertTrue(has_role_access(models.UserRole.admin_koperasi, "POST", "/api/supplier/"))
+        self.assertFalse(has_role_access(models.UserRole.auditor, "POST", "/api/supplier/"))
         self.assertFalse(has_role_access(models.UserRole.admin_koperasi, "GET", "/api/analitik-dapur/summary"))
+
+    def test_create_supplier_autogenerates_unique_kode_when_omitted(self):
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        db = sessionmaker(bind=engine)()
+        try:
+            db.add(models.Supplier(kode="SUP0001", nama="Supplier Lama"))
+            db.commit()
+            created = create_supplier(
+                schemas.SupplierCreate(nama="Supplier Baru Pasar"),
+                db=db,
+                _=SimpleNamespace(id=1, role=models.UserRole.admin_koperasi),
+            )
+            self.assertEqual(created.nama, "Supplier Baru Pasar")
+            self.assertEqual(created.kode, "SUP0002")
+        finally:
+            db.close()
+            engine.dispose()
 
     def test_notification_out_handles_nullable_fields(self):
         notif = models.Notification(

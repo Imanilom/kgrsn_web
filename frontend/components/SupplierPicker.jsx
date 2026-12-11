@@ -31,8 +31,10 @@ export default function SupplierPicker({
   const [createError, setCreateError] = useState("");
 
   const containerRef = useRef(null);
+  const dropdownRef = useRef(null);
   const searchInputRef = useRef(null);
   const namaInputRef = useRef(null);
+  const [menuStyle, setMenuStyle] = useState(null);
 
   const selectedSupplier = useMemo(() => {
     if (value == null || value === "") return null;
@@ -56,14 +58,43 @@ export default function SupplierPicker({
   }, [suppliers, search]);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      setMenuStyle(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const openUpward = spaceBelow < 240 && rect.top > spaceBelow;
+      setMenuStyle({
+        position: "fixed",
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 250) - 8)),
+        width: Math.max(rect.width, 240),
+        maxWidth: "calc(100vw - 16px)",
+        ...(openUpward
+          ? { bottom: window.innerHeight - rect.top + 4 }
+          : { top: rect.bottom + 4 }),
+        zIndex: 1050,
+      });
+    };
+    updatePosition();
     const handleOutside = (event) => {
-      if (containerRef.current && !containerRef.current.contains(event.target)) {
+      if (
+        containerRef.current && !containerRef.current.contains(event.target)
+        && (!dropdownRef.current || !dropdownRef.current.contains(event.target))
+      ) {
         setOpen(false);
       }
     };
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
   }, [open]);
 
   useEffect(() => {
@@ -181,17 +212,20 @@ export default function SupplierPicker({
 
       {open && (
         <div
+          ref={dropdownRef}
           style={{
-            position: "absolute",
-            top: "calc(100% + 4px)",
-            left: 0,
-            right: 0,
-            minWidth: 240,
+            ...(menuStyle || {
+              position: "absolute",
+              top: "calc(100% + 4px)",
+              left: 0,
+              right: 0,
+              minWidth: 240,
+              zIndex: 1050,
+            }),
             background: "white",
             border: "1px solid var(--color-border)",
             borderRadius: 10,
             boxShadow: "0 12px 28px rgba(15, 23, 42, 0.14)",
-            zIndex: 950,
             overflow: "hidden",
           }}
         >

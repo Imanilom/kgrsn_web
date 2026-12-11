@@ -1486,6 +1486,105 @@ def create_belanja(
     }
 
 
+def _reconcile_transaction_receipts(db: Session, transaction: models.TransaksiBelanja, affected_po_ids: set[int]) -> None:
+    """Keep PO supplier receipt rows and statuses aligned after editing a purchase transaction."""
+    from services.po_supplier_debt import refresh_po_supplier_receipt_statuses
+
+    receipts = (
+        db.query(models.POSupplierReceipt)
+        .filter(models.POSupplierReceipt.transaksi_id == transaction.id)
+        .all()
+    )
+    if receipts:
+        receipt_ids = [receipt.id for receipt in receipts]
+        receipt_details = (
+            db.query(models.POSupplierReceiptDetail)
+            .filter(models.POSupplierReceiptDetail.receipt_id.in_(receipt_ids))
+            .all()
+        )
+        alloc_rows = (
+            db.query(models.BelanjaPOAlokasi)
+            .join(
+                models.TransaksiBelanjDetail,
+                models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+            )
+            .filter(
+                models.TransaksiBelanjDetail.transaksi_id == transaction.id,
+                models.BelanjaPOAlokasi.status != "superseded",
+            )
+            .all()
+        )
+        alloc_by_po_detail = {}
+        for alloc in alloc_rows:
+            entry = alloc_by_po_detail.setdefault(
+                alloc.po_detail_id,
+                {"qty": Decimal(0), "subtotal": Decimal(0), "price": Decimal(0)},
+            )
+            entry["qty"] += Decimal(str(alloc.qty_alokasi or 0))
+            entry["subtotal"] += Decimal(str(alloc.subtotal or 0))
+            entry["price"] = Decimal(str(alloc.harga_satuan or 0))
+
+        extra_names = {
+            (row[0] or "").strip().casefold()
+            for row in db.query(models.TransaksiBelanjDetail.nama_item)
+            .join(
+                models.BelanjaPOTambahan,
+                models.BelanjaPOTambahan.detail_id == models.TransaksiBelanjDetail.id,
+            )
+            .filter(models.TransaksiBelanjDetail.transaksi_id == transaction.id)
+            .all()
+        }
+
+        receipt_rows_by_po_detail = {}
+        for receipt_detail in receipt_details:
+            if receipt_detail.po_detail_id is None:
+                name_key = (receipt_detail.nama_item or "").strip().casefold()
+                if name_key not in extra_names:
+                    db.delete(receipt_detail)
+                continue
+            alloc_info = alloc_by_po_detail.get(receipt_detail.po_detail_id)
+            if not alloc_info or alloc_info["qty"] <= 0:
+                db.delete(receipt_detail)
+                continue
+            receipt_rows_by_po_detail.setdefault(
+                receipt_detail.po_detail_id, []
+            ).append(receipt_detail)
+
+        for po_detail_id, rows in receipt_rows_by_po_detail.items():
+            if len(rows) != 1:
+                continue
+            alloc_info = alloc_by_po_detail[po_detail_id]
+            row = rows[0]
+            factor = Decimal(str(row.faktor_konversi or 1))
+            if factor <= 0:
+                factor = Decimal(1)
+            row.qty_diterima = (alloc_info["qty"] / factor).quantize(Decimal("0.001"))
+            row.subtotal = alloc_info["subtotal"].quantize(Decimal("0.01"))
+            if row.qty_diterima > 0:
+                row.harga_satuan = (row.subtotal / row.qty_diterima).quantize(Decimal("0.01"))
+
+        db.flush()
+        for receipt in receipts:
+            remaining = db.query(models.POSupplierReceiptDetail.id).filter(
+                models.POSupplierReceiptDetail.receipt_id == receipt.id
+            ).first()
+            if not remaining:
+                db.delete(receipt)
+
+    po_ids = set(affected_po_ids)
+    if transaction.auto_po_id:
+        po_ids.add(transaction.auto_po_id)
+    if po_ids:
+        pos = (
+            db.query(models.PurchaseOrder)
+            .options(selectinload(models.PurchaseOrder.details))
+            .filter(models.PurchaseOrder.id.in_(po_ids))
+            .all()
+        )
+        for po in pos:
+            refresh_po_supplier_receipt_statuses(db, po)
+
+
 @router.put("/{transaksi_id}")
 def update_belanja(
     transaksi_id: int,
@@ -1529,6 +1628,8 @@ def update_belanja(
     
     # Kumpulkan po_id lama sebelum alokasi dihapus
     affected_po_ids = set()
+    if t.auto_po_id:
+        affected_po_ids.add(t.auto_po_id)
     existing_detail_ids = [detail.id for detail in t.details]
     for detail in t.details:
         for alok in detail.alokasi:
@@ -1572,6 +1673,7 @@ def update_belanja(
 
     # Sinkronisasi harga aktual beli ke PO, Invoice, dan MasterHarga
     db.flush()
+    _reconcile_transaction_receipts(db, t, affected_po_ids)
     if affected_po_ids:
         sync_po_and_invoice_from_belanja(db, list(affected_po_ids), current_user.id)
 
@@ -1660,16 +1762,41 @@ def delete_belanja(
             db.delete(hutang)
 
     affected_po_ids = set()
+    if t.auto_po_id:
+        affected_po_ids.add(t.auto_po_id)
     for detail in t.details:
         for alok in detail.alokasi:
             affected_po_ids.add(alok.po_id)
         for alok in detail.alokasi_tambahan:
             affected_po_ids.add(alok.po_id)
 
+    receipt_ids = [
+        row[0]
+        for row in db.query(models.POSupplierReceipt.id).filter(
+            models.POSupplierReceipt.transaksi_id == t.id
+        ).all()
+    ]
+    if receipt_ids:
+        db.query(models.POSupplierReceiptDetail).filter(
+            models.POSupplierReceiptDetail.receipt_id.in_(receipt_ids)
+        ).delete(synchronize_session=False)
+        db.query(models.POSupplierReceipt).filter(
+            models.POSupplierReceipt.id.in_(receipt_ids)
+        ).delete(synchronize_session=False)
+
     db.delete(t)
     db.flush()
 
     if affected_po_ids:
+        from services.po_supplier_debt import refresh_po_supplier_receipt_statuses
+        pos = (
+            db.query(models.PurchaseOrder)
+            .options(selectinload(models.PurchaseOrder.details))
+            .filter(models.PurchaseOrder.id.in_(affected_po_ids))
+            .all()
+        )
+        for po in pos:
+            refresh_po_supplier_receipt_statuses(db, po)
         sync_po_and_invoice_from_belanja(db, list(affected_po_ids), current_user.id)
 
     db.commit()

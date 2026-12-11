@@ -11,9 +11,14 @@ from sqlalchemy.orm import sessionmaker
 import models
 import schemas
 from database import Base
-from routers.belanja import adjust_po_transaction
+from routers.belanja import adjust_po_transaction, update_belanja
 from routers.invoice import update_invoice_detail
-from routers.po import update_po_detail
+from routers.po import save_po_supplier_mapping, update_po_detail
+from services.po_supplier_debt import (
+    create_provisional_supplier_purchases,
+    get_po_supplier_receipt_status,
+    record_po_supplier_receipt,
+)
 
 
 class BelanjaPOAdjustmentTests(unittest.TestCase):
@@ -363,6 +368,242 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.assertEqual(self.transaction.total, Decimal("1000"))
         self.assertEqual(self.detail.harga_satuan, Decimal("500"))
         self.assertEqual(self.allocation.subtotal, Decimal("1000"))
+
+    def test_deleting_item_from_confirmed_po_belanja_reopens_item_for_other_supplier(self):
+        curry_item = models.MasterItem(
+            kode_item="ITEM-CURRY",
+            nama_item="Golden Curry",
+            satuan="pcs",
+        )
+        self.db.add(curry_item)
+        self.db.flush()
+        curry_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=curry_item.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Golden Curry",
+            qty=Decimal("10"),
+            satuan="pcs",
+            harga_satuan=Decimal("30000"),
+            harga_jual=Decimal("34500"),
+            subtotal=Decimal("300000"),
+        )
+        self.po_detail.supplier_id = self.supplier_awal.id
+        self.db.add(curry_detail)
+        self.db.flush()
+
+        # Simulate confirmed receipt on both items under supplier_awal
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 6, 10, 0, 0)
+        self.transaction.receipt_finalized_at = datetime(2026, 12, 6, 10, 0, 0)
+        self.transaction.receipt_status = "confirmed"
+        self.transaction.total = Decimal("301000")
+        curry_tx_detail = models.TransaksiBelanjDetail(
+            transaksi_id=self.transaction.id,
+            item_id=curry_item.id,
+            nama_item="Golden Curry",
+            satuan="pcs",
+            qty_beli=Decimal("10"),
+            harga_satuan=Decimal("30000"),
+            subtotal=Decimal("300000"),
+        )
+        self.db.add(curry_tx_detail)
+        self.db.flush()
+        self.db.add(models.BelanjaPOAlokasi(
+            detail_id=curry_tx_detail.id,
+            po_id=self.po.id,
+            po_detail_id=curry_detail.id,
+            qty_alokasi=Decimal("10"),
+            harga_satuan=Decimal("30000"),
+            subtotal=Decimal("300000"),
+        ))
+        receipt = models.POSupplierReceipt(
+            transaksi_id=self.transaction.id,
+            po_id=self.po.id,
+            supplier_id=self.supplier_awal.id,
+            nomor_nota="NOTA-YOGYA-1",
+            tanggal_nota=date(2026, 12, 6),
+            is_final=True,
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        self.db.add_all([
+            models.POSupplierReceiptDetail(
+                receipt_id=receipt.id,
+                po_detail_id=self.po_detail.id,
+                nama_item="Beras",
+                satuan="kg",
+                qty_diterima=Decimal("2"),
+                harga_satuan=Decimal("500"),
+                subtotal=Decimal("1000"),
+            ),
+            models.POSupplierReceiptDetail(
+                receipt_id=receipt.id,
+                po_detail_id=curry_detail.id,
+                item_id=curry_item.id,
+                nama_item="Golden Curry",
+                satuan="pcs",
+                qty_diterima=Decimal("10"),
+                harga_satuan=Decimal("30000"),
+                subtotal=Decimal("300000"),
+            ),
+        ])
+        self.db.commit()
+
+        # User edits transaction and removes Golden Curry (keeps only Beras)
+        update_belanja(
+            self.transaction.id,
+            {
+                "tanggal_belanja": "2026-12-06",
+                "supplier_id": self.supplier_awal.id,
+                "is_lunas": False,
+                "details": [{
+                    "item_id": None,
+                    "nama_item": "Beras",
+                    "satuan": "kg",
+                    "qty_beli": 2,
+                    "harga_satuan": 500,
+                    "alokasi": [{
+                        "po_id": self.po.id,
+                        "po_detail_id": self.po_detail.id,
+                        "qty_alokasi": 2,
+                    }],
+                }],
+            },
+            db=self.db,
+            current_user=SimpleNamespace(id=1, role=models.UserRole.admin),
+        )
+
+        self.db.refresh(self.transaction)
+        self.assertEqual(self.transaction.receipt_status, "partial")
+        self.assertIsNone(self.transaction.receipt_finalized_at)
+        remaining_curry_receipt = self.db.query(models.POSupplierReceiptDetail).filter_by(
+            po_detail_id=curry_detail.id
+        ).all()
+        self.assertEqual(remaining_curry_receipt, [])
+
+        # Now user maps Golden Curry to supplier_baru and records its nota there
+        mapped = save_po_supplier_mapping(
+            self.po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=curry_detail.id,
+                supplier_id=self.supplier_baru.id,
+            ),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
+        new_supplier_row = next(
+            row for row in mapped["suppliers"]
+            if row["supplier_id"] == self.supplier_baru.id
+        )
+        self.assertTrue(new_supplier_row["has_remaining_qty"])
+        self.assertEqual(new_supplier_row["details"][0]["po_detail_id"], curry_detail.id)
+
+        recorded = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier_baru.id,
+                tanggal_nota=date(2026, 12, 6),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=curry_detail.id,
+                    qty_diterima=Decimal("10"),
+                    harga_satuan=Decimal("28000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.assertEqual(recorded.receipt_status, "confirmed")
+
+    def test_receipt_status_surfaces_unresolved_estimate_and_uncreated_resolved_supplier(self):
+        unmapped_item = models.MasterItem(
+            kode_item="ITEM-KALDU",
+            nama_item="Kaldu Jamur",
+            satuan="pcs",
+        )
+        mapped_item = models.MasterItem(
+            kode_item="ITEM-CURRY-2",
+            nama_item="Curry Lain",
+            satuan="pcs",
+        )
+        self.db.add_all([unmapped_item, mapped_item])
+        self.db.flush()
+
+        # Kaldu Jamur has an unconfirmed estimate allocation in self.transaction, but no resolved supplier
+        kaldu_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=unmapped_item.id,
+            supplier_id=None,
+            nama_item_raw="Kaldu Jamur",
+            qty=Decimal("2"),
+            satuan="pcs",
+            harga_satuan=Decimal("50000"),
+            harga_jual=Decimal("60000"),
+            subtotal=Decimal("100000"),
+        )
+        # Curry Lain resolves to supplier_baru, but supplier_baru has no auto_po_id transaction yet
+        curry_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=mapped_item.id,
+            supplier_id=self.supplier_baru.id,
+            nama_item_raw="Curry Lain",
+            qty=Decimal("5"),
+            satuan="pcs",
+            harga_satuan=Decimal("20000"),
+            harga_jual=Decimal("23000"),
+            subtotal=Decimal("100000"),
+        )
+        self.db.add_all([kaldu_detail, curry_detail])
+        self.db.flush()
+        kaldu_tx_detail = models.TransaksiBelanjDetail(
+            transaksi_id=self.transaction.id,
+            item_id=unmapped_item.id,
+            nama_item="Kaldu Jamur",
+            satuan="pcs",
+            qty_beli=Decimal("2"),
+            harga_satuan=Decimal("50000"),
+            subtotal=Decimal("100000"),
+        )
+        self.db.add(kaldu_tx_detail)
+        self.db.flush()
+        self.db.add(models.BelanjaPOAlokasi(
+            detail_id=kaldu_tx_detail.id,
+            po_id=self.po.id,
+            po_detail_id=kaldu_detail.id,
+            qty_alokasi=Decimal("2"),
+            harga_satuan=Decimal("50000"),
+            subtotal=Decimal("100000"),
+        ))
+        self.db.commit()
+
+        status = get_po_supplier_receipt_status(self.db, self.po)
+        unresolved_ids = {item["po_detail_id"] for item in status["unresolved"]}
+        self.assertIn(kaldu_detail.id, unresolved_ids)
+        supplier_baru_entry = next(
+            (row for row in status["suppliers"] if row["supplier_id"] == self.supplier_baru.id),
+            None,
+        )
+        self.assertIsNotNone(supplier_baru_entry)
+        self.assertTrue(supplier_baru_entry["has_remaining_qty"])
+        self.assertEqual(supplier_baru_entry["details"][0]["po_detail_id"], curry_detail.id)
+
+        # Recording receipt directly on supplier_baru auto-creates its provisional transaction and succeeds
+        recorded = record_po_supplier_receipt(
+            self.db,
+            self.po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier_baru.id,
+                tanggal_nota=date(2026, 12, 6),
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=curry_detail.id,
+                    qty_diterima=Decimal("5"),
+                    harga_satuan=Decimal("20000"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.assertEqual(recorded.receipt_status, "confirmed")
 
 
 if __name__ == "__main__":

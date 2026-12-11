@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, useCallback, useMemo, memo } from "react";
 import { useRouter } from "next/router";
-import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi, belanjaApi } from "@/lib/api";
+import { poApi, invoiceApi, sjApi, hargaApi, jadwalPMApi, configApi, supplierApi, belanjaApi, getApiErrorMessage } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
 import SupplierPicker from "@/components/SupplierPicker";
@@ -25,6 +25,7 @@ export default function PODetail() {
   const [syncingSupplierReceipts, setSyncingSupplierReceipts] = useState(false);
   const [draftPurchaseOrders, setDraftPurchaseOrders] = useState([]);
   const [selectedSupplierByDetail, setSelectedSupplierByDetail] = useState({});
+  const [changingSupplierDetailId, setChangingSupplierDetailId] = useState(null);
   const [receiptSupplierId, setReceiptSupplierId] = useState(null);
   const [savingReceiptMappings, setSavingReceiptMappings] = useState(false);
   const [receiptForm, setReceiptForm] = useState({ tanggal_nota: new Date().toISOString().slice(0, 10), nomor_nota: "", details: [] });
@@ -55,8 +56,10 @@ export default function PODetail() {
   // Add item state
   const [addMode, setAddMode] = useState("catalog"); // "catalog" | "manual"
   const [addSearch, setAddSearch] = useState("");
-  const [addManual, setAddManual] = useState({ nama_item: "", satuan: "pcs", qty: "", harga_satuan: "", harga_jual: "" });
+  const [addManual, setAddManual] = useState({ nama_item: "", satuan: "pcs", qty: "", harga_satuan: "", harga_jual: "", supplier_id: null, supplier_name: "" });
   const [addCatalogItem, setAddCatalogItem] = useState(null);
+  const [addSupplierId, setAddSupplierId] = useState(null);
+  const [addSupplierName, setAddSupplierName] = useState("");
   const [addQty, setAddQty] = useState("");
   const [addSaving, setAddSaving] = useState(false);
 
@@ -173,6 +176,14 @@ export default function PODetail() {
     catch (err) { setError(err.response?.data?.detail || "Gagal approve"); }
   };
 
+  const handleSupplierCreated = useCallback((created) => {
+    if (!created?.id) return;
+    setSupplierList(current => {
+      if (current.some(item => String(item.id) === String(created.id))) return current;
+      return [...current, created].sort((a, b) => (a.nama || "").localeCompare(b.nama || "", "id"));
+    });
+  }, []);
+
   const saveSupplierMapping = async (item) => {
     const supplierId = Number(selectedSupplierByDetail[item.po_detail_id]);
     if (!supplierId) {
@@ -180,18 +191,24 @@ export default function PODetail() {
       return;
     }
     try {
+      setError("");
       const result = await poApi.saveSupplierMapping(id, {
         po_detail_id: item.po_detail_id,
         supplier_id: supplierId,
       });
       setSupplierReceiptStatus(result.data);
+      setChangingSupplierDetailId(null);
+      try {
+        const health = await poApi.belanjaHealth(id);
+        setPurchaseHealth(health.data);
+      } catch { /* ignore secondary refresh failure */ }
       const mappedSupplier = result.data.suppliers?.find(
         supplier => Number(supplier.supplier_id) === supplierId && supplier.has_remaining_qty
       );
       if (mappedSupplier) openSupplierReceipt(mappedSupplier);
       showSuccess(`Supplier ${item.nama_item} disimpan. Lengkapi qty dan harga aktual pada nota.`);
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal menyimpan pemetaan supplier per dapur");
+      setError(getApiErrorMessage(err, "Gagal menyimpan pemetaan supplier per dapur"));
     }
   };
 
@@ -608,6 +625,7 @@ export default function PODetail() {
     try {
       await poApi.addDetail(id, {
         item_id: addCatalogItem.item.id,
+        supplier_id: addSupplierId ? Number(addSupplierId) : undefined,
         qty: parseFloat(addQty),
         harga_satuan: addCatalogItem.harga_beli,
         harga_jual: addCatalogItem.harga_jual,
@@ -615,13 +633,15 @@ export default function PODetail() {
         nama_item_raw: addCatalogItem.item.nama_item,
       });
       setAddCatalogItem(null);
+      setAddSupplierId(null);
+      setAddSupplierName("");
       setAddQty("");
       setAddSearch("");
       setShowAddItemModal(false);
       showSuccess("Item berhasil ditambahkan");
       load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal menambah item");
+      setError(getApiErrorMessage(err, "Gagal menambah item"));
     } finally { setAddSaving(false); }
   };
 
@@ -639,18 +659,19 @@ export default function PODetail() {
     try {
       await poApi.addDetail(id, {
         item_id: null,
+        supplier_id: addManual.supplier_id ? Number(addManual.supplier_id) : undefined,
         qty: parseFloat(addManual.qty),
         harga_satuan: hargaBeli,
         harga_jual: hargaJual,
         satuan: addManual.satuan,
         nama_item_raw: addManual.nama_item,
       });
-      setAddManual({ nama_item: "", satuan: "pcs", qty: "", harga_satuan: "", harga_jual: "" });
+      setAddManual({ nama_item: "", satuan: "pcs", qty: "", harga_satuan: "", harga_jual: "", supplier_id: null, supplier_name: "" });
       setShowAddItemModal(false);
       showSuccess("Item manual berhasil ditambahkan");
       load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal menambah item manual");
+      setError(getApiErrorMessage(err, "Gagal menambah item manual"));
     } finally { setAddSaving(false); }
   };
 
@@ -1015,7 +1036,7 @@ export default function PODetail() {
                           ...current,
                           [item.po_detail_id]: supplierId || "",
                         }))}
-                        onSupplierCreated={supplier => setSupplierList(current => [...current, supplier])}
+                        onSupplierCreated={handleSupplierCreated}
                       />
                       <button className="btn btn-primary btn-sm" style={{ width: "100%", justifyContent: "center" }} onClick={() => saveSupplierMapping(item)}>Simpan supplier</button>
                     </>
@@ -1073,30 +1094,24 @@ export default function PODetail() {
                               {detail.po_detail_id ? (
                                 <div style={{ minWidth: 180 }}>
                                   <div style={{ fontWeight: 600, marginBottom: 6 }}>{detail.nama_item}</div>
-                                  <label style={{ display: "grid", gap: 4 }}>
+                                  <div style={{ display: "grid", gap: 4 }}>
                                     <span style={{ fontSize: 11, color: "var(--color-muted)" }}>Supplier aktual item</span>
-                                    <select
-                                      className="form-control"
-                                      value={String(detail.supplier_id || "")}
+                                    <SupplierPicker
+                                      compact
+                                      suppliers={supplierList}
+                                      value={detail.supplier_id || ""}
+                                      fallbackName={detail.supplier_nama || "Supplier saat ini"}
                                       disabled={savingReceiptMappings
                                         || isLockedFinalReceiptDetail(detail)
                                         || Number(detail.qty_diterima_sebelumnya || 0) > 0}
-                                      onChange={event => updateReceiptDetail(index, {
-                                        supplier_id: event.target.value,
+                                      allowCreate={canManageSupplierReceipts}
+                                      placeholder="Pilih atau tambah supplier..."
+                                      onChange={supplierId => updateReceiptDetail(index, {
+                                        supplier_id: supplierId ? String(supplierId) : "",
                                       })}
-                                    >
-                                      {detail.supplier_id && !supplierList.some(
-                                        option => String(option.id) === String(detail.supplier_id)
-                                      ) && (
-                                        <option value={String(detail.supplier_id)}>
-                                          {detail.supplier_nama || "Supplier saat ini"}
-                                        </option>
-                                      )}
-                                      {supplierList.map(option => (
-                                        <option key={option.id} value={String(option.id)}>{option.nama}</option>
-                                      ))}
-                                    </select>
-                                  </label>
+                                      onSupplierCreated={handleSupplierCreated}
+                                    />
+                                  </div>
                                   {isLockedFinalReceiptDetail(detail) ? (
                                     <small style={{ display: "block", color: "var(--color-muted)", marginTop: 4 }}>
                                       Baris ini sudah dicatat pada nota final.
@@ -1303,7 +1318,28 @@ export default function PODetail() {
                             || !receiptAlreadyRecorded
                           ) && (
                           <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
-                            Catat nota
+                            Catat nota ({receiptSupplier.supplier_nama})
+                          </button>
+                        )}
+                        {canManageSupplierReceipts
+                          && po.status !== "cancelled"
+                          && Number(item.qty_terbeli || 0) <= 0
+                          && receiptSupplier && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              const nextOpen = changingSupplierDetailId === item.po_detail_id ? null : item.po_detail_id;
+                              setChangingSupplierDetailId(nextOpen);
+                              if (nextOpen != null) {
+                                setSelectedSupplierByDetail(current => ({
+                                  ...current,
+                                  [item.po_detail_id]: current[item.po_detail_id] || String(receiptSupplier.supplier_id || ""),
+                                }));
+                              }
+                            }}
+                          >
+                            {changingSupplierDetailId === item.po_detail_id ? "Batal ganti" : "Ganti supplier"}
                           </button>
                         )}
                         {receiptSupplier?.receipt_status === "confirmed"
@@ -1334,14 +1370,44 @@ export default function PODetail() {
                             Cocokkan transaksi
                           </Link>
                         )}
-                        {!receiptSupplier && canManageSupplierReceipts && (
-                          <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
-                            {mappedSupplier?.supplier_nama
-                              ? `Supplier ${mappedSupplier.supplier_nama} sudah dipetakan; siapkan nota di bawah`
-                              : "Supplier perlu dipetakan"}
-                          </span>
-                        )}
                       </div>
+                      {canManageSupplierReceipts
+                        && po.status !== "cancelled"
+                        && (!receiptSupplier || changingSupplierDetailId === item.po_detail_id) && (
+                        <div style={{ marginTop: 8, padding: 8, background: "rgba(255,255,255,0.85)", borderRadius: 8, border: "1px solid #fde68a", display: "grid", gap: 6 }}>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#92400e" }}>
+                            {receiptSupplier
+                              ? "Pindahkan ke supplier lain & catat nota:"
+                              : mappedSupplier?.supplier_nama
+                                ? `Supplier ${mappedSupplier.supplier_nama} siap dipetakan:`
+                                : "Pilih atau tambah supplier untuk catat nota:"}
+                          </div>
+                          <SupplierPicker
+                            compact
+                            suppliers={supplierList}
+                            value={selectedSupplierByDetail[item.po_detail_id] ?? (mappedSupplier?.supplier_id ? String(mappedSupplier.supplier_id) : "")}
+                            fallbackName={mappedSupplier?.supplier_nama || ""}
+                            allowCreate={canManageSupplierReceipts}
+                            placeholder="Cari / buat supplier baru..."
+                            onChange={supplierId => setSelectedSupplierByDetail(current => ({
+                              ...current,
+                              [item.po_detail_id]: supplierId ? String(supplierId) : "",
+                            }))}
+                            onSupplierCreated={handleSupplierCreated}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            style={{ width: "100%", justifyContent: "center" }}
+                            onClick={() => saveSupplierMapping({
+                              po_detail_id: item.po_detail_id,
+                              nama_item: item.nama_item,
+                            })}
+                          >
+                            Simpan supplier & Catat nota
+                          </button>
+                        </div>
+                      )}
                     </>
                   )}
                   {item.status === "alokasi_berlebih" && <div style={{ color: "#b91c1c" }}>Pembelian melebihi rencana</div>}
@@ -1422,7 +1488,7 @@ export default function PODetail() {
                               </button>
                             ) : transaction.estimasi ? (
                               <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
-                                {receiptSupplier ? "Tidak ada akses input nota" : "Supplier belum tersedia"}
+                                {receiptSupplier ? "Tidak ada akses input nota" : "Petakan supplier item di atas"}
                               </span>
                             ) : null}
                           </td>
@@ -1432,19 +1498,23 @@ export default function PODetail() {
                         <tr>
                           <td colSpan={isAdmin || canManageSupplierReceipts ? 5 : 4} style={{ background: "#f8fafc", padding: 16 }}>
                             <div style={{ display: "grid", gap: 12 }}>
-                              <label style={{ display: "grid", gap: 5, maxWidth: 420 }}>
+                              <div style={{ display: "grid", gap: 5, maxWidth: 420 }}>
                                 <span className="form-label">Supplier transaksi</span>
-                                <select className="form-control" value={editingTransaction.supplier_id}
-                                  onChange={event => setEditingTransaction(current => ({ ...current, supplier_id: event.target.value }))}>
-                                  <option value="">Pilih supplier</option>
-                                  {editingTransaction.supplier_id && !supplierList.some(supplier => String(supplier.id) === editingTransaction.supplier_id) && (
-                                    <option value={editingTransaction.supplier_id}>{editingTransaction.supplier_nama} (saat ini)</option>
-                                  )}
-                                  {supplierList.map(supplier => (
-                                    <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>
-                                  ))}
-                                </select>
-                              </label>
+                                <SupplierPicker
+                                  compact
+                                  suppliers={supplierList}
+                                  value={editingTransaction.supplier_id}
+                                  fallbackName={editingTransaction.supplier_nama}
+                                  allowCreate={canManageSupplierReceipts}
+                                  placeholder="Pilih atau tambah supplier..."
+                                  onChange={(supplierId, supplierObj) => setEditingTransaction(current => ({
+                                    ...current,
+                                    supplier_id: supplierId ? String(supplierId) : "",
+                                    supplier_nama: supplierObj?.nama || current.supplier_nama,
+                                  }))}
+                                  onSupplierCreated={handleSupplierCreated}
+                                />
+                              </div>
                               <div>
                                 <div className="form-label" style={{ marginBottom: 8 }}>Qty dan harga beli aktual</div>
                                 <div style={{ display: "grid", gridTemplateColumns: "minmax(100px, 1fr) minmax(75px, 100px) minmax(85px, 110px)", gap: 8, marginBottom: 6, color: "var(--color-muted)", fontSize: 11 }}>
@@ -1670,13 +1740,31 @@ export default function PODetail() {
                     )}
                   </div>
                   {addCatalogItem && (
-                    <div style={{ marginTop: 12, padding: "10px 12px", background: "rgba(99,102,241,0.06)", borderRadius: 8 }}>
-                      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                    <div style={{ marginTop: 12, padding: "10px 12px", background: "rgba(99,102,241,0.06)", borderRadius: 8, display: "grid", gap: 8 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
                         {addCatalogItem.item.nama_item} — {formatRupiah(getDisplayPrice(addCatalogItem))}/{addCatalogItem.item.satuan}
                       </div>
                       <input className="form-control" type="number" min="0.01" step="0.01"
                         placeholder={`Qty (${addCatalogItem.item.satuan})`}
                         value={addQty} onChange={e => setAddQty(e.target.value)} />
+                      {canManageSupplierReceipts && (
+                        <div>
+                          <label className="form-label" style={{ fontSize: 11, marginBottom: 4 }}>Supplier (Opsional)</label>
+                          <SupplierPicker
+                            compact
+                            suppliers={supplierList}
+                            value={addSupplierId}
+                            fallbackName={addSupplierName}
+                            allowCreate={canManageSupplierReceipts}
+                            placeholder="Pilih atau tambah supplier baru..."
+                            onChange={(supplierId, supplierObj) => {
+                              setAddSupplierId(supplierId);
+                              setAddSupplierName(supplierObj?.nama || "");
+                            }}
+                            onSupplierCreated={handleSupplierCreated}
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1707,6 +1795,25 @@ export default function PODetail() {
                   {!isAdmin && addManual.harga_satuan > 0 && (
                     <div style={{ fontSize: 11, color: "var(--color-muted)", padding: "6px 8px", background: "#f8fafc", borderRadius: 6 }}>
                       💡 Harga Jual akan dihitung otomatis oleh sistem dari katalog atau margin yang berlaku.
+                    </div>
+                  )}
+                  {canManageSupplierReceipts && (
+                    <div>
+                      <label className="form-label" style={{ fontSize: 11, marginBottom: 4 }}>Supplier (Opsional)</label>
+                      <SupplierPicker
+                        compact
+                        suppliers={supplierList}
+                        value={addManual.supplier_id}
+                        fallbackName={addManual.supplier_name}
+                        allowCreate={canManageSupplierReceipts}
+                        placeholder="Pilih atau tambah supplier baru..."
+                        onChange={(supplierId, supplierObj) => setAddManual(prev => ({
+                          ...prev,
+                          supplier_id: supplierId,
+                          supplier_name: supplierObj?.nama || "",
+                        }))}
+                        onSupplierCreated={handleSupplierCreated}
+                      />
                     </div>
                   )}
                   <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 8 }}>*Item manual akan otomatis ditambahkan ke Master Item.</div>

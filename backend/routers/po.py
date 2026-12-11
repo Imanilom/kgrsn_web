@@ -18,6 +18,9 @@ from database import get_db
 from services.price_service import hitung_harga_jual
 from services.po_recommender import cap_recommendations, convert_quantity, predict_item_quantity
 from services.po_supplier_debt import (
+    _po_detail_received_qty,
+    _po_detail_stock_qty,
+    _resolve_item_id,
     apply_po_price_impacts,
     build_po_price_impacts,
     confirm_po_supplier_receipt,
@@ -2125,26 +2128,35 @@ def save_po_supplier_mapping(
         ).first()
         if not detail:
             raise HTTPException(status_code=404, detail="Detail item tidak ditemukan pada PO ini")
-        if resolve_supplier_for_po_detail(db, detail, po.dapur_id):
-            raise HTTPException(status_code=409, detail="Supplier item ini sudah dipetakan")
-        allocated_qty = db.query(
-            func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
-        ).join(
-            models.TransaksiBelanjDetail,
-            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
-        ).join(
-            models.TransaksiBelanja,
-            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
-        ).filter(
-            models.BelanjaPOAlokasi.po_detail_id == detail.id,
-            models.BelanjaPOAlokasi.status != "superseded",
-            or_(
-                models.TransaksiBelanja.auto_po_id.is_(None),
-                models.TransaksiBelanja.auto_po_id == po.id,
-            ),
-        ).scalar()
-        if Decimal(str(allocated_qty or 0)) >= Decimal(str(detail.qty or 0)):
+        received_qty = _po_detail_received_qty(db, detail)
+        settled_qty = received_qty + _po_detail_stock_qty(db, detail)
+        if settled_qty >= Decimal(str(detail.qty or 0)):
             raise HTTPException(status_code=409, detail="Seluruh qty item ini sudah tercatat pada transaksi belanja")
+        current_supplier = resolve_supplier_for_po_detail(db, detail, po.dapur_id)
+        if current_supplier:
+            if received_qty > 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Item ini sudah memiliki qty nota aktual; gunakan pemindahan supplier pada form nota.",
+                )
+            try:
+                if _resolve_item_id(db, detail):
+                    reassign_po_supplier_details(
+                        db,
+                        po,
+                        [(detail.id, payload.supplier_id)],
+                        current_user.id,
+                    )
+                else:
+                    set_dapur_item_supplier(
+                        db, po, payload.po_detail_id, payload.supplier_id, current_user.id
+                    )
+                    create_provisional_supplier_purchases(db, po, current_user.id)
+            except ValueError as exc:
+                db.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            db.commit()
+            return get_po_supplier_receipt_status(db, po)
     try:
         set_dapur_item_supplier(
             db, po, payload.po_detail_id, payload.supplier_id, current_user.id
