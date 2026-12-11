@@ -439,6 +439,7 @@ class POSalesPriceSync(BaseModel):
 class POSupplierMappingCreate(BaseModel):
     po_detail_id: int
     supplier_id: int
+    remaining_only: bool = False
 
 
 class POSupplierReassignmentRequest(BaseModel):

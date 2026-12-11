@@ -29,6 +29,7 @@ from services.po_supplier_debt import (
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
     reassign_po_supplier_details,
+    reassign_remaining_po_detail_supplier,
     reduce_po_detail_received_quantity,
     refresh_po_supplier_receipt_statuses,
     resolve_supplier_for_po_detail,
@@ -2135,13 +2136,16 @@ def save_po_supplier_mapping(
             raise HTTPException(status_code=409, detail="Seluruh qty item ini sudah tercatat pada transaksi belanja")
         current_supplier = resolve_supplier_for_po_detail(db, detail, po.dapur_id)
         if current_supplier:
-            if received_qty > 0:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Item ini sudah memiliki qty nota aktual; gunakan pemindahan supplier pada form nota.",
-                )
             try:
-                if _resolve_item_id(db, detail):
+                if received_qty > 0:
+                    reassign_remaining_po_detail_supplier(
+                        db,
+                        po,
+                        detail,
+                        payload.supplier_id,
+                        current_user.id,
+                    )
+                elif _resolve_item_id(db, detail):
                     reassign_po_supplier_details(
                         db,
                         po,
@@ -2153,6 +2157,7 @@ def save_po_supplier_mapping(
                         db, po, payload.po_detail_id, payload.supplier_id, current_user.id
                     )
                     create_provisional_supplier_purchases(db, po, current_user.id)
+                    refresh_po_supplier_receipt_statuses(db, po)
             except ValueError as exc:
                 db.rollback()
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2392,15 +2397,15 @@ def add_po_detail(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.id == po_id).first()
-    if not po or po.status != models.POStatus.draft:
-        raise HTTPException(status_code=400, detail="PO tidak ditemukan atau sudah dikunci")
+    if not po or po.status == models.POStatus.cancelled:
+        raise HTTPException(status_code=400, detail="PO tidak ditemukan atau sudah dibatalkan")
     if payload.supplier_id and not db.query(models.Supplier.id).filter(
         models.Supplier.id == payload.supplier_id,
         models.Supplier.is_active.is_(True),
     ).first():
         raise HTTPException(status_code=400, detail="Supplier tidak ditemukan atau tidak aktif")
 
-    if po.jenis_po != models.JenisPO.ops:
+    if po.status == models.POStatus.draft and po.jenis_po != models.JenisPO.ops:
         harga_jual = payload.harga_jual if payload.harga_jual and payload.harga_jual > 0 else payload.harga_satuan
         nilai_detail = Decimal(str(payload.qty)) * Decimal(str(harga_jual))
         limit_mingguan = _limit_mingguan(db, po.dapur_id, po.tanggal_po)
@@ -2453,9 +2458,50 @@ def add_po_detail(
         catatan=payload.catatan,
     )
     db.add(detail)
-    # Update total PO
-    po.total_nilai = (po.total_nilai or 0) + subtotal
+    db.flush()
+    db.refresh(po)
     _sync_po_details_from_master_harga(db, po)
+    po.total_nilai = sum(
+        Decimal(str(item.qty or 0))
+        * Decimal(str(item.harga_jual or item.harga_satuan or 0))
+        for item in po.details
+    )
+    if po.status in (
+        models.POStatus.approved,
+        models.POStatus.delivered,
+        models.POStatus.invoiced,
+    ):
+        create_provisional_supplier_purchases(db, po, current_user.id)
+        refresh_po_supplier_receipt_statuses(db, po)
+        unpaid_invoices = db.query(models.Invoice).options(
+            selectinload(models.Invoice.details)
+        ).filter(
+            models.Invoice.po_id == po.id,
+            models.Invoice.status == models.InvoiceStatus.unpaid,
+        ).all()
+        for inv in unpaid_invoices:
+            next_order = max((inv_d.urutan for inv_d in inv.details), default=-1) + 1
+            inv_detail = models.InvoiceDetail(
+                invoice_id=inv.id,
+                urutan=next_order,
+                po_detail_id=detail.id,
+                supplier_id=detail.supplier_id,
+                nama_item=detail.nama_item_raw or (
+                    detail.item.nama_item if detail.item else "Item PO"
+                ),
+                qty=detail.qty,
+                qty_po=detail.qty,
+                satuan=detail.satuan,
+                harga_beli=detail.harga_satuan,
+                harga_jual=detail.harga_jual or detail.harga_satuan,
+                subtotal=Decimal(str(detail.qty or 0))
+                * Decimal(str(detail.harga_jual or detail.harga_satuan or 0)),
+            )
+            db.add(inv_detail)
+            db.flush()
+            recalculate_invoice_total(db, inv)
+            from routers.invoice import _generate_and_save_pdf
+            _generate_and_save_pdf(inv, db)
     db.commit()
     db.refresh(detail)
     return detail
@@ -2496,15 +2542,14 @@ def update_po_detail(
         models.Invoice.po_id == detail.po_id,
         models.Invoice.status != models.InvoiceStatus.cancelled,
     ).all()
-    if any(invoice.status == models.InvoiceStatus.paid for invoice in invoices):
-        raise HTTPException(
-            status_code=409,
-            detail="PO tidak dapat diedit karena invoice terkait sudah lunas.",
-        )
+    unpaid_invoices = [
+        invoice for invoice in invoices
+        if invoice.status != models.InvoiceStatus.paid
+    ]
 
     # An unpaid invoice is regenerated from the corrected PO quantity; retain
     # actual purchase records even when their quantity now exceeds the PO.
-    if payload.qty is not None and not invoices:
+    if payload.qty is not None and not unpaid_invoices:
         try:
             if payload.adjust_received_qty:
                 reduce_po_detail_received_quantity(db, detail, payload.qty)
@@ -2591,8 +2636,9 @@ def update_po_detail(
         if qty_changed:
             refresh_po_supplier_receipt_statuses(db, po)
 
-    # Keep every unpaid invoice linked to this PO aligned with its source detail.
-    for inv in invoices:
+    # Keep every unpaid invoice linked to this PO aligned with its source detail;
+    # paid invoices remain immutable.
+    for inv in unpaid_invoices:
         for inv_d in inv.details:
             if inv_d.po_detail_id == detail.id:
                 sync_invoice_detail_from_po(inv_d, detail)

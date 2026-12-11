@@ -13,7 +13,7 @@ import schemas
 from database import Base
 from routers.belanja import adjust_po_transaction, update_belanja
 from routers.invoice import update_invoice_detail
-from routers.po import save_po_supplier_mapping, update_po_detail
+from routers.po import add_po_detail, save_po_supplier_mapping, update_po_detail
 from services.po_supplier_debt import (
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
@@ -807,6 +807,208 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
             final=True,
         )
         self.assertEqual(recorded.receipt_status, "confirmed")
+
+    def test_add_and_update_po_detail_allowed_on_invoiced_po_without_altering_paid_invoice(self):
+        invoiced_po = models.PurchaseOrder(
+            nomor_po="PO-INVOICED-EDIT",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 6),
+            status=models.POStatus.invoiced,
+            total_nilai=Decimal("400000"),
+        )
+        self.db.add(invoiced_po)
+        self.db.flush()
+        curry_item = models.MasterItem(
+            kode_item="ITEM-CURRY-INV",
+            nama_item="Golden Curry",
+            satuan="pcs",
+        )
+        telur_item = models.MasterItem(
+            kode_item="ITEM-TELUR-INV",
+            nama_item="Telur Ayam",
+            satuan="kg",
+        )
+        self.db.add_all([curry_item, telur_item])
+        self.db.flush()
+        curry_detail = models.PODetail(
+            po_id=invoiced_po.id,
+            item_id=curry_item.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Golden Curry",
+            qty=Decimal("10"),
+            satuan="pcs",
+            harga_satuan=Decimal("37850"),
+            harga_jual=Decimal("40000"),
+            subtotal=Decimal("378500"),
+        )
+        self.db.add(curry_detail)
+        self.db.flush()
+        paid_invoice = models.Invoice(
+            nomor_invoice="INV-PAID-IMMUTABLE",
+            po_id=invoiced_po.id,
+            dapur_id=invoiced_po.dapur_id,
+            tanggal_invoice=date(2026, 12, 6),
+            subtotal=Decimal("400000"),
+            total=Decimal("400000"),
+            status=models.InvoiceStatus.paid,
+            is_draft=False,
+        )
+        self.db.add(paid_invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=paid_invoice.id,
+            urutan=0,
+            po_detail_id=curry_detail.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item="Golden Curry",
+            qty=Decimal("10"),
+            qty_po=Decimal("10"),
+            satuan="pcs",
+            harga_beli=Decimal("37850"),
+            harga_jual=Decimal("40000"),
+            subtotal=Decimal("400000"),
+        ))
+        self.db.commit()
+
+        update_po_detail(
+            curry_detail.id,
+            schemas.PODetailUpdate(qty=Decimal("20")),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        added = add_po_detail(
+            invoiced_po.id,
+            schemas.PODetailCreate(
+                item_id=telur_item.id,
+                supplier_id=self.supplier_baru.id,
+                nama_item_raw="Telur Ayam",
+                qty=Decimal("15"),
+                satuan="kg",
+                harga_satuan=Decimal("27500"),
+                harga_jual=Decimal("28500"),
+            ),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.db.refresh(curry_detail)
+        self.db.refresh(paid_invoice)
+        self.db.refresh(invoiced_po)
+        self.assertEqual(curry_detail.qty, Decimal("20"))
+        self.assertEqual(added.qty, Decimal("15"))
+        self.assertEqual(paid_invoice.total, Decimal("400000"))
+        self.assertEqual(len(paid_invoice.details), 1)
+        self.assertEqual(invoiced_po.total_nilai, Decimal("1227500.00"))
+
+    def test_split_remaining_po_detail_qty_across_two_suppliers_and_record_both_receipts(self):
+        split_po = models.PurchaseOrder(
+            nomor_po="PO-SPLIT-SUPPLIER",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 6),
+            status=models.POStatus.invoiced,
+            total_nilai=Decimal("400000"),
+        )
+        self.db.add(split_po)
+        self.db.flush()
+        curry_item = models.MasterItem(
+            kode_item="ITEM-CURRY-SPLIT",
+            nama_item="Golden Curry",
+            satuan="pcs",
+        )
+        self.db.add(curry_item)
+        self.db.flush()
+        curry_detail = models.PODetail(
+            po_id=split_po.id,
+            item_id=curry_item.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Golden Curry",
+            qty=Decimal("10"),
+            satuan="pcs",
+            harga_satuan=Decimal("15600"),
+            harga_jual=Decimal("20000"),
+            subtotal=Decimal("156000"),
+        )
+        self.db.add(curry_detail)
+        self.db.commit()
+
+        # 1. Supplier awal (Asia Toserba) buys first 10 pcs and confirms final
+        create_provisional_supplier_purchases(self.db, split_po, user_id=1)
+        tx_first = record_po_supplier_receipt(
+            self.db,
+            split_po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier_awal.id,
+                tanggal_nota=date(2026, 12, 6),
+                nomor_nota="NOTA-ASIA",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=curry_detail.id,
+                    qty_diterima=Decimal("10"),
+                    harga_satuan=Decimal("15600"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+        self.assertEqual(tx_first.receipt_status, "confirmed")
+
+        # 2. User corrects PO qty from 10 -> 20 pcs
+        update_po_detail(
+            curry_detail.id,
+            schemas.PODetailUpdate(qty=Decimal("20")),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        # 3. Assign remaining 10 pcs to supplier_baru (Yogya Cherbon Junction) without moving Asia Toserba's note
+        mapped_status = save_po_supplier_mapping(
+            split_po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=curry_detail.id,
+                supplier_id=self.supplier_baru.id,
+                remaining_only=True,
+            ),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
+        first_row = next(r for r in mapped_status["suppliers"] if r["supplier_id"] == self.supplier_awal.id)
+        second_row = next(r for r in mapped_status["suppliers"] if r["supplier_id"] == self.supplier_baru.id)
+        self.assertEqual(first_row["receipt_status"], "confirmed")
+        self.assertFalse(first_row["has_remaining_qty"])
+        self.assertEqual(first_row["details"][0]["qty_diterima"], 10)
+        self.assertEqual(first_row["details"][0]["qty_sisa_nota"], 0)
+        self.assertTrue(second_row["has_remaining_qty"])
+        self.assertEqual(second_row["details"][0]["qty_rencana"], 20)
+        self.assertEqual(second_row["details"][0]["qty_diterima"], 10)
+        self.assertEqual(second_row["details"][0]["qty_sisa_nota"], 10)
+
+        # 4. Supplier baru records remaining 10 pcs at 37850
+        tx_second = record_po_supplier_receipt(
+            self.db,
+            split_po,
+            schemas.POSupplierReceiptSubmit(
+                supplier_id=self.supplier_baru.id,
+                tanggal_nota=date(2026, 12, 6),
+                nomor_nota="NOTA-YOGYA",
+                details=[schemas.POSupplierReceiptDetail(
+                    po_detail_id=curry_detail.id,
+                    qty_diterima=Decimal("10"),
+                    harga_satuan=Decimal("37850"),
+                )],
+            ),
+            user_id=1,
+            final=True,
+        )
+        self.db.commit()
+
+        self.db.refresh(tx_first)
+        self.db.refresh(tx_second)
+        final_status = get_po_supplier_receipt_status(self.db, split_po)
+        self.assertEqual(tx_first.receipt_status, "confirmed")
+        self.assertEqual(tx_first.total, Decimal("156000.00"))
+        self.assertEqual(tx_second.receipt_status, "confirmed")
+        self.assertEqual(tx_second.total, Decimal("378500.00"))
+        self.assertTrue(all(not s["has_remaining_qty"] for s in final_status["suppliers"]))
 
 
 if __name__ == "__main__":

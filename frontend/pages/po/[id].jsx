@@ -195,6 +195,7 @@ export default function PODetail() {
       const result = await poApi.saveSupplierMapping(id, {
         po_detail_id: item.po_detail_id,
         supplier_id: supplierId,
+        remaining_only: Boolean(item.remaining_only),
       });
       setSupplierReceiptStatus(result.data);
       setChangingSupplierDetailId(null);
@@ -206,7 +207,11 @@ export default function PODetail() {
         supplier => Number(supplier.supplier_id) === supplierId && supplier.has_remaining_qty
       );
       if (mappedSupplier) openSupplierReceipt(mappedSupplier);
-      showSuccess(`Supplier ${item.nama_item} disimpan. Lengkapi qty dan harga aktual pada nota.`);
+      showSuccess(
+        item.remaining_only
+          ? `Supplier untuk sisa ${item.nama_item} disimpan. Lengkapi qty dan harga aktual pada nota.`
+          : `Supplier ${item.nama_item} disimpan. Lengkapi qty dan harga aktual pada nota.`
+      );
     } catch (err) {
       setError(getApiErrorMessage(err, "Gagal menyimpan pemetaan supplier per dapur"));
     }
@@ -810,8 +815,16 @@ export default function PODetail() {
     supplier.details.forEach(detail => {
       const detailId = Number(detail.po_detail_id);
       const existingSupplier = receiptSupplierByDetail.get(detailId);
+      const existingDetail = receiptDetailByPoDetail.get(detailId);
+      const currentRemaining = Number(detail.qty_sisa_nota ?? detail.qty_sisa ?? 0);
+      const existingRemaining = Number(existingDetail?.qty_sisa_nota ?? existingDetail?.qty_sisa ?? 0);
       const preferCurrent = !existingSupplier
-        || (existingSupplier.receipt_status === "confirmed" && supplier.receipt_status !== "confirmed");
+        || (currentRemaining > 0 && existingRemaining <= 0)
+        || (
+          (currentRemaining > 0) === (existingRemaining > 0)
+          && existingSupplier.receipt_status === "confirmed"
+          && supplier.receipt_status !== "confirmed"
+        );
       if (preferCurrent) {
         receiptSupplierByDetail.set(detailId, supplier);
         receiptDetailByPoDetail.set(detailId, detail);
@@ -932,11 +945,13 @@ export default function PODetail() {
               {syncing ? "🔄 Syncing..." : "🔄 Sync Harga Master"}
             </button>
           )}
+          {canEditItems && (
+            <button className="btn btn-primary" onClick={() => { setShowAddItemModal(true); setError(""); }}>
+              + Tambah Item
+            </button>
+          )}
           {isDraft && !isAuditor && (
             <>
-              <button className="btn btn-primary" onClick={() => { setShowAddItemModal(true); setError(""); }}>
-                + Tambah Item
-              </button>
               {canApprove && (
                 <button className="btn btn-success" onClick={handleApprove}>✓ Approve PO</button>
               )}
@@ -1350,7 +1365,6 @@ export default function PODetail() {
                         )}
                         {canManageSupplierReceipts
                           && po.status !== "cancelled"
-                          && Number(item.qty_terbeli || 0) <= 0
                           && receiptSupplier && (
                           <button
                             type="button"
@@ -1366,7 +1380,11 @@ export default function PODetail() {
                               }
                             }}
                           >
-                            {changingSupplierDetailId === item.po_detail_id ? "Batal ganti" : "Ganti supplier"}
+                            {changingSupplierDetailId === item.po_detail_id
+                              ? "Batal ganti"
+                              : Number(item.qty_terbeli || 0) > 0
+                                ? `Supplier sisa (${remainingQty})`
+                                : "Ganti supplier"}
                           </button>
                         )}
                         {receiptSupplier?.receipt_status === "confirmed"
@@ -1405,11 +1423,13 @@ export default function PODetail() {
                         && (!receiptSupplier || changingSupplierDetailId === item.po_detail_id) && (
                         <div style={{ marginTop: 8, padding: 8, background: "rgba(255,255,255,0.85)", borderRadius: 8, border: "1px solid #fde68a", display: "grid", gap: 6 }}>
                           <div style={{ fontSize: 11, fontWeight: 700, color: "#92400e" }}>
-                            {receiptSupplier
-                              ? "Pindahkan ke supplier lain & catat nota:"
-                              : mappedSupplier?.supplier_nama
-                                ? `Supplier ${mappedSupplier.supplier_nama} siap dipetakan:`
-                                : "Pilih atau tambah supplier untuk catat nota:"}
+                            {receiptSupplier && Number(item.qty_terbeli || 0) > 0
+                              ? `Arahkan sisa ${remainingQty} ${item.satuan || ""} ke supplier lain (nota yang sudah dicatat tetap):`
+                              : receiptSupplier
+                                ? "Pindahkan ke supplier lain & catat nota:"
+                                : mappedSupplier?.supplier_nama
+                                  ? `Supplier ${mappedSupplier.supplier_nama} siap dipetakan:`
+                                  : "Pilih atau tambah supplier untuk catat nota:"}
                           </div>
                           <SupplierPicker
                             compact
@@ -1431,9 +1451,12 @@ export default function PODetail() {
                             onClick={() => saveSupplierMapping({
                               po_detail_id: item.po_detail_id,
                               nama_item: item.nama_item,
+                              remaining_only: Number(item.qty_terbeli || 0) > 0,
                             })}
                           >
-                            Simpan supplier & Catat nota
+                            {Number(item.qty_terbeli || 0) > 0
+                              ? "Simpan supplier sisa & Catat nota"
+                              : "Simpan supplier & Catat nota"}
                           </button>
                         </div>
                       )}
@@ -1511,10 +1534,19 @@ export default function PODetail() {
                               <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
                                 Sisa PO 0 · nota tidak dapat dicatat ulang
                               </span>
-                            ) : isAdmin && !transaction.estimasi ? (
-                              <button className="btn btn-ghost btn-sm" onClick={() => openTransactionEdit(transaction.id)}>
-                                ✏️ Edit
-                              </button>
+                            ) : !transaction.estimasi ? (
+                              <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
+                                {canManageSupplierReceipts && receiptSupplier?.has_remaining_qty && (
+                                  <button className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
+                                    Catat nota sisa
+                                  </button>
+                                )}
+                                {isAdmin && (
+                                  <button className="btn btn-ghost btn-sm" onClick={() => openTransactionEdit(transaction.id)}>
+                                    ✏️ Edit
+                                  </button>
+                                )}
+                              </div>
                             ) : transaction.estimasi ? (
                               <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
                                 {receiptSupplier ? "Tidak ada akses input nota" : "Petakan supplier item di atas"}
@@ -1664,7 +1696,7 @@ export default function PODetail() {
       <div className="card">
         <div className="card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div className="card-title">📦 Item PO ({po.details?.length || 0} item)</div>
-          {isDraft && (
+          {canEditItems && (
             <button className="btn btn-primary btn-sm" onClick={() => { setShowAddItemModal(true); setError(""); }}>
               + Tambah Item
             </button>
