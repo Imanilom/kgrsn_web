@@ -1018,14 +1018,11 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
     transaction_map = {}
 
     def add_purchase_allocation(allocation, purchase_detail, transaction, po_detail, is_extra):
-        if (
-            transaction.auto_po_id is not None
-            and transaction.auto_po_id != po.id
-        ):
+        is_estimate = transaction.auto_po_id is not None and transaction.receipt_confirmed_at is None
+        if is_estimate and transaction.auto_po_id != po.id:
             return
         allocated_qty = Decimal(str(allocation.qty_alokasi or 0))
         allocated_total = Decimal(str(allocation.subtotal or 0))
-        is_estimate = transaction.auto_po_id is not None and transaction.receipt_confirmed_at is None
         if is_estimate and allocated_qty <= 0 and allocated_total <= 0:
             return
         row = transaction_map.setdefault(transaction.id, {
@@ -1270,8 +1267,7 @@ def _po_purchase_health(db: Session, po: models.PurchaseOrder) -> dict:
         for allocation in extra_allocations
         if allocation.detail.transaksi.auto_po_id is None
         or (
-            allocation.detail.transaksi.auto_po_id == po.id
-            and allocation.detail.transaksi.receipt_confirmed_at is not None
+            allocation.detail.transaksi.receipt_confirmed_at is not None
         )
     )
     return {
@@ -1371,10 +1367,7 @@ def get_po_health_overview(
 
     planned_actual_filter = or_(
         models.TransaksiBelanja.auto_po_id.is_(None),
-        and_(
-            models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
-            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-        ),
+        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
     )
     planned_allocations = db.query(
         models.BelanjaPOAlokasi.detail_id.label("detail_id"),
@@ -1401,10 +1394,7 @@ def get_po_health_overview(
     ).filter(
         or_(
             models.TransaksiBelanja.auto_po_id.is_(None),
-            and_(
-                models.TransaksiBelanja.auto_po_id == models.BelanjaPOTambahan.po_id,
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-            ),
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
         )
     ).group_by(models.BelanjaPOTambahan.detail_id).subquery()
     allocated_qty_expr = (
@@ -1802,10 +1792,7 @@ def get_po_belanja_status(
             models.BelanjaPOAlokasi.status != "superseded",
             or_(
                 models.TransaksiBelanja.auto_po_id.is_(None),
-                and_(
-                    models.TransaksiBelanja.auto_po_id == po_id,
-                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-                ),
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
             ),
         ).scalar()
         qty_sisa = float(d.qty) - float(qty_terbeli)

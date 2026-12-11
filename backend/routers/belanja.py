@@ -160,10 +160,7 @@ def _validate_belanja_allocations(
         models.BelanjaPOAlokasi.status != "superseded",
         or_(
             models.TransaksiBelanja.auto_po_id.is_(None),
-            and_(
-                models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-            ),
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
         ),
     )
     all_allocations = {
@@ -189,10 +186,7 @@ def _validate_belanja_allocations(
                 models.TransaksiBelanjDetail.transaksi_id == transaksi_id,
                 or_(
                     models.TransaksiBelanja.auto_po_id.is_(None),
-                    and_(
-                        models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
-                        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-                    ),
+                    models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
                 ),
             )
             .group_by(models.BelanjaPOAlokasi.po_detail_id)
@@ -291,6 +285,7 @@ def sync_po_and_invoice_from_belanja(
         or_(
             models.TransaksiBelanja.auto_po_id.is_(None),
             models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
         ),
     ).all()
     aloks_by_po_detail = {}

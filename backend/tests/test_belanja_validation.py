@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 from database import Base
 from routers.belanja import _validate_belanja_allocations, create_belanja
-from routers.po import _po_purchase_health, get_po_health_overview
+from routers.po import _po_purchase_health, get_po_belanja_status, get_po_health_overview
 
 
 class BelanjaAllocationValidationTests(unittest.TestCase):
@@ -204,9 +204,10 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.db.commit()
 
         new_health = _po_purchase_health(self.db, new_po)
-        self.assertEqual(new_health["items"][0]["qty_terbeli"], 0)
-        self.assertEqual(new_health["items"][0]["qty_sisa"], 10)
-        self.assertEqual(new_health["transactions"], [])
+        self.assertEqual(new_health["items"][0]["qty_terbeli"], 10)
+        self.assertEqual(new_health["items"][0]["qty_sisa"], 0)
+        self.assertEqual(new_health["transactions"][0]["nomor_transaksi"], transaction.nomor_transaksi)
+        self.assertEqual(get_po_belanja_status(new_po.id, self.db, None)[0]["qty_terbeli"], 10)
 
     def test_rejects_allocation_to_cancelled_po(self):
         cancelled_po = models.PurchaseOrder(

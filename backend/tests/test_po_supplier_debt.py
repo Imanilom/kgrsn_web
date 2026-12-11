@@ -218,7 +218,7 @@ class POSupplierDebtTests(unittest.TestCase):
         actual_progress = get_po_belanja_status(self.po.id, self.db, None)
         self.assertEqual(actual_progress[0]["qty_terbeli"], 4)
 
-    def test_old_po_allocation_does_not_block_receipt_for_new_po(self):
+    def test_confirmed_old_po_allocation_counts_when_allocated_to_new_po(self):
         milk = models.MasterItem(
             kode_item="ITEM-SUSU-UHT",
             nama_item="Susu UHT",
@@ -310,35 +310,15 @@ class POSupplierDebtTests(unittest.TestCase):
 
         create_provisional_supplier_purchases(self.db, new_po, user_id=1)
         self.db.commit()
-        new_estimate = self.db.query(models.TransaksiBelanja).filter_by(
+        new_estimate_count = self.db.query(models.TransaksiBelanja).filter_by(
             auto_po_id=new_po.id,
             supplier_id=self.supplier.id,
-        ).one()
-        self.assertEqual(new_estimate.tanggal_belanja, new_po.tanggal_po)
-        self.assertEqual(_po_purchase_health(self.db, new_po)["items"][0]["qty_terbeli"], 0)
-        self.assertEqual(get_po_belanja_status(new_po.id, self.db, None)[0]["qty_terbeli"], 0)
-
-        receipt = confirm_po_supplier_receipt(
-            self.db,
-            new_po,
-            schemas.POSupplierReceiptConfirm(
-                supplier_id=self.supplier.id,
-                tanggal_terima=date(2026, 12, 9),
-                nomor_nota="NOTA-SUSU-DEC-9",
-                details=[schemas.POSupplierReceiptDetail(
-                    po_detail_id=new_detail.id,
-                    qty_diterima=Decimal("10"),
-                    harga_satuan=Decimal("18830"),
-                )],
-            ),
-            user_id=1,
-        )
-        self.db.commit()
-
-        self.assertEqual(receipt.tanggal_belanja, date(2026, 12, 9))
+        ).count()
+        self.assertEqual(new_estimate_count, 0)
         self.assertEqual(self.po_detail.qty, Decimal("10"))
         self.assertEqual(_po_purchase_health(self.db, self.po)["items"][0]["qty_terbeli"], 10)
         self.assertEqual(_po_purchase_health(self.db, new_po)["items"][0]["qty_terbeli"], 10)
+        self.assertEqual(get_po_belanja_status(new_po.id, self.db, None)[0]["qty_terbeli"], 10)
 
     def test_approval_is_rejected_after_a_concurrent_approval_commits(self):
         approved = approve_po(

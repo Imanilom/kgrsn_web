@@ -20,13 +20,10 @@ def _po_allocation_source_filter(po_id):
     )
 
 
-def _confirmed_po_allocation_filter(po_id):
+def _confirmed_po_allocation_filter():
     return or_(
         models.TransaksiBelanja.auto_po_id.is_(None),
-        and_(
-            models.TransaksiBelanja.auto_po_id == po_id,
-            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-        ),
+        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
     )
 
 
@@ -43,7 +40,7 @@ def _po_detail_received_qty(db: Session, po_detail: models.PODetail) -> Decimal:
         models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
         models.BelanjaPOAlokasi.po_id == po_detail.po_id,
         models.BelanjaPOAlokasi.status != "superseded",
-        _confirmed_po_allocation_filter(po_detail.po_id),
+        _confirmed_po_allocation_filter(),
     ).scalar()
     return Decimal(str(received or 0))
 
@@ -112,7 +109,7 @@ def reduce_po_detail_received_quantity(
             models.BelanjaPOAlokasi.po_id == po_detail.po_id,
             models.BelanjaPOAlokasi.status != "superseded",
             models.BelanjaPOAlokasi.qty_alokasi > 0,
-            _confirmed_po_allocation_filter(po_detail.po_id),
+            _confirmed_po_allocation_filter(),
         )
         .order_by(models.TransaksiBelanja.id.desc(), models.BelanjaPOAlokasi.id.desc())
         .with_for_update()
@@ -323,12 +320,8 @@ def recommend_suppliers_for_items(
     if not item_ids:
         return {}
 
-    planned_actual_filter = _confirmed_po_allocation_filter(
-        models.BelanjaPOAlokasi.po_id
-    )
-    extra_actual_filter = _confirmed_po_allocation_filter(
-        models.BelanjaPOTambahan.po_id
-    )
+    planned_actual_filter = _confirmed_po_allocation_filter()
+    extra_actual_filter = _confirmed_po_allocation_filter()
     active_po_statuses = (
         models.POStatus.approved,
         models.POStatus.delivered,
@@ -1674,7 +1667,7 @@ def create_provisional_supplier_purchases(
         ).filter(
             models.BelanjaPOAlokasi.po_id == po.id,
             models.BelanjaPOAlokasi.status != "superseded",
-            _confirmed_po_allocation_filter(po.id),
+            _confirmed_po_allocation_filter(),
         ).group_by(models.BelanjaPOAlokasi.po_detail_id).all()
     )
     remaining_by_detail = {
@@ -2328,7 +2321,7 @@ def build_po_price_impacts(db: Session, receipt_id: int):
                 ).filter(
                     models.BelanjaPOAlokasi.po_detail_id == detail.id,
                     models.BelanjaPOAlokasi.status != "superseded",
-                    _confirmed_po_allocation_filter(target_po.id),
+                    _confirmed_po_allocation_filter(),
                 ).scalar()
                 qty_remaining = max(
                     Decimal(str(detail.qty or 0)) - Decimal(str(received or 0)),
@@ -3101,7 +3094,7 @@ def confirm_po_supplier_receipt(
                 models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
                 models.BelanjaPOAlokasi.status != "superseded",
                 models.TransaksiBelanjDetail.transaksi_id != transaction.id,
-                _confirmed_po_allocation_filter(po.id),
+                _confirmed_po_allocation_filter(),
             ).scalar()
             remaining = max(
                 Decimal(str(po_detail.qty or 0))
@@ -3191,7 +3184,7 @@ def confirm_po_supplier_receipt(
                 models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
                 models.BelanjaPOAlokasi.status != "superseded",
                 models.TransaksiBelanjDetail.transaksi_id != transaction.id,
-                _confirmed_po_allocation_filter(po.id),
+                _confirmed_po_allocation_filter(),
             ).scalar()
             remaining_planned = max(
                 Decimal(str(po_detail.qty or 0)) - Decimal(str(other_allocated or 0)),
