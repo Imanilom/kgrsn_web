@@ -110,7 +110,7 @@ export default function HutangPage() {
 
   const [filter, setFilter] = useState(() => {
     const { dari, sampai } = getPresetDates("minggu_ini");
-    return { supplier_id: "", status: "", preset: "minggu_ini", tanggal_dari: dari, tanggal_sampai: sampai };
+    return { supplier_id: "", dapur: "", search: "", status: "", preset: "minggu_ini", tanggal_dari: dari, tanggal_sampai: sampai };
   });
   const [showCreate, setShowCreate] = useState(false);
   const [showBayar, setShowBayar] = useState(null);
@@ -178,7 +178,25 @@ export default function HutangPage() {
     finally { setSaving(false); }
   };
 
-  const overdueCount = hutangs.filter(h => h.jatuh_tempo && new Date(h.jatuh_tempo) < new Date() && h.status !== "lunas").length;
+  const dapurOptions = Array.from(
+    new Set(hutangs.map(h => h.dapur_nama).filter(Boolean).flatMap(v => v.split(", ").map(s => s.trim()).filter(Boolean)))
+  ).sort((a, b) => a.localeCompare(b, "id"));
+  const searchTerm = filter.search.trim().toLowerCase();
+  const visibleHutangs = hutangs.filter(h => {
+    if (filter.dapur && !(h.dapur_nama || "").toLowerCase().includes(filter.dapur.toLowerCase())) return false;
+    if (!searchTerm) return true;
+    const haystack = [
+      h.nomor_hutang,
+      h.supplier?.nama,
+      h.po_nomor,
+      h.dapur_nama,
+      h.transaksi_nomor,
+      h.nomor_nota_supplier,
+      h.deskripsi,
+    ].filter(Boolean).join(" ").toLowerCase();
+    return haystack.includes(searchTerm);
+  });
+  const overdueCount = visibleHutangs.filter(h => h.jatuh_tempo && new Date(h.jatuh_tempo) < new Date() && h.status !== "lunas").length;
 
   return (
     <Layout title="Hutang Supplier">
@@ -310,6 +328,13 @@ export default function HutangPage() {
               {suppliers.map(s => <option key={s.id} value={s.id}>{s.nama}</option>)}
             </select>
           </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 180 }}>
+            <label style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Dapur</label>
+            <select className="inp" style={{ padding: "7px 10px" }} value={filter.dapur} onChange={e => setFilter({ ...filter, dapur: e.target.value })}>
+              <option value="">Semua Dapur</option>
+              {dapurOptions.map(d => <option key={d} value={d}>{d}</option>)}
+            </select>
+          </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 140 }}>
             <label style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Status</label>
             <select className="inp" style={{ padding: "7px 10px" }} value={filter.status} onChange={e => setFilter({ ...filter, status: e.target.value })}>
@@ -319,16 +344,26 @@ export default function HutangPage() {
               <option value="lunas">Lunas</option>
             </select>
           </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 220, flex: 1 }}>
+            <label style={{ fontSize: 11, fontWeight: 700, color: "var(--color-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Cari</label>
+            <input
+              className="inp"
+              style={{ padding: "7px 10px" }}
+              placeholder="No. hutang, PO, belanja, nota, supplier..."
+              value={filter.search}
+              onChange={e => setFilter({ ...filter, search: e.target.value })}
+            />
+          </div>
           {/* Periode label */}
           {filter.tanggal_dari && filter.tanggal_sampai && (
             <div style={{ fontSize: 12, color: "var(--color-muted)", paddingBottom: 4 }}>
               📆 {formatDate(filter.tanggal_dari)} — {formatDate(filter.tanggal_sampai)}
             </div>
           )}
-          {(filter.supplier_id || filter.status || filter.preset) && (
+          {(filter.supplier_id || filter.dapur || filter.search || filter.status || filter.preset) && (
             <button className="btn btn-ghost btn-sm" onClick={() => {
               const { dari, sampai } = getPresetDates("minggu_ini");
-              setFilter({ supplier_id: "", status: "", preset: "minggu_ini", tanggal_dari: dari, tanggal_sampai: sampai });
+              setFilter({ supplier_id: "", dapur: "", search: "", status: "", preset: "minggu_ini", tanggal_dari: dari, tanggal_sampai: sampai });
             }}>
               ↺ Reset
             </button>
@@ -357,7 +392,7 @@ export default function HutangPage() {
               </tr>
             </thead>
             <tbody>
-              {hutangs.length === 0 ? (
+                {visibleHutangs.length === 0 ? (
                 <tr>
                   <td colSpan={9} style={{ textAlign: "center", padding: "56px 20px", color: "var(--color-muted)" }}>
                     <div style={{ fontSize: 36, marginBottom: 10 }}>📭</div>
@@ -365,16 +400,26 @@ export default function HutangPage() {
                     <div style={{ fontSize: 13, marginTop: 4 }}>Klik "Catat Hutang" untuk mulai mencatat</div>
                   </td>
                 </tr>
-              ) : hutangs.map(h => {
+              ) : visibleHutangs.map(h => {
                 const isOverdue = h.jatuh_tempo && new Date(h.jatuh_tempo) < new Date() && h.status !== "lunas";
                 const sisaPct = h.jumlah > 0 ? Math.round((h.jumlah_terbayar / h.jumlah) * 100) : 0;
                 return (
                   <tr key={h.id} className="htrow" style={{ borderBottom: "1px solid var(--color-border)" }}>
                     <td style={{ padding: "12px 14px" }}>
                       <span style={{ fontFamily: "monospace", fontWeight: 700, color: "var(--color-primary)", fontSize: 12 }}>{h.nomor_hutang}</span>
+                      {h.transaksi_nomor && (
+                        <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>
+                          🛒 {h.transaksi_nomor}{h.nomor_nota_supplier ? ` · Nota ${h.nomor_nota_supplier}` : ""}
+                        </div>
+                      )}
                     </td>
                     <td style={{ padding: "12px 14px" }}>
                       <div style={{ fontWeight: 700, fontSize: 13 }}>{h.supplier?.nama}</div>
+                      {(h.dapur_nama || h.po_nomor) && (
+                        <div style={{ fontSize: 11, color: "#4f46e5", marginTop: 2 }}>
+                          {[h.dapur_nama ? `🏠 ${h.dapur_nama}` : "", h.po_nomor ? `📋 ${h.po_nomor}` : ""].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
                       {h.deskripsi && <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>{h.deskripsi}</div>}
                     </td>
                     <td style={{ padding: "12px 14px", fontSize: 13, color: "var(--color-muted)" }}>{formatDate(h.tanggal)}</td>

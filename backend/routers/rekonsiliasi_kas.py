@@ -2317,7 +2317,7 @@ def cocokkan_mutasi_po(
                     )
                 receipt_payload = schemas.POSupplierReceiptSubmit(
                     supplier_id=supplier_id,
-                    tanggal_nota=mutasi.tanggal,
+                    tanggal_nota=po.tanggal_po or transaction.tanggal_belanja or mutasi.tanggal,
                     nomor_nota=f"REKON-MUTASI-{mutasi.id}",
                     details=receipt_details,
                 )

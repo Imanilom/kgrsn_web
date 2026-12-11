@@ -49,8 +49,10 @@ export default function BelanjaIndex() {
     dapur_id: "",
     supplier_id: "",
     status: "",
+    search: "",
     ...currentMonthDateRange(),
   }));
+  const [syncingPoHutang, setSyncingPoHutang] = useState(false);
   const [selected, setSelected] = useState([]); // for konsolidasi
   const [showKonsolidasi, setShowKonsolidasi] = useState(false);
   const defaultJatuhTempoStr = (() => { const d = new Date(); d.setDate(d.getDate() + 3); return d.toISOString().slice(0, 10); })();
@@ -144,6 +146,20 @@ export default function BelanjaIndex() {
     }
   };
 
+  const handleSyncPoHutang = async () => {
+    setSyncingPoHutang(true);
+    setError("");
+    try {
+      const response = await belanjaApi.syncPoHutang();
+      setSuccess(response.data?.message || "PO, transaksi belanja, dan hutang berhasil disinkronkan.");
+      load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyinkronkan data PO, belanja, dan hutang");
+    } finally {
+      setSyncingPoHutang(false);
+    }
+  };
+
   const handleKonsolidasi = async () => {
     if (!selected.length) { setError("Pilih minimal 1 transaksi"); return; }
     const supplierId = list.find(t => selected.includes(t.id))?.supplier_id;
@@ -186,14 +202,19 @@ export default function BelanjaIndex() {
   const allDapurGroups = useMemo(() => {
     const groups = new Map();
     const getGroup = (id, name) => {
-      const key = id == null ? `name:${name || "unknown"}` : `dapur:${id}`;
+      const cleanName = (name || "").trim();
+      const normalized = cleanName.toLowerCase();
+      const key = id != null ? `dapur:${id}` : (normalized ? `name:${normalized}` : "dapur:unallocated");
       if (!groups.has(key)) {
-        groups.set(key, { id: key, name: name || "Dapur tidak diketahui", suppliers: new Map(), total: 0 });
+        groups.set(key, { id: key, name: cleanName || "Dapur tidak diketahui", suppliers: new Map(), total: 0 });
       }
       return groups.get(key);
     };
 
     list.forEach(transaction => {
+      if (transaction.is_estimasi && Number(transaction.total || 0) <= 0) {
+        return;
+      }
       const transactionGroups = new Map();
       const ensureTransactionGroup = (group, detail) => {
         if (!transactionGroups.has(group.id)) {
@@ -205,7 +226,7 @@ export default function BelanjaIndex() {
           });
         }
         const view = transactionGroups.get(group.id);
-        if (!view.details.has(detail.id)) {
+        if (detail && !view.details.has(detail.id)) {
           view.details.set(detail.id, {
             detail,
             qty: 0,
@@ -213,41 +234,72 @@ export default function BelanjaIndex() {
             allocations: [],
           });
         }
-        return view.details.get(detail.id);
+        return detail ? view.details.get(detail.id) : null;
       };
 
-      (transaction.details || []).forEach(detail => {
+      const rawDetails = transaction.details || [];
+      const hasPositiveDetails = rawDetails.some(
+        d => (Number(d.qty_beli) || 0) > 0 || (Number(d.subtotal) || 0) > 0
+      );
+
+      rawDetails.forEach(detail => {
+        const activeAllocations = (detail.alokasi || []).filter(
+          allocation => allocation.status !== "superseded"
+        );
+        const detailQty = Number(detail.qty_beli) || 0;
+        const detailSubtotal = Number(detail.subtotal) || 0;
+        if (hasPositiveDetails && detailQty <= 0 && detailSubtotal <= 0 && activeAllocations.every(a => (Number(a.qty_alokasi) || 0) <= 0 && (Number(a.subtotal) || 0) <= 0)) {
+          return;
+        }
+
         let allocatedQty = 0;
         let allocatedSubtotal = 0;
-        (detail.alokasi || [])
-          .filter(allocation => allocation.status !== "superseded")
-          .forEach(allocation => {
-            const qty = Number(allocation.qty_alokasi) || 0;
-            const subtotal = allocation.subtotal != null
-              ? Number(allocation.subtotal)
-              : qty * (Number(allocation.harga_satuan) || Number(detail.harga_satuan) || 0);
-            const group = getGroup(allocation.dapur_id, allocation.dapur);
-            const detailView = ensureTransactionGroup(group, detail);
-            detailView.qty += qty;
-            detailView.subtotal += subtotal;
-            detailView.allocations.push(allocation);
-            allocatedQty += qty;
-            allocatedSubtotal += subtotal;
-          });
-
-        const unallocatedQty = Math.max(0, (Number(detail.qty_beli) || 0) - allocatedQty);
-        const unallocatedSubtotal = Math.max(0, (Number(detail.subtotal) || 0) - allocatedSubtotal);
-        if (unallocatedQty > 0.000001 || unallocatedSubtotal > 0.01) {
-          const group = getGroup("unallocated", "Belum dialokasikan");
+        let hasUnitConversion = false;
+        activeAllocations.forEach(allocation => {
+          const qty = Number(allocation.qty_alokasi) || 0;
+          const subtotal = allocation.subtotal != null
+            ? Number(allocation.subtotal)
+            : qty * (Number(allocation.harga_satuan) || Number(detail.harga_satuan) || 0);
+          if (
+            allocation.satuan_po
+            && detail.satuan
+            && allocation.satuan_po.trim().toLowerCase() !== detail.satuan.trim().toLowerCase()
+          ) {
+            hasUnitConversion = true;
+          }
+          const group = getGroup(
+            allocation.dapur_id ?? transaction.auto_po_dapur_id,
+            allocation.dapur || transaction.auto_po_dapur || "Belum dialokasikan"
+          );
           const detailView = ensureTransactionGroup(group, detail);
-          detailView.qty += unallocatedQty;
-          detailView.subtotal += unallocatedSubtotal;
+          detailView.qty += qty;
+          detailView.subtotal += subtotal;
+          detailView.allocations.push(allocation);
+          allocatedQty += qty;
+          allocatedSubtotal += subtotal;
+        });
+
+        const unallocatedQty = Math.max(0, detailQty - allocatedQty);
+        const unallocatedSubtotal = Math.max(0, detailSubtotal - allocatedSubtotal);
+        const needsUnallocatedBucket = activeAllocations.length === 0
+          ? (detailQty > 0 || detailSubtotal > 0 || !hasPositiveDetails)
+          : (unallocatedSubtotal > 1 && (!hasUnitConversion || unallocatedSubtotal > 100));
+
+        if (needsUnallocatedBucket) {
+          const fallbackGroup = transaction.auto_po_dapur_id != null || transaction.auto_po_dapur
+            ? getGroup(transaction.auto_po_dapur_id, transaction.auto_po_dapur)
+            : getGroup("unallocated", "Belum dialokasikan");
+          const detailView = ensureTransactionGroup(fallbackGroup, detail);
+          detailView.qty += activeAllocations.length === 0 ? detailQty : unallocatedQty;
+          detailView.subtotal += activeAllocations.length === 0 ? detailSubtotal : unallocatedSubtotal;
         }
       });
 
       if (transactionGroups.size === 0) {
-        const group = getGroup("unallocated", "Belum dialokasikan");
-        transactionGroups.set(group.id, {
+        const fallbackGroup = transaction.auto_po_dapur_id != null || transaction.auto_po_dapur
+          ? getGroup(transaction.auto_po_dapur_id, transaction.auto_po_dapur)
+          : getGroup("unallocated", "Belum dialokasikan");
+        transactionGroups.set(fallbackGroup.id, {
           transaction,
           details: new Map(),
           total: Number(transaction.total) || 0,
@@ -257,7 +309,9 @@ export default function BelanjaIndex() {
 
       transactionGroups.forEach((view, groupId) => {
         view.details = Array.from(view.details.values());
-        view.total = view.details.reduce((sum, detail) => sum + detail.subtotal, view.total);
+        view.total = view.details.length
+          ? view.details.reduce((sum, detail) => sum + detail.subtotal, view.total)
+          : view.total;
         const group = groups.get(groupId);
         const supplierName = transaction.supplier_nama || "Supplier tidak diketahui";
         const supplierKey = transaction.supplier_id == null
@@ -293,16 +347,33 @@ export default function BelanjaIndex() {
   }, [list]);
 
   const dapurOptions = allDapurGroups.map(group => ({ id: group.id, nama: group.name }));
+  const searchQuery = filter.search.trim().toLowerCase();
   const dapurGroups = useMemo(() => {
     const groups = allDapurGroups
       .filter(group => !filter.dapur_id || group.id === filter.dapur_id)
       .map(group => {
         const suppliers = group.suppliers
           .map(supplier => {
-            const transactions = supplier.transactions.filter(({ transaction }) => (
-              (!filter.supplier_id || String(transaction.supplier_id) === filter.supplier_id) &&
-              (!filter.status || transaction.status === filter.status)
-            ));
+            const transactions = supplier.transactions.filter(({ transaction }) => {
+              if (filter.supplier_id && String(transaction.supplier_id) !== filter.supplier_id) return false;
+              if (filter.status && transaction.status !== filter.status) return false;
+              if (!searchQuery) return true;
+              const haystack = [
+                transaction.nomor_transaksi,
+                transaction.supplier_nama,
+                transaction.nomor_nota_supplier,
+                ...(transaction.receipt_numbers || []),
+                transaction.auto_po_nomor,
+                transaction.auto_po_dapur,
+                transaction.hutang_nomor,
+                group.name,
+                ...(transaction.details || []).flatMap(d => [
+                  d.nama_item,
+                  ...(d.alokasi || []).flatMap(a => [a.nomor_po, a.dapur]),
+                ]),
+              ].filter(Boolean).join(" ").toLowerCase();
+              return haystack.includes(searchQuery);
+            });
             return {
               ...supplier,
               transactions,
@@ -339,7 +410,7 @@ export default function BelanjaIndex() {
         })),
       })),
     }));
-  }, [allDapurGroups, filter.dapur_id, filter.supplier_id, filter.status]);
+  }, [allDapurGroups, filter.dapur_id, filter.supplier_id, filter.status, searchQuery]);
 
   const supplierDateGroups = useMemo(() => {
     const groups = new Map();
@@ -389,11 +460,42 @@ export default function BelanjaIndex() {
     return Array.from(groups.values())
       .map(group => {
         const transactions = Array.from(group.transactions.values())
-          .map(transaction => ({
-            ...transaction,
-            details: Array.from(transaction.details.values()),
-            dapurNames: Array.from(transaction.dapurNames),
-          }))
+          .map(transaction => {
+            const seenDapur = new Set();
+            const dedupedDapurs = Array.from(transaction.dapurNames).filter(name => {
+              const norm = (name || "").trim().toLowerCase();
+              if (!norm || seenDapur.has(norm)) return false;
+              seenDapur.add(norm);
+              return true;
+            });
+            const poMap = new Map();
+            const txObj = transaction.transaction;
+            if (txObj.auto_po_id && txObj.auto_po_nomor) {
+              poMap.set(txObj.auto_po_id, {
+                po_id: txObj.auto_po_id,
+                nomor_po: txObj.auto_po_nomor,
+                tanggal_po: txObj.auto_po_tanggal,
+              });
+            }
+            const mergedDetails = Array.from(transaction.details.values());
+            mergedDetails.forEach(detailView => {
+              (detailView.allocations || []).forEach(a => {
+                if (a.po_id && a.nomor_po && !poMap.has(a.po_id)) {
+                  poMap.set(a.po_id, {
+                    po_id: a.po_id,
+                    nomor_po: a.nomor_po,
+                    tanggal_po: a.tanggal_po,
+                  });
+                }
+              });
+            });
+            return {
+              ...transaction,
+              details: mergedDetails,
+              dapurNames: dedupedDapurs,
+              poRefs: Array.from(poMap.values()),
+            };
+          })
           .sort((a, b) => b.transaction.id - a.transaction.id);
         return {
           ...group,
@@ -504,6 +606,11 @@ export default function BelanjaIndex() {
               </button>
             </>
           )}
+          {!isAuditor && (
+            <button className="btn btn-outline" disabled={syncingPoHutang} onClick={handleSyncPoHutang}>
+              {syncingPoHutang ? "🔄 Menyinkronkan..." : "🔄 Sinkronkan PO & Hutang"}
+            </button>
+          )}
           {!isAuditor && <Link href="/belanja/create" className="btn btn-primary">+ Catat Belanja</Link>}
         </div>
       </div>
@@ -610,15 +717,45 @@ export default function BelanjaIndex() {
               <option value="sebagian">Sebagian</option>
             </select>
           </div>
-          <button className="btn btn-ghost" onClick={() => {
-            setSelected([]);
-            setFilter({
-              dapur_id: "",
-              supplier_id: "",
-              status: "",
-              ...currentMonthDateRange(),
-            });
-          }}>Reset</button>
+          <div>
+            <label className="form-label">Cari Transaksi / Nota / PO</label>
+            <input
+              type="text"
+              className="form-control"
+              placeholder="No transaksi, no nota, PO, dapur, item..."
+              value={filter.search}
+              onChange={event => {
+                setSelected([]);
+                setFilter(current => ({ ...current, search: event.target.value }));
+              }}
+            />
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setSelected([]);
+                setFilter(current => ({
+                  ...current,
+                  tanggal_mulai: "2020-01-01",
+                  tanggal_selesai: new Date().toISOString().slice(0, 10),
+                }));
+              }}
+            >
+              Semua Tanggal
+            </button>
+            <button className="btn btn-ghost" onClick={() => {
+              setSelected([]);
+              setFilter({
+                dapur_id: "",
+                supplier_id: "",
+                status: "",
+                search: "",
+                ...currentMonthDateRange(),
+              });
+            }}>Reset</button>
+          </div>
         </div>
       </div>
 
@@ -690,11 +827,12 @@ export default function BelanjaIndex() {
                   )}
                 </div>
               </div>
-              {dateGroup.transactions.map(({ transaction: t, details, total, isPrimaryGroup, dapurNames }) => {
+              {dateGroup.transactions.map(({ transaction: t, details, total, isPrimaryGroup, dapurNames, poRefs }) => {
                 const sc = STATUS_COLOR[t.status] || STATUS_COLOR.draft;
                 const rowKey = `${t.id}-${filter.dapur_id || "all"}`;
                 const isExpanded = expanded[rowKey];
                 const isSelected = selected.includes(t.id);
+                const receiptLabels = t.receipt_numbers || (t.nomor_nota_supplier ? [t.nomor_nota_supplier] : []);
                 return (
                   <div key={rowKey} style={{ padding: "10px 14px", borderTop: "1px solid var(--color-border)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -718,10 +856,27 @@ export default function BelanjaIndex() {
                               ESTIMASI · BELUM DIBELI
                             </span>
                           )}
-                          {t.hutang_id && <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>🔗 Hutang</span>}
+                          {receiptLabels.length > 0 && (
+                            <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, fontWeight: 700, background: "#ecfdf5", color: "#047857" }}>
+                              🧾 {receiptLabels.join(", ")}
+                            </span>
+                          )}
+                          {t.hutang_id && (
+                            <span style={{ padding: "2px 8px", borderRadius: 99, fontSize: 11, background: "rgba(99,102,241,0.1)", color: "#4f46e5" }}>
+                              🔗 {t.hutang_nomor || "Hutang"}{t.hutang_sisa > 0 ? ` · Sisa ${formatRupiah(t.hutang_sisa)}` : ""}
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
                           🏠 {dapurNames.join(", ")} · {details.length} item
+                          {poRefs?.length > 0 && (
+                            <> · {poRefs.map((ref, idx) => (
+                              <span key={ref.po_id}>
+                                {idx > 0 ? ", " : ""}
+                                📋 {ref.nomor_po}{ref.tanggal_po && ref.tanggal_po !== t.tanggal_belanja ? ` (Tgl PO ${formatDate(ref.tanggal_po)})` : ""}
+                              </span>
+                            ))}</>
+                          )}
                         </div>
                       </div>
                       <div style={{ textAlign: "right", flexShrink: 0 }}>

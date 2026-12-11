@@ -959,6 +959,12 @@ class HutangOut(BaseModel):
     deskripsi: Optional[str]
     pembayaran_list: List[PembayaranHutangOut] = []
     created_at: Optional[datetime]
+    po_nomor: Optional[str] = None
+    po_tanggal: Optional[date] = None
+    dapur_nama: Optional[str] = None
+    transaksi_id: Optional[int] = None
+    transaksi_nomor: Optional[str] = None
+    nomor_nota_supplier: Optional[str] = None
 
 
 # ─── Piutang Dapur ───────────────────────────────────────────────────────────

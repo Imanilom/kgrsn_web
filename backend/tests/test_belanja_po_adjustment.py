@@ -10,10 +10,12 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 import schemas
-from database import Base
-from routers.belanja import adjust_po_transaction, update_belanja
+from database import Base, migrate_po_supplier_debt_dates
+from routers.belanja import adjust_po_transaction, create_belanja, list_belanja, update_belanja
+from routers.hutang_piutang import bayar_hutang, list_hutang
 from routers.invoice import update_invoice_detail
 from routers.po import add_po_detail, save_po_supplier_mapping, update_po_detail
+from routers.rekonsiliasi_kas import cocokkan_mutasi_po
 from services.po_supplier_debt import (
     create_provisional_supplier_purchases,
     get_po_supplier_receipt_status,
@@ -1009,6 +1011,170 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         self.assertEqual(tx_second.receipt_status, "confirmed")
         self.assertEqual(tx_second.total, Decimal("378500.00"))
         self.assertTrue(all(not s["has_remaining_qty"] for s in final_status["suppliers"]))
+
+    def test_rekon_mutasi_receipt_keeps_po_date_and_migration_fixes_shifted_rekon_dates(self):
+        nov_po = models.PurchaseOrder(
+            nomor_po="PO-NOV-30",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 11, 30),
+            status=models.POStatus.approved,
+            total_nilai=Decimal("6375000"),
+        )
+        self.db.add(nov_po)
+        self.db.flush()
+        jeruk = models.MasterItem(
+            kode_item="ITEM-JERUK-REKON",
+            nama_item="Jeruk",
+            satuan="kg",
+        )
+        self.db.add(jeruk)
+        self.db.flush()
+        self.db.add(models.PODetail(
+            po_id=nov_po.id,
+            item_id=jeruk.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Jeruk",
+            qty=Decimal("250"),
+            satuan="kg",
+            harga_satuan=Decimal("25500"),
+            harga_jual=Decimal("28000"),
+            subtotal=Decimal("6375000"),
+        ))
+        self.db.flush()
+        create_provisional_supplier_purchases(self.db, nov_po, user_id=1)
+        mutasi = models.MutasiKas(
+            tanggal=date(2026, 12, 4),
+            deskripsi="TRF WIDIA JERUK",
+            jumlah=Decimal("6375000"),
+            fingerprint="fp-rekon-nov-30",
+        )
+        self.db.add(mutasi)
+        self.db.commit()
+
+        result = cocokkan_mutasi_po(
+            mutasi.id,
+            {"pos": [{"po_id": nov_po.id, "supplier_id": self.supplier_awal.id}]},
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        confirmed_tx = self.db.get(models.TransaksiBelanja, result["transaksi_dikonfirmasi"][0]["id"])
+        receipt = self.db.query(models.POSupplierReceipt).filter_by(transaksi_id=confirmed_tx.id).one()
+        debt = self.db.get(models.HutangSupplier, confirmed_tx.hutang_id)
+        payment = self.db.query(models.PembayaranHutang).filter_by(hutang_id=debt.id).one()
+
+        self.assertEqual(confirmed_tx.tanggal_belanja, date(2026, 11, 30))
+        self.assertEqual(receipt.tanggal_nota, date(2026, 11, 30))
+        self.assertEqual(debt.tanggal, date(2026, 11, 30))
+        self.assertEqual(payment.tanggal_bayar, date(2026, 12, 4))
+
+        # Verify startup migration fixes legacy REKON-MUTASI-% records whose dates drifted
+        confirmed_tx.tanggal_belanja = date(2026, 12, 4)
+        receipt.tanggal_nota = date(2026, 12, 4)
+        debt.tanggal = date(2026, 12, 4)
+        self.db.commit()
+        with self.engine.begin() as connection:
+            migrate_po_supplier_debt_dates(connection)
+        self.db.expire_all()
+        self.assertEqual(confirmed_tx.tanggal_belanja, date(2026, 11, 30))
+        self.assertEqual(receipt.tanggal_nota, date(2026, 11, 30))
+        self.assertEqual(debt.tanggal, date(2026, 11, 30))
+
+    def test_manual_belanja_and_partial_hutang_payment_stay_synced_across_po_belanja_and_hutang(self):
+        sync_po = models.PurchaseOrder(
+            nomor_po="PO-SYNC-06",
+            dapur_id=self.po.dapur_id,
+            tanggal_po=date(2026, 12, 6),
+            status=models.POStatus.approved,
+            total_nilai=Decimal("50000"),
+        )
+        self.db.add(sync_po)
+        self.db.flush()
+        buah = models.MasterItem(
+            kode_item="ITEM-BUAH-SYNC",
+            nama_item="Buah Naga",
+            satuan="kg",
+        )
+        self.db.add(buah)
+        self.db.flush()
+        buah_detail = models.PODetail(
+            po_id=sync_po.id,
+            item_id=buah.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Buah Naga",
+            qty=Decimal("10"),
+            satuan="kg",
+            harga_satuan=Decimal("5000"),
+            harga_jual=Decimal("6000"),
+            subtotal=Decimal("50000"),
+        )
+        self.db.add(buah_detail)
+        self.db.commit()
+
+        create_provisional_supplier_purchases(self.db, sync_po, user_id=1)
+        est_tx = self.db.query(models.TransaksiBelanja).filter_by(auto_po_id=sync_po.id).one()
+        est_debt = self.db.get(models.HutangSupplier, est_tx.hutang_id)
+        self.assertEqual(est_tx.total, Decimal("50000"))
+
+        created = create_belanja(
+            {
+                "tanggal_belanja": "2026-12-06",
+                "supplier_id": self.supplier_awal.id,
+                "is_lunas": False,
+                "details": [{
+                    "item_id": buah.id,
+                    "nama_item": "Buah Naga",
+                    "satuan": "kg",
+                    "qty_beli": 10,
+                    "harga_satuan": 5000,
+                    "alokasi": [{
+                        "po_id": sync_po.id,
+                        "po_detail_id": buah_detail.id,
+                        "qty_alokasi": 10,
+                    }],
+                }],
+            },
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.db.refresh(est_tx)
+        self.db.refresh(est_debt)
+        self.assertEqual(est_tx.total, Decimal(0))
+        self.assertEqual(est_debt.jumlah, Decimal(0))
+
+        actual_tx = self.db.get(models.TransaksiBelanja, created["id"])
+        actual_debt = self.db.get(models.HutangSupplier, actual_tx.hutang_id)
+        self.assertEqual(actual_debt.po_id, sync_po.id)
+
+        bayar_hutang(
+            actual_debt.id,
+            schemas.PembayaranHutangCreate(
+                tanggal_bayar=date(2026, 12, 7),
+                jumlah_bayar=Decimal("20000"),
+                metode="transfer",
+            ),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.db.refresh(actual_tx)
+        self.db.refresh(actual_debt)
+        self.assertEqual(actual_debt.status, models.HutangStatus.sebagian)
+        self.assertEqual(actual_tx.status, models.BelanjaStatus.sebagian)
+
+        listed_hutang = list_hutang(db=self.db, _=None)
+        matched_hutang = next(row for row in listed_hutang if row.id == actual_debt.id)
+        self.assertEqual(matched_hutang.po_nomor, "PO-SYNC-06")
+        self.assertEqual(matched_hutang.dapur_nama, "Dapur Edit")
+        self.assertEqual(matched_hutang.transaksi_nomor, actual_tx.nomor_transaksi)
+
+        listed_belanja = list_belanja(
+            tanggal_mulai=date(2026, 12, 1),
+            tanggal_selesai=date(2026, 12, 31),
+            db=self.db,
+            _=None,
+        )
+        matched_tx = next(row for row in listed_belanja if row["id"] == actual_tx.id)
+        self.assertEqual(matched_tx["hutang_nomor"], actual_debt.nomor_hutang)
+        self.assertEqual(matched_tx["hutang_sisa"], 30000.0)
 
 
 if __name__ == "__main__":

@@ -539,6 +539,56 @@ def migrate_po_supplier_debt_dates(connection):
                 .values(tanggal_belanja=po_date)
             )
 
+    if {"po_supplier_receipt"} <= tables:
+        rekon_rows = connection.execute(
+            select(
+                models.POSupplierReceipt.id,
+                models.POSupplierReceipt.tanggal_nota,
+                models.TransaksiBelanja.id,
+                models.TransaksiBelanja.tanggal_belanja,
+                models.TransaksiBelanja.hutang_id,
+                models.PurchaseOrder.id,
+                models.PurchaseOrder.tanggal_po,
+                models.Supplier.terms_pembayaran,
+            )
+            .join(
+                models.TransaksiBelanja,
+                models.POSupplierReceipt.transaksi_id == models.TransaksiBelanja.id,
+            )
+            .join(
+                models.PurchaseOrder,
+                models.POSupplierReceipt.po_id == models.PurchaseOrder.id,
+            )
+            .join(
+                models.Supplier,
+                models.POSupplierReceipt.supplier_id == models.Supplier.id,
+            )
+            .where(models.POSupplierReceipt.nomor_nota.like("REKON-MUTASI-%"))
+        ).all()
+        for receipt_id, receipt_date, tx_id, tx_date, hutang_id, po_id_val, po_date, terms in rekon_rows:
+            if receipt_date != po_date:
+                connection.execute(
+                    update(models.POSupplierReceipt)
+                    .where(models.POSupplierReceipt.id == receipt_id)
+                    .values(tanggal_nota=po_date)
+                )
+            if tx_date != po_date:
+                connection.execute(
+                    update(models.TransaksiBelanja)
+                    .where(models.TransaksiBelanja.id == tx_id)
+                    .values(tanggal_belanja=po_date)
+                )
+            if hutang_id:
+                connection.execute(
+                    update(models.HutangSupplier)
+                    .where(models.HutangSupplier.id == hutang_id)
+                    .values(
+                        po_id=po_id_val,
+                        tanggal=po_date,
+                        jatuh_tempo=po_date + timedelta(days=max(int(terms or 0), 0)),
+                    )
+                )
+
 
 def get_db():
     """Dependency untuk FastAPI - inject database session dengan retry singkat."""

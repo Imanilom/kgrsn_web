@@ -22,6 +22,79 @@ def generate_nomor_hutang(db: Session) -> str:
     return f"HT/{today.year}/{today.month:02d}/{count:04d}"
 
 
+def _enrich_hutang_links(db: Session, hutangs: list[models.HutangSupplier]) -> None:
+    if not hutangs:
+        return
+    hutang_ids = [h.id for h in hutangs if h.id]
+    tx_by_hutang = {}
+    if hutang_ids:
+        linked_txs = (
+            db.query(models.TransaksiBelanja)
+            .options(
+                joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
+                joinedload(models.TransaksiBelanja.details)
+                .joinedload(models.TransaksiBelanjDetail.alokasi)
+                .joinedload(models.BelanjaPOAlokasi.po)
+                .joinedload(models.PurchaseOrder.dapur),
+            )
+            .filter(models.TransaksiBelanja.hutang_id.in_(hutang_ids))
+            .all()
+        )
+        for tx in linked_txs:
+            tx_by_hutang.setdefault(tx.hutang_id, []).append(tx)
+
+    po_ids = {h.po_id for h in hutangs if h.po_id}
+    po_map = {}
+    if po_ids:
+        for po in (
+            db.query(models.PurchaseOrder)
+            .options(joinedload(models.PurchaseOrder.dapur))
+            .filter(models.PurchaseOrder.id.in_(po_ids))
+            .all()
+        ):
+            po_map[po.id] = po
+
+    for h in hutangs:
+        txs = tx_by_hutang.get(h.id, [])
+        po = po_map.get(h.po_id) if h.po_id else None
+        dapur_names = []
+        po_numbers = []
+        po_dates = []
+        if po:
+            po_numbers.append(po.nomor_po)
+            if po.tanggal_po:
+                po_dates.append(po.tanggal_po)
+            if po.dapur and po.dapur.nama:
+                dapur_names.append(po.dapur.nama)
+        for tx in txs:
+            if tx.auto_po:
+                if tx.auto_po.nomor_po and tx.auto_po.nomor_po not in po_numbers:
+                    po_numbers.append(tx.auto_po.nomor_po)
+                if tx.auto_po.tanggal_po:
+                    po_dates.append(tx.auto_po.tanggal_po)
+                if tx.auto_po.dapur and tx.auto_po.dapur.nama and tx.auto_po.dapur.nama not in dapur_names:
+                    dapur_names.append(tx.auto_po.dapur.nama)
+            for detail in (tx.details or []):
+                for alok in (detail.alokasi or []):
+                    if alok.status == "superseded" or not alok.po:
+                        continue
+                    if alok.po.nomor_po and alok.po.nomor_po not in po_numbers:
+                        po_numbers.append(alok.po.nomor_po)
+                    if alok.po.tanggal_po:
+                        po_dates.append(alok.po.tanggal_po)
+                    if alok.po.dapur and alok.po.dapur.nama and alok.po.dapur.nama not in dapur_names:
+                        dapur_names.append(alok.po.dapur.nama)
+
+        first_tx = txs[0] if txs else None
+        notas = sorted({tx.nomor_nota_supplier for tx in txs if (tx.nomor_nota_supplier or "").strip()})
+        h.po_nomor = ", ".join(po_numbers) if po_numbers else None
+        h.po_tanggal = po_dates[0] if len(set(po_dates)) == 1 else None
+        h.dapur_nama = ", ".join(dapur_names) if dapur_names else None
+        h.transaksi_id = first_tx.id if len(txs) == 1 else None
+        h.transaksi_nomor = ", ".join(tx.nomor_transaksi for tx in txs if tx.nomor_transaksi) if txs else None
+        h.nomor_nota_supplier = ", ".join(notas) if notas else None
+
+
 @hutang_router.get("/", response_model=list[schemas.HutangOut])
 def list_hutang(
     supplier_id: Optional[int] = None,
@@ -49,7 +122,9 @@ def list_hutang(
         q = q.filter(models.HutangSupplier.tanggal >= tanggal_dari)
     if tanggal_sampai:
         q = q.filter(models.HutangSupplier.tanggal <= tanggal_sampai)
-    return q.order_by(models.HutangSupplier.tanggal.desc()).all()
+    rows = q.order_by(models.HutangSupplier.tanggal.desc()).all()
+    _enrich_hutang_links(db, rows)
+    return rows
 
 
 @hutang_router.get("/summary")
@@ -108,6 +183,7 @@ def get_hutang(
     )
     if not hutang:
         raise HTTPException(status_code=404, detail="Hutang tidak ditemukan")
+    _enrich_hutang_links(db, [hutang])
     return hutang
 
 
@@ -194,6 +270,10 @@ def bayar_hutang(
             tb.status = models.BelanjaStatus.lunas
     elif hutang.jumlah_terbayar > 0:
         hutang.status = models.HutangStatus.sebagian
+        transaksis = db.query(models.TransaksiBelanja).filter(models.TransaksiBelanja.hutang_id == hutang.id).all()
+        for tb in transaksis:
+            if tb.status != models.BelanjaStatus.sebagian:
+                tb.status = models.BelanjaStatus.sebagian
 
     db.commit()
     db.refresh(hutang)

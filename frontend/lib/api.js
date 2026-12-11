@@ -180,6 +180,7 @@ export const belanjaApi = {
   delete: (id) => api.delete(`/belanja/${id}`),
   bayar: (id, data) => api.post(`/belanja/${id}/bayar`, data || {}),
   konsolidasiHutang: (data) => api.post("/belanja/konsolidasi-hutang", data),
+  syncPoHutang: () => api.post("/belanja/sync-po-hutang"),
   // Auto-match: cari PO yang memiliki item ini beserta qty sisa
   matchPO: (itemId, tanggal, dapurId, jenisPo) => api.get(`/belanja/match-po/${itemId}`, { params: { ...(tanggal ? { tanggal } : {}), ...(dapurId ? { dapur_id: dapurId } : {}), ...(jenisPo ? { jenis_po: jenisPo } : {}) } }),
   matchPOByName: (nama, tanggal, dapurId, jenisPo) => api.get(`/belanja/match-po-by-name`, { params: { nama, ...(tanggal ? { tanggal } : {}), ...(dapurId ? { dapur_id: dapurId } : {}), ...(jenisPo ? { jenis_po: jenisPo } : {}) } }),

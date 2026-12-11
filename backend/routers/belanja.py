@@ -149,9 +149,22 @@ def _validate_belanja_allocations(
     allocated_query = db.query(
         models.BelanjaPOAlokasi.po_detail_id,
         func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0),
+    ).join(
+        models.TransaksiBelanjDetail,
+        models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
     ).filter(
         models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
         models.BelanjaPOAlokasi.status != "superseded",
+        or_(
+            models.TransaksiBelanja.auto_po_id.is_(None),
+            and_(
+                models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
+        ),
     )
     all_allocations = {
         po_detail_id: Decimal(str(qty or 0))
@@ -166,10 +179,21 @@ def _validate_belanja_allocations(
                 func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0),
             )
             .join(models.TransaksiBelanjDetail)
+            .join(
+                models.TransaksiBelanja,
+                models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+            )
             .filter(
                 models.BelanjaPOAlokasi.po_detail_id.in_(po_detail_ids),
                 models.BelanjaPOAlokasi.status != "superseded",
                 models.TransaksiBelanjDetail.transaksi_id == transaksi_id,
+                or_(
+                    models.TransaksiBelanja.auto_po_id.is_(None),
+                    and_(
+                        models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
+                        models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+                    ),
+                ),
             )
             .group_by(models.BelanjaPOAlokasi.po_detail_id)
             .all()
@@ -777,6 +801,33 @@ def match_po_by_name(
     return results
 
 
+def _sync_affected_po_estimates(db: Session, affected_po_ids: set[int], user_id: int) -> None:
+    if not affected_po_ids:
+        return
+    from services.po_supplier_debt import (
+        create_provisional_supplier_purchases,
+        refresh_po_supplier_receipt_statuses,
+    )
+    pos = (
+        db.query(models.PurchaseOrder)
+        .options(selectinload(models.PurchaseOrder.details))
+        .filter(models.PurchaseOrder.id.in_(affected_po_ids))
+        .all()
+    )
+    for po in pos:
+        if po.status in (
+            models.POStatus.approved,
+            models.POStatus.delivered,
+            models.POStatus.invoiced,
+        ):
+            has_auto_tx = db.query(models.TransaksiBelanja.id).filter(
+                models.TransaksiBelanja.auto_po_id == po.id
+            ).first()
+            if has_auto_tx:
+                create_provisional_supplier_purchases(db, po, user_id)
+        refresh_po_supplier_receipt_statuses(db, po)
+
+
 @router.get("/", response_model=list)
 def list_belanja(
     tanggal_mulai: Optional[date] = None,
@@ -792,6 +843,8 @@ def list_belanja(
         db.query(models.TransaksiBelanja)
         .options(
             joinedload(models.TransaksiBelanja.supplier),
+            joinedload(models.TransaksiBelanja.hutang),
+            joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
             selectinload(models.TransaksiBelanja.details)
             .selectinload(models.TransaksiBelanjDetail.alokasi)
             .joinedload(models.BelanjaPOAlokasi.po)
@@ -813,7 +866,17 @@ def list_belanja(
     if status:
         q = q.filter(models.TransaksiBelanja.status == status)
     transaksis = q.order_by(models.TransaksiBelanja.created_at.desc()).all()
-    return [_serialize_transaksi(t) for t in transaksis]
+    tx_ids = [t.id for t in transaksis]
+    receipts_by_tx = {}
+    if tx_ids:
+        for receipt in (
+            db.query(models.POSupplierReceipt)
+            .filter(models.POSupplierReceipt.transaksi_id.in_(tx_ids))
+            .order_by(models.POSupplierReceipt.tanggal_nota, models.POSupplierReceipt.id)
+            .all()
+        ):
+            receipts_by_tx.setdefault(receipt.transaksi_id, []).append(receipt)
+    return [_serialize_transaksi(t, receipts=receipts_by_tx.get(t.id, [])) for t in transaksis]
 
 
 @router.get("/{transaksi_id}")
@@ -826,6 +889,8 @@ def get_belanja(
         db.query(models.TransaksiBelanja)
         .options(
             joinedload(models.TransaksiBelanja.supplier),
+            joinedload(models.TransaksiBelanja.hutang),
+            joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
             selectinload(models.TransaksiBelanja.details)
             .selectinload(models.TransaksiBelanjDetail.alokasi)
             .joinedload(models.BelanjaPOAlokasi.po)
@@ -845,7 +910,13 @@ def get_belanja(
     )
     if not t:
         raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan")
-    return _serialize_transaksi(t, detail=True)
+    receipts = (
+        db.query(models.POSupplierReceipt)
+        .filter(models.POSupplierReceipt.transaksi_id == t.id)
+        .order_by(models.POSupplierReceipt.tanggal_nota, models.POSupplierReceipt.id)
+        .all()
+    )
+    return _serialize_transaksi(t, detail=True, receipts=receipts)
 
 
 @router.put("/{transaksi_id}/estimate")
@@ -1523,9 +1594,16 @@ def create_belanja(
 
         if not is_lunas and detail_supplier_id:
             from datetime import timedelta
+            tx_po_ids = {
+                int(allocation["po_id"])
+                for detail_payload in supplier_details
+                for allocation in detail_payload.get("alokasi", [])
+                if allocation.get("po_id")
+            }
             hutang = models.HutangSupplier(
                 nomor_hutang=_nomor_hutang(db),
                 supplier_id=detail_supplier_id,
+                po_id=next(iter(tx_po_ids)) if len(tx_po_ids) == 1 else None,
                 tanggal=tanggal,
                 jatuh_tempo=tanggal + timedelta(days=3),
                 jumlah=total,
@@ -1540,6 +1618,7 @@ def create_belanja(
     db.flush()
     if affected_po_ids:
         sync_po_and_invoice_from_belanja(db, list(affected_po_ids), current_user.id)
+        _sync_affected_po_estimates(db, affected_po_ids, current_user.id)
 
     db.commit()
     for transaksi in transactions:
@@ -1745,6 +1824,7 @@ def update_belanja(
     _reconcile_transaction_receipts(db, t, affected_po_ids)
     if affected_po_ids:
         sync_po_and_invoice_from_belanja(db, list(affected_po_ids), current_user.id)
+        _sync_affected_po_estimates(db, affected_po_ids, current_user.id)
 
     # Logika Hutang
     if t.hutang_id:
@@ -1791,9 +1871,18 @@ def update_belanja(
             from datetime import timedelta
             nomor_ht = _nomor_hutang(db)
             tempo = tanggal + timedelta(days=3)
+            tx_po_ids = {
+                int(alok["po_id"])
+                for d in details_payload
+                for alok in d.get("alokasi", [])
+                if alok.get("po_id")
+            }
+            if t.auto_po_id:
+                tx_po_ids.add(t.auto_po_id)
             hutang = models.HutangSupplier(
                 nomor_hutang=nomor_ht,
                 supplier_id=supplier_id,
+                po_id=next(iter(tx_po_ids)) if len(tx_po_ids) == 1 else None,
                 tanggal=tanggal,
                 jatuh_tempo=tempo,
                 jumlah=total,
@@ -1923,23 +2012,26 @@ def bayar_belanja(
 
 def sync_hutang_belanja_lunas(db: Session):
     """
-    Menyinkronkan status hutang supplier dengan transaksi belanja.
-    Jika transaksi belanja ber-status LUNAS dan terhubung ke record HutangSupplier,
-    pastikan HutangSupplier juga ber-status LUNAS dan sisanya 0.
+    Menyinkronkan status hutang supplier dengan transaksi belanja secara dua arah
+    (lunas maupun sebagian).
     """
-    lunas_belanja = (
+    linked_transactions = (
         db.query(models.TransaksiBelanja)
-        .filter(
-            models.TransaksiBelanja.status == models.BelanjaStatus.lunas,
-            models.TransaksiBelanja.hutang_id.isnot(None)
-        )
+        .filter(models.TransaksiBelanja.hutang_id.isnot(None))
         .all()
     )
+    hutang_ids = {t.hutang_id for t in linked_transactions if t.hutang_id}
+    hutangs = {
+        h.id: h
+        for h in db.query(models.HutangSupplier).filter(models.HutangSupplier.id.in_(hutang_ids)).all()
+    } if hutang_ids else {}
     synced_count = 0
-    for t in lunas_belanja:
-        hutang = db.query(models.HutangSupplier).filter(models.HutangSupplier.id == t.hutang_id).first()
-        if hutang and hutang.status != models.HutangStatus.lunas:
-            sisa_bayar = Decimal(str(hutang.sisa))
+    for t in linked_transactions:
+        hutang = hutangs.get(t.hutang_id)
+        if not hutang:
+            continue
+        if t.status == models.BelanjaStatus.lunas and hutang.status != models.HutangStatus.lunas:
+            sisa_bayar = Decimal(str(hutang.sisa or 0))
             if sisa_bayar > 0:
                 pembayaran = models.PembayaranHutang(
                     hutang_id=hutang.id,
@@ -1950,14 +2042,72 @@ def sync_hutang_belanja_lunas(db: Session):
                     created_by=t.created_by,
                 )
                 db.add(pembayaran)
-            hutang.jumlah_terbayar = Decimal(str(hutang.jumlah))
+            hutang.jumlah_terbayar = Decimal(str(hutang.jumlah or 0))
             hutang.sisa = Decimal(0)
             hutang.status = models.HutangStatus.lunas
             synced_count += 1
+        elif hutang.status == models.HutangStatus.lunas and Decimal(str(hutang.sisa or 0)) <= 0 and Decimal(str(hutang.jumlah or 0)) > 0:
+            if t.status != models.BelanjaStatus.lunas:
+                t.status = models.BelanjaStatus.lunas
+                synced_count += 1
+        elif hutang.status == models.HutangStatus.sebagian and Decimal(str(hutang.jumlah_terbayar or 0)) > 0:
+            if t.status != models.BelanjaStatus.sebagian:
+                t.status = models.BelanjaStatus.sebagian
+                synced_count += 1
 
     if synced_count > 0:
         db.commit()
-        print(f"✅ Auto-synced {synced_count} hutang supplier yang sudah lunas dari transaksi belanja")
+        print(f"✅ Auto-synced {synced_count} hutang/transaksi belanja")
+    return synced_count
+
+
+@router.post("/sync-po-hutang")
+def sync_po_belanja_hutang(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """Sinkronkan tanggal nota rekonsiliasi, estimasi PO, dan status hutang-belanja."""
+    from database import migrate_po_supplier_debt_dates
+    from services.po_supplier_debt import (
+        create_provisional_supplier_purchases,
+        refresh_po_supplier_receipt_statuses,
+    )
+
+    migrate_po_supplier_debt_dates(db.connection())
+    po_ids = [
+        row[0]
+        for row in db.query(models.TransaksiBelanja.auto_po_id)
+        .filter(models.TransaksiBelanja.auto_po_id.isnot(None))
+        .distinct()
+        .all()
+    ]
+    synced_pos = 0
+    if po_ids:
+        pos = (
+            db.query(models.PurchaseOrder)
+            .options(selectinload(models.PurchaseOrder.details))
+            .filter(
+                models.PurchaseOrder.id.in_(po_ids),
+                models.PurchaseOrder.status.in_((
+                    models.POStatus.approved,
+                    models.POStatus.delivered,
+                    models.POStatus.invoiced,
+                )),
+            )
+            .all()
+        )
+        for po in pos:
+            create_provisional_supplier_purchases(db, po, current_user.id)
+            refresh_po_supplier_receipt_statuses(db, po)
+            synced_pos += 1
+    db.flush()
+    synced_debts = sync_hutang_belanja_lunas(db)
+    db.commit()
+    return {
+        "message": f"Sinkronisasi selesai ({synced_pos} PO diperiksa, {synced_debts} status hutang/belanja diselaraskan).",
+        "synced_pos": synced_pos,
+        "synced_debts": synced_debts,
+    }
 
 
 @router.post("/konsolidasi-hutang")
@@ -2019,7 +2169,19 @@ def konsolidasi_hutang_supplier(
     }
 
 
-def _serialize_transaksi(t: models.TransaksiBelanja, detail: bool = False) -> dict:
+def _serialize_transaksi(
+    t: models.TransaksiBelanja,
+    detail: bool = False,
+    receipts: Optional[list] = None,
+) -> dict:
+    receipt_numbers = []
+    if t.nomor_nota_supplier:
+        receipt_numbers.append(t.nomor_nota_supplier)
+    for receipt in (receipts or []):
+        if getattr(receipt, "nomor_nota", None) and receipt.nomor_nota not in receipt_numbers:
+            receipt_numbers.append(receipt.nomor_nota)
+    auto_po = getattr(t, "auto_po", None)
+    hutang = getattr(t, "hutang", None)
     result = {
         "id": t.id,
         "nomor_transaksi": t.nomor_transaksi,
@@ -2029,11 +2191,21 @@ def _serialize_transaksi(t: models.TransaksiBelanja, detail: bool = False) -> di
         "total": float(t.total or 0),
         "status": t.status.value if t.status else "draft",
         "auto_po_id": t.auto_po_id,
+        "auto_po_nomor": auto_po.nomor_po if auto_po else None,
+        "auto_po_tanggal": str(auto_po.tanggal_po) if (auto_po and auto_po.tanggal_po) else None,
+        "auto_po_dapur_id": auto_po.dapur_id if auto_po else None,
+        "auto_po_dapur": auto_po.dapur.nama if (auto_po and auto_po.dapur) else None,
+        "nomor_nota_supplier": t.nomor_nota_supplier,
+        "receipt_numbers": receipt_numbers,
         "receipt_confirmed_at": t.receipt_confirmed_at.isoformat() if t.receipt_confirmed_at else None,
         "receipt_status": t.receipt_status or "pending",
         "is_estimasi": t.auto_po_id is not None and t.receipt_confirmed_at is None,
         "catatan": t.catatan,
         "hutang_id": t.hutang_id,
+        "hutang_nomor": hutang.nomor_hutang if hutang else None,
+        "hutang_status": hutang.status.value if (hutang and hutang.status) else None,
+        "hutang_jumlah": float(hutang.jumlah or 0) if hutang else None,
+        "hutang_sisa": float(hutang.sisa or 0) if hutang else None,
         "created_at": str(t.created_at) if t.created_at else None,
         "details": [],
     }
