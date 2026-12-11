@@ -1,9 +1,13 @@
+import asyncio
+from io import BytesIO
 import unittest
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from fastapi import UploadFile
+from openpyxl import Workbook
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -14,9 +18,12 @@ from database import Base
 from routers.supplier import (
     _merge_supplier_records,
     _supplier_merge_integrity_detail,
+    create_supplier,
+    import_supplier_excel,
     merge_duplicate_suppliers,
     merge_supplier,
     merge_supplier_group,
+    update_supplier,
 )
 
 
@@ -40,6 +47,51 @@ class SupplierMergeTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+
+    def test_create_supplier_reuses_normalized_name_and_reactivates_existing_record(self):
+        self.target.is_active = False
+        self.db.commit()
+
+        result = create_supplier(
+            schemas.SupplierCreate(nama=" supplier-utama "),
+            self.db,
+            None,
+        )
+
+        self.assertEqual(result.id, self.target.id)
+        self.assertTrue(result.is_active)
+        self.assertEqual(self.db.query(models.Supplier).count(), 2)
+
+    def test_update_supplier_rejects_normalized_duplicate_name(self):
+        with self.assertRaises(HTTPException) as error:
+            update_supplier(
+                self.target.id,
+                schemas.SupplierUpdate(nama="cv-supplier_lama"),
+                self.db,
+                None,
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_supplier_import_skips_normalized_duplicates_in_same_file(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.append(["Nama Supplier"])
+        worksheet.append(["Toko Beras"])
+        worksheet.append([" toko-beras "])
+        content = BytesIO()
+        workbook.save(content)
+        content.seek(0)
+        upload = UploadFile(filename="supplier.xlsx", file=content)
+
+        result = asyncio.run(import_supplier_excel(upload, self.db, None))
+
+        self.assertEqual(result["ditambahkan"], 1)
+        self.assertEqual(result["dilewati"], 1)
+        self.assertEqual(
+            self.db.query(models.Supplier).filter_by(nama="Toko Beras").count(),
+            1,
+        )
 
     def test_merge_moves_references_and_keeps_canonical_mapping(self):
         self.db.add_all([

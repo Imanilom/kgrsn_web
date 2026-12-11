@@ -5,13 +5,17 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from typing import Optional
 import logging
-import re
-import unicodedata
 import models, schemas, auth
 from database import get_db
 from services.supplier_purchase_merge import (
     merge_automatic_purchase,
     merge_supplier_debts,
+)
+from services.supplier_service import (
+    find_supplier_by_name,
+    generate_supplier_code,
+    get_or_create_supplier,
+    normalize_supplier_name,
 )
 import os, shutil
 
@@ -20,13 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 def generate_kode_supplier(db: Session) -> str:
-    seq = (db.query(func.count(models.Supplier.id)).scalar() or 0) + 1
-    while True:
-        candidate = f"SUP{seq:04d}"
-        exists = db.query(models.Supplier.id).filter(models.Supplier.kode == candidate).first()
-        if not exists:
-            return candidate
-        seq += 1
+    return generate_supplier_code(db)
 
 
 @router.get("/", response_model=list[schemas.SupplierOut])
@@ -69,6 +67,17 @@ def create_supplier(
     if not nama:
         raise HTTPException(status_code=400, detail="Nama supplier wajib diisi")
 
+    existing = find_supplier_by_name(db, nama)
+    if existing:
+        supplier = get_or_create_supplier(
+            db,
+            nama,
+            **payload.model_dump(exclude={"nama", "kode"}),
+        )
+        db.commit()
+        db.refresh(supplier)
+        return supplier
+
     kode = (payload.kode or "").strip() or generate_kode_supplier(db)
     # Check kode unik
     if db.query(models.Supplier).filter(models.Supplier.kode == kode).first():
@@ -97,7 +106,21 @@ def update_supplier(
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier tidak ditemukan")
 
-    for field, value in payload.model_dump(exclude_none=True).items():
+    updates = payload.model_dump(exclude_none=True)
+    updated_name = updates.get("nama")
+    if updated_name is not None:
+        updated_name = updated_name.strip()
+        if not updated_name:
+            raise HTTPException(status_code=400, detail="Nama supplier wajib diisi")
+        duplicate = find_supplier_by_name(db, updated_name)
+        if duplicate and duplicate.id != supplier.id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nama supplier sudah digunakan oleh {duplicate.nama} ({duplicate.kode}).",
+            )
+        updates["nama"] = updated_name
+
+    for field, value in updates.items():
         setattr(supplier, field, value)
     db.commit()
     db.refresh(supplier)
@@ -123,9 +146,7 @@ def delete_supplier(
 
 
 def _normalize_supplier_name(name: str) -> str:
-    normalized = unicodedata.normalize("NFKD", name or "")
-    ascii_name = normalized.encode("ascii", "ignore").decode("ascii").lower()
-    return re.sub(r"[^a-z0-9]", "", ascii_name)
+    return normalize_supplier_name(name)
 
 
 def _supplier_reference_counts(db: Session, supplier_ids: list[int]) -> dict[int, int]:
@@ -652,19 +673,22 @@ async def import_supplier_excel(
     if not file.filename.endswith((".xlsx", ".xls")):
         raise HTTPException(400, detail="Hanya file Excel (.xlsx/.xls) yang diterima")
 
-    import tempfile, os
+    from io import BytesIO
     content = await file.read()
-    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
 
+    wb = None
     try:
         import openpyxl
-        wb = openpyxl.load_workbook(tmp_path, data_only=True)
+        wb = openpyxl.load_workbook(BytesIO(content), data_only=True)
 
         added = 0
         skipped = 0
         errors = []
+        existing_names = {
+            _normalize_supplier_name(supplier_name)
+            for (supplier_name,) in db.query(models.Supplier.nama).all()
+            if _normalize_supplier_name(supplier_name)
+        }
 
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
@@ -710,10 +734,6 @@ async def import_supplier_excel(
             if "nama" not in col_map:
                 continue
 
-            # Pre-fetch existing suppliers to avoid N+1 queries
-            existing_suppliers = db.query(models.Supplier.nama).all()
-            existing_names = {s.nama.lower() for s in existing_suppliers}
-            
             # Prepare code generator
             current_count = db.query(func.count(models.Supplier.id)).scalar()
             
@@ -724,9 +744,13 @@ async def import_supplier_excel(
                 nama = str(row[col_map["nama"]]).strip()
                 if not nama or nama.lower() in ("nama", "supplier", "vendor", "none", ""):
                     continue
+                normalized_name = _normalize_supplier_name(nama)
+                if not normalized_name:
+                    skipped += 1
+                    continue
 
                 # Cek sudah ada berdasarkan nama di set memory
-                if nama.lower() in existing_names:
+                if normalized_name in existing_names:
                     skipped += 1
                     continue
 
@@ -758,6 +782,7 @@ async def import_supplier_excel(
                     )
                     db.add(supplier)
                     db.flush()
+                    existing_names.add(normalized_name)
                     added += 1
                 except Exception as e:
                     errors.append(f"Baris '{nama}': {str(e)}")
@@ -772,4 +797,5 @@ async def import_supplier_excel(
     except Exception as e:
         raise HTTPException(500, detail=f"Gagal membaca Excel: {str(e)}")
     finally:
-        os.unlink(tmp_path)
+        if wb:
+            wb.close()

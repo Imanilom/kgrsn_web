@@ -1,6 +1,4 @@
 import json
-import re
-import unicodedata
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 
 import models
 from services.supplier_purchase_merge import merge_automatic_purchase
+from services.supplier_service import normalize_supplier_name
 
 
 def _po_allocation_source_filter(po_id):
@@ -291,8 +290,7 @@ def refresh_po_supplier_receipt_statuses(
 
 
 def _supplier_key(value):
-    normalized = unicodedata.normalize("NFKD", value or "")
-    return re.sub(r"[^a-z0-9]", "", normalized.encode("ascii", "ignore").decode("ascii").lower())
+    return normalize_supplier_name(value)
 
 
 def _resolve_item_id(db: Session, detail: models.PODetail):

@@ -11,6 +11,12 @@ const INITIAL_NEW_SUPPLIER = {
   rekening: "",
 };
 
+const normalizeSupplierName = (name = "") => name
+  .normalize("NFKD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .toLowerCase()
+  .replace(/[^a-z0-9]/g, "");
+
 export default function SupplierPicker({
   suppliers = [],
   value,
@@ -44,17 +50,21 @@ export default function SupplierPicker({
   const filteredSuppliers = useMemo(() => {
     const term = search.trim().toLowerCase();
     if (!term) return suppliers;
+    const normalizedTerm = normalizeSupplierName(term);
     return suppliers.filter((s) =>
       [s.nama, s.kode, s.kategori, s.kontak]
         .filter(Boolean)
-        .some((field) => String(field).toLowerCase().includes(term))
+        .some((field) =>
+          String(field).toLowerCase().includes(term)
+          || (normalizedTerm && normalizeSupplierName(String(field)).includes(normalizedTerm))
+        )
     );
   }, [suppliers, search]);
 
   const hasExactMatch = useMemo(() => {
-    const term = search.trim().toLowerCase();
+    const term = normalizeSupplierName(search.trim());
     if (!term) return true;
-    return suppliers.some((s) => (s.nama || "").trim().toLowerCase() === term);
+    return suppliers.some((s) => normalizeSupplierName(s.nama || "") === term);
   }, [suppliers, search]);
 
   useEffect(() => {

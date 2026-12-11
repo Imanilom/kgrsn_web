@@ -636,6 +636,11 @@ def parse_mutasi_pdf(content: bytes, *, include_report: bool = False):
                             last_transaction["waktu"] = datetime.combine(
                                 last_transaction["tanggal"], parsed_time
                             )
+                        continuation = _clean_description(line)
+                        if continuation:
+                            last_transaction["deskripsi"] = (
+                                f"{last_transaction['deskripsi']} {continuation}".strip()
+                            )
                         continue
                     continuation = _clean_description(line)
                     if continuation:

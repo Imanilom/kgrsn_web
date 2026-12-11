@@ -11,6 +11,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import models, schemas, auth
 from database import get_db
+from services.supplier_service import get_or_create_supplier
 
 router = APIRouter()
 
@@ -1508,17 +1509,14 @@ def create_belanja(
     supplier_nama = payload.get("supplier_nama")
 
     if not supplier_id and supplier_nama:
-        import time
-        new_sup = models.Supplier(
-            kode=f"SUP-{int(time.time())}",
-            nama=supplier_nama,
-            is_active=True,
+        supplier = get_or_create_supplier(
+            db,
+            supplier_nama,
             nama_bank=payload.get("nama_bank_manual"),
             rekening=payload.get("rekening_manual"),
         )
-        db.add(new_sup)
-        db.flush()
-        supplier_id = new_sup.id
+        supplier_id = supplier.id
+        supplier_nama = supplier.nama
     elif supplier_id and not db.query(models.Supplier.id).filter(models.Supplier.id == supplier_id).first():
         raise HTTPException(status_code=404, detail="Supplier belanja tidak ditemukan.")
 
@@ -1751,15 +1749,9 @@ def update_belanja(
     supplier_nama = payload.get("supplier_nama")
     
     if not supplier_id and supplier_nama:
-        import time
-        new_sup = models.Supplier(
-            kode=f"SUP-{int(time.time())}",
-            nama=supplier_nama,
-            is_active=True,
-        )
-        db.add(new_sup)
-        db.flush()
-        supplier_id = new_sup.id
+        supplier = get_or_create_supplier(db, supplier_nama)
+        supplier_id = supplier.id
+        supplier_nama = supplier.nama
     elif supplier_id and not db.query(models.Supplier.id).filter(models.Supplier.id == supplier_id).first():
         raise HTTPException(status_code=404, detail="Supplier belanja tidak ditemukan.")
 

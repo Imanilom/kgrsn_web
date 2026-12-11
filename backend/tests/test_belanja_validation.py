@@ -148,6 +148,25 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(allocation.qty_alokasi, Decimal("2"))
         self.assertEqual(self.po_detail.qty, Decimal("5.000"))
 
+    def test_manual_supplier_name_reuses_existing_supplier_on_new_purchase(self):
+        payload = {
+            "tanggal_belanja": "2026-11-09",
+            "supplier_nama": "Toko. Beras",
+            "is_lunas": True,
+            "details": [self._detail("1", "1")],
+        }
+        first = create_belanja(payload, self.db, SimpleNamespace(id=None))
+        payload["supplier_nama"] = " toko beras "
+        second = create_belanja(payload, self.db, SimpleNamespace(id=None))
+
+        first_transaction = self.db.get(models.TransaksiBelanja, first["id"])
+        second_transaction = self.db.get(models.TransaksiBelanja, second["id"])
+        self.assertEqual(first_transaction.supplier_id, second_transaction.supplier_id)
+        self.assertEqual(
+            self.db.query(models.Supplier).filter_by(nama="Toko. Beras").count(),
+            1,
+        )
+
     def test_old_auto_po_allocation_does_not_count_against_new_po(self):
         old_po = self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one()
         old_po.status = models.POStatus.approved
