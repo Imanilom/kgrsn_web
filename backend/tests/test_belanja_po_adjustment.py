@@ -515,6 +515,209 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
         )
         self.assertEqual(recorded.receipt_status, "confirmed")
 
+    def test_orphaned_receipt_detail_does_not_block_supplier_reassignment_when_received_qty_zero(self):
+        curry_item = models.MasterItem(
+            kode_item="ITEM-CURRY-STALE",
+            nama_item="Golden Curry",
+            satuan="pcs",
+        )
+        self.db.add(curry_item)
+        self.db.flush()
+        curry_detail = models.PODetail(
+            po_id=self.po.id,
+            item_id=curry_item.id,
+            supplier_id=self.supplier_awal.id,
+            nama_item_raw="Golden Curry",
+            qty=Decimal("10"),
+            satuan="pcs",
+            harga_satuan=Decimal("37850"),
+            harga_jual=Decimal("43500"),
+            subtotal=Decimal("378500"),
+        )
+        self.db.add(curry_detail)
+        self.db.flush()
+
+        # Simulate stale receipt detail left behind on an earlier confirmed purchase
+        # (matching its active details total = 1000) while Golden Curry has qty_received=0.
+        confirmed_tx = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-YOGYA-CONFIRMED",
+            tanggal_belanja=date(2026, 12, 6),
+            supplier_id=self.supplier_awal.id,
+            supplier_nama=self.supplier_awal.nama,
+            total=Decimal("1000"),
+            status=models.BelanjaStatus.draft,
+            auto_po_id=None,
+            receipt_confirmed_at=datetime(2026, 12, 6, 10, 0, 0),
+            receipt_status="confirmed",
+        )
+        self.db.add(confirmed_tx)
+        self.db.flush()
+        self.db.add(models.TransaksiBelanjDetail(
+            transaksi_id=confirmed_tx.id,
+            nama_item="Susu UHT",
+            satuan="pcs",
+            qty_beli=Decimal("10"),
+            harga_satuan=Decimal("100"),
+            subtotal=Decimal("1000"),
+        ))
+        receipt = models.POSupplierReceipt(
+            transaksi_id=confirmed_tx.id,
+            po_id=self.po.id,
+            supplier_id=self.supplier_awal.id,
+            nomor_nota="NOTA-STALE",
+            tanggal_nota=date(2026, 12, 6),
+            is_final=True,
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        self.db.add(models.POSupplierReceiptDetail(
+            receipt_id=receipt.id,
+            po_detail_id=curry_detail.id,
+            item_id=curry_item.id,
+            nama_item="Golden Curry",
+            satuan="pcs",
+            qty_diterima=Decimal("10"),
+            harga_satuan=Decimal("37850"),
+            subtotal=Decimal("378500"),
+        ))
+        self.db.commit()
+
+        mapped = save_po_supplier_mapping(
+            self.po.id,
+            schemas.POSupplierMappingCreate(
+                po_detail_id=curry_detail.id,
+                supplier_id=self.supplier_baru.id,
+            ),
+            self.db,
+            SimpleNamespace(id=1, role=models.UserRole.admin, dapur_id=None),
+        )
+        asia_row = next(
+            row for row in mapped["suppliers"]
+            if row["supplier_id"] == self.supplier_baru.id
+        )
+        self.assertTrue(asia_row["has_remaining_qty"])
+        self.assertEqual(
+            self.db.query(models.POSupplierReceiptDetail).filter_by(
+                po_detail_id=curry_detail.id
+            ).count(),
+            0,
+        )
+
+    def test_reduce_po_detail_qty_with_adjust_received_qty_updates_belanja_and_debt(self):
+        self.po_detail.qty = Decimal("7")
+        self.po_detail.harga_satuan = Decimal("70000")
+        self.po_detail.harga_jual = Decimal("70000")
+        self.po_detail.subtotal = Decimal("490000")
+        self.detail.qty_beli = Decimal("7")
+        self.detail.harga_satuan = Decimal("70000")
+        self.detail.subtotal = Decimal("490000")
+        self.allocation.qty_alokasi = Decimal("7")
+        self.allocation.harga_satuan = Decimal("70000")
+        self.allocation.subtotal = Decimal("490000")
+        self.transaction.total = Decimal("490000")
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 10, 10, 0, 0)
+        self.transaction.receipt_finalized_at = datetime(2026, 12, 10, 10, 0, 0)
+        self.transaction.receipt_status = "confirmed"
+
+        debt = models.HutangSupplier(
+            nomor_hutang="HTG-GLOVES",
+            supplier_id=self.supplier_awal.id,
+            po_id=self.po.id,
+            tanggal=date(2026, 12, 10),
+            jatuh_tempo=date(2026, 12, 13),
+            jumlah=Decimal("490000"),
+            jumlah_terbayar=Decimal(0),
+            sisa=Decimal("490000"),
+            status=models.HutangStatus.belum_lunas,
+        )
+        self.db.add(debt)
+        self.db.flush()
+        self.transaction.hutang_id = debt.id
+
+        receipt = models.POSupplierReceipt(
+            transaksi_id=self.transaction.id,
+            po_id=self.po.id,
+            supplier_id=self.supplier_awal.id,
+            nomor_nota="NOTA-GLOVES",
+            tanggal_nota=date(2026, 12, 10),
+            is_final=True,
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        receipt_detail = models.POSupplierReceiptDetail(
+            receipt_id=receipt.id,
+            po_detail_id=self.po_detail.id,
+            nama_item="Sarung Tangan",
+            satuan="dus",
+            qty_diterima=Decimal("7"),
+            harga_satuan=Decimal("70000"),
+            subtotal=Decimal("490000"),
+        )
+        self.db.add(receipt_detail)
+        self.db.commit()
+
+        update_po_detail(
+            self.po_detail.id,
+            schemas.PODetailUpdate(qty=Decimal("5"), adjust_received_qty=True),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.db.refresh(self.po_detail)
+        self.db.refresh(self.allocation)
+        self.db.refresh(self.detail)
+        self.db.refresh(self.transaction)
+        self.db.refresh(debt)
+        self.db.refresh(receipt_detail)
+        self.assertEqual(self.po_detail.qty, Decimal("5"))
+        self.assertEqual(self.allocation.qty_alokasi, Decimal("5.000"))
+        self.assertEqual(self.detail.qty_beli, Decimal("5.000"))
+        self.assertEqual(self.transaction.total, Decimal("350000.00"))
+        self.assertEqual(debt.jumlah, Decimal("350000.00"))
+        self.assertEqual(debt.sisa, Decimal("350000.00"))
+        self.assertEqual(receipt_detail.qty_diterima, Decimal("5.000"))
+        self.assertEqual(self.transaction.receipt_status, "confirmed")
+
+    def test_adjust_po_transaction_with_sync_po_qty_updates_po_detail_and_status(self):
+        self.po_detail.qty = Decimal("7")
+        self.po_detail.harga_satuan = Decimal("70000")
+        self.po_detail.harga_jual = Decimal("70000")
+        self.po_detail.subtotal = Decimal("490000")
+        self.detail.qty_beli = Decimal("7")
+        self.detail.harga_satuan = Decimal("70000")
+        self.detail.subtotal = Decimal("490000")
+        self.allocation.qty_alokasi = Decimal("7")
+        self.allocation.harga_satuan = Decimal("70000")
+        self.allocation.subtotal = Decimal("490000")
+        self.transaction.total = Decimal("490000")
+        self.transaction.receipt_confirmed_at = datetime(2026, 12, 10, 10, 0, 0)
+        self.transaction.receipt_status = "confirmed"
+        self.db.commit()
+
+        adjust_po_transaction(
+            self.transaction.id,
+            self.po.id,
+            schemas.BelanjaPOTransactionUpdate(
+                supplier_id=self.supplier_awal.id,
+                sync_po_qty=True,
+                details=[
+                    schemas.BelanjaTransactionPriceUpdate(
+                        detail_id=self.detail.id,
+                        qty_beli=Decimal("5"),
+                        harga_satuan=Decimal("70000"),
+                    ),
+                ],
+            ),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.db.refresh(self.po_detail)
+        self.db.refresh(self.transaction)
+        self.assertEqual(self.po_detail.qty, Decimal("5.000"))
+        self.assertEqual(self.transaction.total, Decimal("350000.00"))
+        self.assertEqual(self.transaction.receipt_status, "confirmed")
+
     def test_receipt_status_surfaces_unresolved_estimate_and_uncreated_resolved_supplier(self):
         unmapped_item = models.MasterItem(
             kode_item="ITEM-KALDU",

@@ -526,6 +526,7 @@ export default function PODetail() {
         id: data.id,
         supplier_id: String(data.supplier_id || ""),
         supplier_nama: data.supplier_nama || "",
+        sync_po_qty: false,
         details: (data.details || []).map(detail => ({
           ...detail,
           qty_beli: String(detail.qty_beli ?? 0),
@@ -533,7 +534,7 @@ export default function PODetail() {
         })),
       });
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal memuat detail transaksi belanja");
+      setError(getApiErrorMessage(err, "Gagal memuat detail transaksi belanja"));
     }
   };
 
@@ -561,12 +562,15 @@ export default function PODetail() {
       await belanjaApi.updatePoTransaction(editingTransaction.id, id, {
         supplier_id: Number(editingTransaction.supplier_id),
         details,
+        sync_po_qty: Boolean(editingTransaction.sync_po_qty),
       });
       setEditingTransaction(null);
-      showSuccess("Qty, harga, dan supplier transaksi berhasil diperbarui");
+      showSuccess(editingTransaction.sync_po_qty
+        ? "Transaksi belanja dan Qty PO berhasil disesuaikan"
+        : "Qty, harga, dan supplier transaksi berhasil diperbarui");
       load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal memperbarui transaksi belanja");
+      setError(getApiErrorMessage(err, "Gagal memperbarui transaksi belanja"));
     } finally {
       setSavingTransaction(false);
     }
@@ -592,13 +596,33 @@ export default function PODetail() {
     if (!editNamaItem.trim()) { setError("Nama item tidak boleh kosong"); return; }
     if (isNaN(qty) || qty <= 0) { setError("Qty tidak valid"); return; }
     if (isNaN(harga) || harga < 0) { setError("Harga tidak valid"); return; }
+    const payload = { nama_item_raw: editNamaItem.trim(), qty, harga_satuan: harga, harga_jual: hjual, satuan: editSatuan };
     try {
-      await poApi.updateDetail(detailId, { nama_item_raw: editNamaItem.trim(), qty, harga_satuan: harga, harga_jual: hjual, satuan: editSatuan });
+      await poApi.updateDetail(detailId, payload);
       cancelEdit();
       showSuccess("Item berhasil diperbarui");
       load();
     } catch (err) {
-      setError(err.response?.data?.detail || "Gagal memperbarui item");
+      const msg = getApiErrorMessage(err, "Gagal memperbarui item");
+      if (
+        err.response?.status === 409
+        && msg.includes("Qty PO tidak boleh kurang dari qty yang sudah diterima supplier")
+        && window.confirm(
+          `${msg}\n\nSesuaikan juga qty pada transaksi belanja & hutang supplier menjadi ${qty} ${editSatuan || "unit"} (jika belum dibayar/direkonsiliasi) agar sisa dapat menyusul di PO lain?`
+        )
+      ) {
+        try {
+          await poApi.updateDetail(detailId, { ...payload, adjust_received_qty: true });
+          cancelEdit();
+          showSuccess("Qty PO, transaksi belanja, dan hutang supplier berhasil disesuaikan");
+          load();
+          return;
+        } catch (retryErr) {
+          setError(getApiErrorMessage(retryErr, "Gagal menyesuaikan qty PO dan transaksi belanja"));
+          return;
+        }
+      }
+      setError(msg);
     }
   };
 
@@ -780,18 +804,20 @@ export default function PODetail() {
   const hasOpenSupplierReceipt = supplierReceiptRows.some(
     supplier => supplier.receipt_status !== "confirmed" && supplier.has_remaining_qty
   );
-  const receiptSupplierByDetail = new Map(
-    supplierReceiptRows.flatMap(supplier => supplier.details.map(detail => [
-      Number(detail.po_detail_id),
-      supplier,
-    ]))
-  );
-  const receiptDetailByPoDetail = new Map(
-    supplierReceiptRows.flatMap(supplier => supplier.details.map(detail => [
-      Number(detail.po_detail_id),
-      detail,
-    ]))
-  );
+  const receiptSupplierByDetail = new Map();
+  const receiptDetailByPoDetail = new Map();
+  supplierReceiptRows.forEach(supplier => {
+    supplier.details.forEach(detail => {
+      const detailId = Number(detail.po_detail_id);
+      const existingSupplier = receiptSupplierByDetail.get(detailId);
+      const preferCurrent = !existingSupplier
+        || (existingSupplier.receipt_status === "confirmed" && supplier.receipt_status !== "confirmed");
+      if (preferCurrent) {
+        receiptSupplierByDetail.set(detailId, supplier);
+        receiptDetailByPoDetail.set(detailId, detail);
+      }
+    });
+  });
   const mappedSupplierByDetail = new Map(
     (supplierReceiptStatus?.item_supplier_preferences || []).map(item => [
       Number(item.po_detail_id),
@@ -1316,6 +1342,7 @@ export default function PODetail() {
                           && (
                             receiptSupplier.receipt_status !== "confirmed"
                             || !receiptAlreadyRecorded
+                            || Number(item.qty_terbeli || 0) <= 0
                           ) && (
                           <button type="button" className="btn btn-primary btn-sm" onClick={() => openSupplierReceipt(receiptSupplier)}>
                             Catat nota ({receiptSupplier.supplier_nama})
@@ -1345,6 +1372,7 @@ export default function PODetail() {
                         {receiptSupplier?.receipt_status === "confirmed"
                           && receiptSupplier.has_remaining_qty
                           && receiptAlreadyRecorded
+                          && Number(item.qty_terbeli || 0) > 0
                           && isAdmin && (
                           <button
                             type="button"
@@ -1357,6 +1385,7 @@ export default function PODetail() {
                         {receiptSupplier?.receipt_status === "confirmed"
                           && receiptSupplier.has_remaining_qty
                           && receiptAlreadyRecorded
+                          && Number(item.qty_terbeli || 0) > 0
                           && !isAdmin && (
                           <span style={{ color: "var(--color-muted)", alignSelf: "center" }}>
                             Nota final sudah dicatat; hubungi admin untuk koreksi qty
@@ -1544,6 +1573,17 @@ export default function PODetail() {
                                   </div>
                                 ))}
                               </div>
+                              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(editingTransaction.sync_po_qty)}
+                                  onChange={event => setEditingTransaction(current => ({
+                                    ...current,
+                                    sync_po_qty: event.target.checked,
+                                  }))}
+                                />
+                                <span>Sesuaikan juga Qty PO & invoice (bila belum lunas) mengikuti qty transaksi baru</span>
+                              </label>
                               <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
                                 Perubahan berlaku untuk seluruh transaksi. Total hutang akan disesuaikan dengan pembayaran yang sudah tercatat; harga baru di bawah jumlah terbayar akan ditolak.
                               </div>

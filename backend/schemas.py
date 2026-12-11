@@ -296,6 +296,7 @@ class PODetailUpdate(BaseModel):
     harga_satuan: Optional[Decimal] = None
     harga_jual: Optional[Decimal] = None
     catatan: Optional[str] = None
+    adjust_received_qty: bool = False
 
 
 class PODetailOut(BaseModel):
@@ -364,6 +365,7 @@ class BelanjaTransactionPriceUpdate(BaseModel):
 class BelanjaPOTransactionUpdate(BaseModel):
     supplier_id: int
     details: List[BelanjaTransactionPriceUpdate] = Field(default_factory=list)
+    sync_po_qty: bool = False
 
 
 class BelanjaEstimateDetailUpdate(BaseModel):

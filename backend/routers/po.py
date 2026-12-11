@@ -29,6 +29,7 @@ from services.po_supplier_debt import (
     record_po_supplier_receipt,
     recommend_suppliers_for_items,
     reassign_po_supplier_details,
+    reduce_po_detail_received_quantity,
     refresh_po_supplier_receipt_statuses,
     resolve_supplier_for_po_detail,
     set_dapur_item_supplier,
@@ -2505,8 +2506,11 @@ def update_po_detail(
     # actual purchase records even when their quantity now exceeds the PO.
     if payload.qty is not None and not invoices:
         try:
+            if payload.adjust_received_qty:
+                reduce_po_detail_received_quantity(db, detail, payload.qty)
             validate_po_detail_quantity(db, detail, payload.qty)
         except ValueError as exc:
+            db.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     old_harga_satuan = detail.harga_satuan
@@ -2515,7 +2519,7 @@ def update_po_detail(
     if "nama_item_raw" in payload.model_fields_set and not (payload.nama_item_raw or "").strip():
         raise HTTPException(status_code=400, detail="Nama item tidak boleh kosong")
 
-    for field, value in payload.model_dump(exclude_none=True).items():
+    for field, value in payload.model_dump(exclude_none=True, exclude={"adjust_received_qty"}).items():
         setattr(detail, field, value)
         
     new_qty = Decimal(str(detail.qty))

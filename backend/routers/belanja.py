@@ -1329,7 +1329,76 @@ def adjust_po_transaction(
         transaction.status = models.BelanjaStatus.lunas
 
     db.flush()
+    if payload.sync_po_qty and quantity_updates:
+        from services.po_supplier_debt import _po_detail_received_qty
+        from services.po_invoice_sync import recalculate_invoice_total, sync_invoice_detail_from_po
+
+        po_obj = (
+            db.query(models.PurchaseOrder)
+            .options(selectinload(models.PurchaseOrder.details))
+            .filter(models.PurchaseOrder.id == po_id)
+            .first()
+        )
+        paid_invoice = (
+            db.query(models.Invoice.id)
+            .filter(
+                models.Invoice.po_id == po_id,
+                models.Invoice.status == models.InvoiceStatus.paid,
+            )
+            .first()
+        )
+        if po_obj and not paid_invoice:
+            changed_po_details = set()
+            for detail in transaction.details:
+                if detail.id not in quantity_updates:
+                    continue
+                for allocation in detail.alokasi:
+                    if allocation.status == "superseded" or allocation.po_id != po_id:
+                        continue
+                    po_detail = allocation.po_detail
+                    if not po_detail or po_detail.id in changed_po_details:
+                        continue
+                    total_received = _po_detail_received_qty(db, po_detail)
+                    if total_received > 0:
+                        po_detail.qty = total_received
+                        po_detail.subtotal = (
+                            total_received * Decimal(str(po_detail.harga_satuan or 0))
+                        ).quantize(Decimal("0.01"))
+                        changed_po_details.add(po_detail.id)
+            if changed_po_details:
+                po_obj.total_nilai = sum(
+                    Decimal(str(item.qty or 0))
+                    * Decimal(str(item.harga_jual or item.harga_satuan or 0))
+                    for item in po_obj.details
+                )
+                unpaid_invoices = (
+                    db.query(models.Invoice)
+                    .options(selectinload(models.Invoice.details))
+                    .filter(
+                        models.Invoice.po_id == po_id,
+                        models.Invoice.status != models.InvoiceStatus.cancelled,
+                        models.Invoice.status != models.InvoiceStatus.paid,
+                    )
+                    .all()
+                )
+                detail_map = {item.id: item for item in po_obj.details}
+                for inv in unpaid_invoices:
+                    for inv_d in inv.details:
+                        if inv_d.po_detail_id in changed_po_details:
+                            sync_invoice_detail_from_po(inv_d, detail_map[inv_d.po_detail_id])
+                    recalculate_invoice_total(db, inv)
+                    from routers.invoice import _generate_and_save_pdf
+                    _generate_and_save_pdf(inv, db)
+
     sync_po_and_invoice_from_belanja(db, list(linked_po_ids), current_user.id)
+    from services.po_supplier_debt import refresh_po_supplier_receipt_statuses
+    for target_po in (
+        db.query(models.PurchaseOrder)
+        .options(selectinload(models.PurchaseOrder.details))
+        .filter(models.PurchaseOrder.id.in_(linked_po_ids))
+        .all()
+    ):
+        refresh_po_supplier_receipt_statuses(db, target_po)
     db.commit()
     return {
         "id": transaction.id,

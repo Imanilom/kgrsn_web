@@ -82,6 +82,181 @@ def validate_po_detail_quantity(
         )
 
 
+def reduce_po_detail_received_quantity(
+    db: Session,
+    po_detail: models.PODetail,
+    target_quantity: Decimal,
+) -> Decimal:
+    """Proportionally trim un-paid PO purchase allocations down to target_quantity."""
+    received = _po_detail_received_qty(db, po_detail)
+    excess = received - Decimal(str(target_quantity))
+    if excess <= 0:
+        return Decimal(0)
+
+    allocation_rows = (
+        db.query(
+            models.BelanjaPOAlokasi,
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanja,
+        )
+        .join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        )
+        .join(
+            models.TransaksiBelanja,
+            models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+        )
+        .filter(
+            models.BelanjaPOAlokasi.po_detail_id == po_detail.id,
+            models.BelanjaPOAlokasi.po_id == po_detail.po_id,
+            models.BelanjaPOAlokasi.status != "superseded",
+            models.BelanjaPOAlokasi.qty_alokasi > 0,
+            _confirmed_po_allocation_filter(po_detail.po_id),
+        )
+        .order_by(models.TransaksiBelanja.id.desc(), models.BelanjaPOAlokasi.id.desc())
+        .with_for_update()
+        .all()
+    )
+
+    remaining_excess = excess
+    reductions_by_transaction = defaultdict(list)
+    for allocation, tx_detail, transaction in allocation_rows:
+        if remaining_excess <= 0:
+            break
+        alloc_qty = Decimal(str(allocation.qty_alokasi or 0))
+        if alloc_qty <= 0:
+            continue
+        take = min(remaining_excess, alloc_qty)
+        reductions_by_transaction[transaction.id].append(
+            (allocation, tx_detail, transaction, take)
+        )
+        remaining_excess -= take
+
+    if remaining_excess > 0:
+        raise ValueError("Alokasi pembelian tidak mencukupi untuk dikurangi.")
+
+    for transaction_id, rows in reductions_by_transaction.items():
+        transaction = rows[0][2]
+        has_cash_link = (
+            db.query(models.MutasiKasTransaksi.mutasi_kas_id)
+            .filter(models.MutasiKasTransaksi.transaksi_belanja_id == transaction_id)
+            .first()
+            is not None
+            or db.query(models.MutasiKas.id)
+            .filter(models.MutasiKas.transaksi_belanja_id == transaction_id)
+            .first()
+            is not None
+        )
+        if has_cash_link:
+            raise ValueError(
+                f"Transaksi {transaction.nomor_transaksi} sudah direkonsiliasi ke kas; "
+                "ubah melalui menu Rekonsiliasi/Belanja terlebih dahulu."
+            )
+
+        delta_amount = Decimal(0)
+        for allocation, tx_detail, _, take in rows:
+            alloc_qty = Decimal(str(allocation.qty_alokasi or 0))
+            new_alloc_qty = (alloc_qty - take).quantize(Decimal("0.001"))
+            price = Decimal(str(allocation.harga_satuan or tx_detail.harga_satuan or 0))
+            old_alloc_sub = Decimal(str(allocation.subtotal or (alloc_qty * price)))
+            new_alloc_sub = (new_alloc_qty * price).quantize(Decimal("0.01"))
+            delta_amount += old_alloc_sub - new_alloc_sub
+
+        old_total = Decimal(str(transaction.total or 0))
+        proposed_total = max(old_total - delta_amount, Decimal(0))
+        debt = (
+            db.query(models.HutangSupplier)
+            .filter(models.HutangSupplier.id == transaction.hutang_id)
+            .with_for_update()
+            .first()
+            if transaction.hutang_id
+            else None
+        )
+        baseline_paid = Decimal(0)
+        debt_paid = Decimal(0)
+        if debt:
+            baseline_paid = max(old_total - Decimal(str(debt.jumlah or 0)), Decimal(0))
+            debt_paid = Decimal(str(debt.jumlah_terbayar or 0))
+        elif transaction.status == models.BelanjaStatus.lunas:
+            baseline_paid = old_total
+
+        total_paid = baseline_paid + debt_paid
+        if proposed_total < total_paid:
+            raise ValueError(
+                f"Total transaksi {transaction.nomor_transaksi} setelah dikurangi ({proposed_total}) "
+                f"lebih kecil dari pembayaran yang sudah tercatat ({total_paid})."
+            )
+
+        for allocation, tx_detail, _, take in rows:
+            alloc_qty = Decimal(str(allocation.qty_alokasi or 0))
+            new_alloc_qty = (alloc_qty - take).quantize(Decimal("0.001"))
+            price = Decimal(str(allocation.harga_satuan or tx_detail.harga_satuan or 0))
+            allocation.qty_alokasi = new_alloc_qty
+            allocation.subtotal = (new_alloc_qty * price).quantize(Decimal("0.01"))
+
+            old_detail_qty = Decimal(str(tx_detail.qty_beli or 0))
+            new_detail_qty = max(old_detail_qty - take, Decimal(0)).quantize(Decimal("0.001"))
+            detail_price = Decimal(str(tx_detail.harga_satuan or price))
+            tx_detail.qty_beli = new_detail_qty
+            tx_detail.subtotal = (new_detail_qty * detail_price).quantize(Decimal("0.01"))
+
+        transaction.total = sum(
+            (Decimal(str(item.subtotal or 0)) for item in transaction.details),
+            Decimal(0),
+        ).quantize(Decimal("0.01"))
+
+        if debt:
+            debt_amount = max(transaction.total - baseline_paid, Decimal(0))
+            debt.jumlah = debt_amount
+            debt.sisa = max(debt_amount - debt_paid, Decimal(0))
+            debt.status = (
+                models.HutangStatus.lunas
+                if debt.sisa == 0
+                else models.HutangStatus.sebagian
+                if debt_paid > 0
+                else models.HutangStatus.belum_lunas
+            )
+            transaction.status = (
+                models.BelanjaStatus.lunas
+                if total_paid == transaction.total
+                else models.BelanjaStatus.sebagian
+                if total_paid > 0
+                else models.BelanjaStatus.draft
+            )
+
+        receipt_rows = (
+            db.query(models.POSupplierReceiptDetail)
+            .join(
+                models.POSupplierReceipt,
+                models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+            )
+            .filter(
+                models.POSupplierReceipt.transaksi_id == transaction_id,
+                models.POSupplierReceiptDetail.po_detail_id == po_detail.id,
+            )
+            .with_for_update()
+            .all()
+        )
+        if len(receipt_rows) == 1:
+            receipt_row = receipt_rows[0]
+            factor = Decimal(str(receipt_row.faktor_konversi or 1))
+            if factor <= 0:
+                factor = Decimal(1)
+            new_tx_alloc_qty = sum(
+                (Decimal(str(a.qty_alokasi or 0)) for a, _, _, _ in rows),
+                Decimal(0),
+            )
+            receipt_row.qty_diterima = (new_tx_alloc_qty / factor).quantize(Decimal("0.001"))
+            receipt_row.subtotal = (
+                receipt_row.qty_diterima * Decimal(str(receipt_row.harga_satuan or 0))
+            ).quantize(Decimal("0.01"))
+            receipt_row.qty_kurang = Decimal(0)
+
+    db.flush()
+    return excess
+
+
 def refresh_po_supplier_receipt_statuses(
     db: Session,
     po: models.PurchaseOrder,
@@ -1122,6 +1297,67 @@ def reassign_po_supplier_details(
             )
 
         if current_supplier.id != target_supplier.id:
+            received_qty = _po_detail_received_qty(db, detail)
+            if received_qty <= 0:
+                stale_receipt_rows = db.query(
+                    models.POSupplierReceiptDetail,
+                    models.POSupplierReceipt,
+                    models.TransaksiBelanja,
+                ).join(
+                    models.POSupplierReceipt,
+                    models.POSupplierReceipt.id == models.POSupplierReceiptDetail.receipt_id,
+                ).join(
+                    models.TransaksiBelanja,
+                    models.TransaksiBelanja.id == models.POSupplierReceipt.transaksi_id,
+                ).filter(
+                    models.POSupplierReceipt.po_id == po.id,
+                    models.POSupplierReceiptDetail.po_detail_id == po_detail_id,
+                ).all()
+                if stale_receipt_rows:
+                    has_open_estimate = db.query(models.BelanjaPOAlokasi.id).join(
+                        models.TransaksiBelanjDetail,
+                        models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+                    ).join(
+                        models.TransaksiBelanja,
+                        models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
+                    ).filter(
+                        models.BelanjaPOAlokasi.po_id == po.id,
+                        models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
+                        models.BelanjaPOAlokasi.status != "superseded",
+                        models.TransaksiBelanja.auto_po_id == po.id,
+                        models.TransaksiBelanja.receipt_confirmed_at.is_(None),
+                    ).first() is not None
+                    can_clean_stale = has_open_estimate
+                    if not can_clean_stale and not confirmed_recorded_transfer:
+                        tx_ids = {tx.id for _, _, tx in stale_receipt_rows}
+                        all_clean = True
+                        for tx_id in tx_ids:
+                            tx_obj = next(tx for _, _, tx in stale_receipt_rows if tx.id == tx_id)
+                            tx_detail_sum = Decimal(str(
+                                db.query(func.coalesce(func.sum(models.TransaksiBelanjDetail.subtotal), 0))
+                                .filter(models.TransaksiBelanjDetail.transaksi_id == tx_id)
+                                .scalar() or 0
+                            ))
+                            tx_total = Decimal(str(tx_obj.total or 0))
+                            if tx_total <= 0 or tx_detail_sum != tx_total:
+                                all_clean = False
+                                break
+                        can_clean_stale = all_clean
+                    if can_clean_stale:
+                        affected_receipt_ids = {receipt.id for _, receipt, _ in stale_receipt_rows}
+                        for stale_row, _, _ in stale_receipt_rows:
+                            db.delete(stale_row)
+                        db.flush()
+                        for receipt_id in affected_receipt_ids:
+                            has_remaining = db.query(models.POSupplierReceiptDetail.id).filter(
+                                models.POSupplierReceiptDetail.receipt_id == receipt_id
+                            ).first()
+                            if not has_remaining:
+                                stale_receipt = db.get(models.POSupplierReceipt, receipt_id)
+                                if stale_receipt:
+                                    db.delete(stale_receipt)
+                        db.flush()
+
             has_actual_receipt = db.query(
                 models.POSupplierReceiptDetail.id
             ).join(
@@ -1148,20 +1384,6 @@ def reassign_po_supplier_details(
                     user_id,
                 )
 
-            received_qty = db.query(
-                func.coalesce(func.sum(models.BelanjaPOAlokasi.qty_alokasi), 0)
-            ).join(
-                models.TransaksiBelanjDetail,
-                models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
-            ).join(
-                models.TransaksiBelanja,
-                models.TransaksiBelanja.id == models.TransaksiBelanjDetail.transaksi_id,
-            ).filter(
-                models.BelanjaPOAlokasi.po_id == po.id,
-                models.BelanjaPOAlokasi.po_detail_id == po_detail_id,
-                models.BelanjaPOAlokasi.status != "superseded",
-                _confirmed_po_allocation_filter(po.id),
-            ).scalar()
             if Decimal(str(received_qty or 0)) > 0 and not transferred_recorded_item:
                 raise ValueError(
                     f"{detail.nama_item_raw or 'Item PO'} sudah memiliki qty nota aktual; "
@@ -1663,6 +1885,14 @@ def _build_po_supplier_receipt_detail(
             models.POSupplierReceiptDetail.id,
         ).first()
     latest_receipt_detail = latest_receipt_detail_by_po_id.get(po_detail.id)
+    has_receipt_record = latest_receipt_detail is not None and (
+        qty_received > 0 or qty_remaining_for_receipt == 0
+    )
+    has_positive_receipt_record = (
+        qty_received > 0
+        and latest_receipt_detail is not None
+        and Decimal(str(latest_receipt_detail.qty_diterima or 0)) > 0
+    )
     entry = {
         "po_detail_id": po_detail.id,
         "item_id": po_detail.item_id,
@@ -1677,11 +1907,8 @@ def _build_po_supplier_receipt_detail(
         "qty_sisa_po": float(qty_remaining_po),
         "qty_sisa_nota": float(qty_remaining_for_receipt),
         "qty_tidak_dibeli_stok_gudang": float(qty_stock),
-        "has_receipt_record": latest_receipt_detail is not None,
-        "has_positive_receipt_record": (
-            Decimal(str(latest_receipt_detail.qty_diterima or 0)) > 0
-            if latest_receipt_detail is not None else False
-        ),
+        "has_receipt_record": has_receipt_record,
+        "has_positive_receipt_record": has_positive_receipt_record,
         "harga_satuan": float(price),
         "harga_rencana": float(planned_price[0]) if planned_price else float(price),
         "satuan_nota_terakhir": (
