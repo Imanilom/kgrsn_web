@@ -47,7 +47,10 @@ export default function BelanjaDetail() {
   };
 
   const handleDelete = async () => {
-    if (!confirm("Hapus transaksi ini?")) return;
+    const message = data?.is_estimasi
+      ? "Hapus estimasi rencana ini? PO terkait akan diperbarui setelah estimasi dihapus."
+      : "Hapus transaksi ini?";
+    if (!confirm(message)) return;
     try {
       await belanjaApi.delete(id);
       router.push("/belanja");
@@ -111,7 +114,7 @@ export default function BelanjaDetail() {
           {!isEstimate && data.status === "draft" && !["auditor", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-success" onClick={handleBayar}>✓ Tandai Lunas</button>
           )}
-          {!isEstimate && !["auditor", "admin_koperasi"].includes(user?.role) && (
+          {!["auditor", "admin_koperasi"].includes(user?.role) && (
             <button className="btn btn-ghost" style={{ color: "#ef4444" }} onClick={handleDelete}>🗑️ Hapus</button>
           )}
           <Link href="/belanja" className="btn btn-ghost">← Daftar Belanja</Link>

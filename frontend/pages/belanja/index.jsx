@@ -106,8 +106,11 @@ export default function BelanjaIndex() {
     load();
   }, [load]);
 
-  const handleDelete = async (id, nomor) => {
-    if (!confirm(`Hapus transaksi ${nomor}?`)) return;
+  const handleDelete = async (id, nomor, isEstimate = false) => {
+    const message = isEstimate
+      ? `Hapus estimasi rencana ${nomor}? PO terkait akan diperbarui setelah estimasi dihapus.`
+      : `Hapus transaksi ${nomor}?`;
+    if (!confirm(message)) return;
     try {
       await belanjaApi.delete(id);
       setSuccess("Transaksi dihapus");
@@ -889,8 +892,8 @@ export default function BelanjaIndex() {
                           {isPrimaryGroup && canPayOrConsolidate && !t.is_estimasi && t.status === "draft" && (
                             <button className="btn btn-success btn-sm" onClick={() => handleBayar(t.id)}>✓ Lunas</button>
                           )}
-                          {isPrimaryGroup && !t.is_estimasi && !["auditor", "admin_koperasi"].includes(user?.role) && (
-                            <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi)}>🗑️</button>
+                          {isPrimaryGroup && !["auditor", "admin_koperasi"].includes(user?.role) && (
+                            <button className="btn btn-sm" style={{ background: "rgba(239,68,68,0.08)", color: "#dc2626" }} onClick={() => handleDelete(t.id, t.nomor_transaksi, t.is_estimasi)}>🗑️</button>
                           )}
                         </div>
                       </div>

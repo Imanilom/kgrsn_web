@@ -1121,6 +1121,22 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             [[11, 12]],
         )
 
+    def test_exact_amount_combinations_prune_states_without_losing_them(self):
+        candidates = [
+            {"id": 1, "sisa_belum_dibayar": 1, "penerima_cocok": True},
+            {"id": 2, "sisa_belum_dibayar": 2, "penerima_cocok": True},
+            {"id": 3, "sisa_belum_dibayar": 3, "penerima_cocok": True},
+        ]
+
+        self.assertEqual(
+            _exact_amount_combinations(
+                candidates,
+                Decimal("6.00"),
+                max_states=2,
+            ),
+            [[1, 2, 3]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

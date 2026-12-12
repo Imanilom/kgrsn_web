@@ -875,7 +875,11 @@ def _exact_amount_combinations(
         cents = int(amount.quantize(Decimal("0.01")) * 100)
         if cents <= 0 or cents > target_cents:
             continue
-        for subtotal, combinations in list(states.items()):
+        state_snapshot = [
+            (subtotal, list(combinations))
+            for subtotal, combinations in states.items()
+        ]
+        for subtotal, combinations in state_snapshot:
             new_total = subtotal + cents
             if new_total > target_cents:
                 continue
@@ -896,11 +900,12 @@ def _exact_amount_combinations(
                 (subtotal for subtotal in states if subtotal != 0),
                 key=lambda subtotal: target_cents - subtotal,
             )[:max_states - 1]
-            states = {0: states[0]}
-            states.update({
+            retained_states = {
                 subtotal: states[subtotal]
                 for subtotal in retained_totals
-            })
+            }
+            states = {0: states[0]}
+            states.update(retained_states)
         if len(exact_combinations) >= max_results:
             break
     unique = []
