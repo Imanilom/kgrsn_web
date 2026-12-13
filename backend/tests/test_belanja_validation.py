@@ -148,14 +148,20 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
     def test_weekly_summary_compares_actual_belanja_and_invoice_modal(self):
         detail = self._detail("2", "2")
         detail["satuan"] = "Kg"
-        create_belanja({
+        supplier = models.Supplier(kode="SUP-TEST", nama="Supplier Test")
+        self.db.add(supplier)
+        self.db.flush()
+        transaction_result = create_belanja({
             "tanggal_belanja": "2026-11-09",
+            "supplier_id": supplier.id,
             "is_lunas": True,
             "details": [detail],
         }, self.db, SimpleNamespace(id=None))
 
         invoice = models.Invoice(
             nomor_invoice="INV-TEST",
+            po_id=self.po_id,
+            dapur_id=self.db.query(models.PurchaseOrder).filter_by(id=self.po_id).one().dapur_id,
             tanggal_invoice=date(2026, 11, 9),
             total=Decimal("1000"),
         )
@@ -164,6 +170,7 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.db.add(models.InvoiceDetail(
             invoice_id=invoice.id,
             po_detail_id=self.po_detail.id,
+            supplier_id=supplier.id,
             nama_item="Beras",
             qty=Decimal("1"),
             satuan="Kg",
@@ -184,7 +191,69 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(result["summary"]["modal_invoice"], 1000)
         self.assertEqual(result["summary"]["selisih"], 1000)
         self.assertEqual(result["weeks"][0]["selisih"], 1000)
+        self.assertEqual(result["weeks"][0]["tanggal_mulai"], "2026-11-08")
+        self.assertEqual(result["weeks"][0]["tanggal_selesai"], "2026-11-14")
         self.assertEqual(result["items"][0]["selisih"], 1000)
+        self.assertEqual(result["items"][0]["invoice_sources"][0]["id"], invoice.id)
+        self.assertEqual(result["items"][0]["invoice_sources"][0]["tanggal"], "2026-11-09")
+        self.assertEqual(result["items"][0]["invoice_sources"][0]["supplier"], "Supplier Test")
+        self.assertEqual(result["items"][0]["invoice_sources"][0]["dapur"], "Dapur Test")
+        self.assertEqual(result["items"][0]["invoice_sources"][0]["po"], "PO-TEST")
+        self.assertEqual(result["items"][0]["po_sources"][0]["id"], self.po_id)
+        self.assertEqual(result["items"][0]["po_sources"][0]["label"], "PO-TEST")
+        self.assertEqual(result["items"][0]["belanja_sources"][0]["id"], transaction_result["id"])
+        self.assertEqual(result["items"][0]["belanja_sources"][0]["tanggal"], "2026-11-09")
+        self.assertEqual(result["items"][0]["belanja_sources"][0]["supplier"], "Supplier Test")
+        self.assertEqual(result["items"][0]["belanja_sources"][0]["dapur"], "Dapur Test")
+        self.assertEqual(result["items"][0]["belanja_sources"][0]["po"], "PO-TEST")
+
+    def test_weekly_summary_merges_equivalent_item_names_and_units(self):
+        details = [
+            {"nama_item": "Minyak", "satuan": "Liter", "qty_beli": "1", "harga_satuan": "1000", "alokasi": []},
+            {"nama_item": "Minyak Goreng", "satuan": "Ltr", "qty_beli": "1", "harga_satuan": "1000", "alokasi": []},
+            {"nama_item": "Minyak Goreng", "satuan": "Liter", "qty_beli": "1", "harga_satuan": "1000", "alokasi": []},
+            {"nama_item": "Minyak", "satuan": "Kg", "qty_beli": "1", "harga_satuan": "1000", "alokasi": []},
+        ]
+        create_belanja({
+            "tanggal_belanja": "2026-11-09",
+            "is_lunas": True,
+            "details": details,
+        }, self.db, SimpleNamespace(id=None))
+
+        invoice = models.Invoice(
+            nomor_invoice="INV-NORMALIZED",
+            tanggal_invoice=date(2026, 11, 9),
+            total=Decimal("4000"),
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        for detail in details:
+            self.db.add(models.InvoiceDetail(
+                invoice_id=invoice.id,
+                nama_item=detail["nama_item"],
+                qty=Decimal("1"),
+                satuan=detail["satuan"],
+                harga_beli=Decimal("1000"),
+                subtotal=Decimal("1000"),
+            ))
+        self.db.commit()
+
+        result = belanja_ringkasan_mingguan(
+            tanggal_dari=date(2026, 11, 9),
+            tanggal_sampai=date(2026, 11, 9),
+            dapur_id=None,
+            db=self.db,
+            _=SimpleNamespace(),
+        )
+
+        self.assertEqual(len(result["items"]), 2)
+        liter_item = next(item for item in result["items"] if item["satuan"] == "Liter")
+        kg_item = next(item for item in result["items"] if item["satuan"] == "Kg")
+        self.assertEqual(liter_item["nama_item"], "Minyak")
+        self.assertEqual(liter_item["belanja_aktual"], 3000)
+        self.assertEqual(liter_item["modal_invoice"], 3000)
+        self.assertEqual(kg_item["belanja_aktual"], 1000)
+        self.assertEqual(kg_item["modal_invoice"], 1000)
 
     def test_actual_purchase_below_po_quantity_keeps_po_plan_unchanged(self):
         detail = self._detail("2", "2")

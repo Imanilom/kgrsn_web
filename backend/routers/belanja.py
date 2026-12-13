@@ -11,6 +11,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import models, schemas, auth
 from database import get_db
+from services.excel_importer import normalize_nama
 from services.supplier_service import get_or_create_supplier
 
 router = APIRouter()
@@ -629,6 +630,7 @@ def belanja_ringkasan_mingguan(
     transactions = (
         db.query(models.TransaksiBelanja)
         .options(
+            joinedload(models.TransaksiBelanja.supplier),
             joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
             selectinload(models.TransaksiBelanja.details)
             .selectinload(models.TransaksiBelanjDetail.alokasi)
@@ -650,7 +652,11 @@ def belanja_ringkasan_mingguan(
     invoice_details = (
         db.query(models.InvoiceDetail)
         .join(models.Invoice)
-        .options(joinedload(models.InvoiceDetail.invoice))
+        .options(
+            joinedload(models.InvoiceDetail.invoice).joinedload(models.Invoice.dapur),
+            joinedload(models.InvoiceDetail.invoice).joinedload(models.Invoice.po),
+            joinedload(models.InvoiceDetail.supplier),
+        )
         .filter(
             models.Invoice.tanggal_invoice >= tanggal_dari,
             models.Invoice.tanggal_invoice <= tanggal_sampai,
@@ -668,7 +674,8 @@ def belanja_ringkasan_mingguan(
     total_invoice = Decimal(0)
 
     def week_key(value: date) -> date:
-        return value - timedelta(days=value.weekday())
+        days_since_sunday = (value.weekday() + 1) % 7
+        return value - timedelta(days=days_since_sunday)
 
     def ensure_week(value: date) -> dict:
         start = week_key(value)
@@ -682,18 +689,52 @@ def belanja_ringkasan_mingguan(
         return weeks[start]
 
     def clean_item_name(value: str) -> str:
-        return (value or "").strip()
+        normalized = normalize_nama(value)
+        return normalized.title() if normalized else ""
+
+    def clean_unit(value: str) -> str:
+        unit = (value or "").strip().casefold()
+        aliases = {
+            "l": "Liter",
+            "ltr": "Liter",
+            "liter": "Liter",
+            "litre": "Liter",
+            "kg": "Kg",
+            "kilo": "Kg",
+            "kilogram": "Kg",
+        }
+        return aliases.get(unit, (value or "").strip())
 
     def ensure_item(name: str, unit: str) -> dict:
-        key = (clean_item_name(name).casefold(), (unit or "").strip().casefold())
+        clean_name = clean_item_name(name)
+        clean_satuan = clean_unit(unit)
+        key = (clean_name.casefold(), clean_satuan.casefold())
         if key not in items:
             items[key] = {
-                "nama_item": clean_item_name(name) or "Item tidak diketahui",
-                "satuan": (unit or "").strip() or None,
+                "nama_item": clean_name or "Item tidak diketahui",
+                "satuan": clean_satuan or None,
                 "belanja_aktual": Decimal(0),
                 "modal_invoice": Decimal(0),
+                "invoice_sources": {},
+                "po_sources": {},
+                "belanja_sources": {},
             }
         return items[key]
+
+    def add_source(
+        item: dict,
+        source_type: str,
+        source_id: int,
+        label: str,
+        metadata: Optional[dict] = None,
+    ) -> None:
+        if source_id:
+            source = item[source_type].get(source_id, {"id": source_id, "label": label})
+            source["label"] = label
+            for key, value in (metadata or {}).items():
+                if value:
+                    source[key] = value
+            item[source_type][source_id] = source
 
     for transaction in transactions:
         transaction_date = transaction.tanggal_belanja
@@ -732,7 +773,52 @@ def belanja_ringkasan_mingguan(
             if selected_subtotal <= 0:
                 continue
             ensure_week(transaction_date)["belanja_aktual"] += selected_subtotal
-            ensure_item(detail.nama_item, detail.satuan)["belanja_aktual"] += selected_subtotal
+            item = ensure_item(detail.nama_item, detail.satuan)
+            item["belanja_aktual"] += selected_subtotal
+            source_dapurs = set()
+            source_pos = set()
+            if transaction.auto_po_id:
+                if not dapur_id or (
+                    transaction.auto_po
+                    and transaction.auto_po.dapur_id == dapur_id
+                ):
+                    if transaction.auto_po.nomor_po:
+                        source_pos.add(transaction.auto_po.nomor_po)
+                    if transaction.auto_po.dapur:
+                        source_dapurs.add(transaction.auto_po.dapur.nama)
+                add_source(
+                    item,
+                    "po_sources",
+                    transaction.auto_po_id,
+                    transaction.auto_po.nomor_po if transaction.auto_po else str(transaction.auto_po_id),
+                )
+            for allocation in active_allocations:
+                if allocation.po_id and (
+                    not dapur_id
+                    or (allocation.po and allocation.po.dapur_id == dapur_id)
+                ):
+                    add_source(
+                        item,
+                        "po_sources",
+                        allocation.po_id,
+                        allocation.po.nomor_po if allocation.po else str(allocation.po_id),
+                    )
+                    if allocation.po.nomor_po:
+                        source_pos.add(allocation.po.nomor_po)
+                    if allocation.po.dapur:
+                        source_dapurs.add(allocation.po.dapur.nama)
+            add_source(
+                item,
+                "belanja_sources",
+                transaction.id,
+                transaction.nomor_transaksi,
+                {
+                    "tanggal": str(transaction.tanggal_belanja),
+                    "supplier": transaction.supplier.nama if transaction.supplier else transaction.supplier_nama,
+                    "dapur": ", ".join(sorted(source_dapurs)),
+                    "po": ", ".join(sorted(source_pos)),
+                },
+            )
             total_actual += selected_subtotal
 
     for detail in invoice_details:
@@ -741,7 +827,27 @@ def belanja_ringkasan_mingguan(
             continue
         invoice_date = detail.invoice.tanggal_invoice
         ensure_week(invoice_date)["modal_invoice"] += invoice_modal
-        ensure_item(detail.nama_item, detail.satuan)["modal_invoice"] += invoice_modal
+        item = ensure_item(detail.nama_item, detail.satuan)
+        item["modal_invoice"] += invoice_modal
+        add_source(
+            item,
+            "invoice_sources",
+            detail.invoice.id,
+            detail.invoice.nomor_invoice,
+            {
+                "tanggal": str(detail.invoice.tanggal_invoice),
+                "supplier": detail.supplier.nama if detail.supplier else detail.supplier_nama,
+                "dapur": detail.invoice.dapur.nama if detail.invoice.dapur else None,
+                "po": detail.invoice.po.nomor_po if detail.invoice.po else None,
+            },
+        )
+        if detail.invoice.po_id:
+            add_source(
+                item,
+                "po_sources",
+                detail.invoice.po_id,
+                detail.invoice.po.nomor_po if detail.invoice.po else f"PO #{detail.invoice.po_id}",
+            )
         total_invoice += invoice_modal
 
     week_rows = []
@@ -773,6 +879,18 @@ def belanja_ringkasan_mingguan(
                 else "invoice_lebih" if difference < 0
                 else "sesuai"
             ),
+            "invoice_sources": [
+                source
+                for source in item["invoice_sources"].values()
+            ],
+            "po_sources": [
+                source
+                for source in item["po_sources"].values()
+            ],
+            "belanja_sources": [
+                source
+                for source in item["belanja_sources"].values()
+            ],
         })
     item_rows.sort(key=lambda row: row["nama_item"].casefold())
 

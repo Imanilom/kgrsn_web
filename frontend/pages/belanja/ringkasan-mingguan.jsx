@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { belanjaHarianApi, dapurApi } from "@/lib/api";
 import { formatDate, formatRupiah } from "@/components/Layout";
 
@@ -11,6 +12,60 @@ function formatDifference(value) {
   const number = Number(value || 0);
   const prefix = number > 0 ? "+" : "";
   return `${prefix}${formatRupiah(number)}`;
+}
+
+function CorrectionSources({ item }) {
+  const sourceGroups = [
+    { label: "Edit Invoice", sources: item.invoice_sources || [], href: id => `/invoice/${id}` },
+    { label: "Edit PO", sources: item.po_sources || [], href: id => `/po/${id}` },
+    { label: "Edit Harga Belanja", sources: item.belanja_sources || [], href: id => `/belanja/edit/${id}` },
+  ].filter(group => group.sources.length > 0);
+
+  if (sourceGroups.length === 0) return <span style={{ color: "var(--color-muted)" }}>Tidak ada sumber</span>;
+
+  const renderSource = (source, href) => (
+    <div key={source.id} style={{ padding: "6px 8px", border: "1px solid var(--color-border)", borderRadius: 6 }}>
+      <Link href={href(source.id)} style={{ color: "var(--color-primary)", fontWeight: 700, textDecoration: "none" }}>
+        {source.label}
+      </Link>
+      {source.tanggal && (
+        <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 3 }}>
+          Tanggal: {formatDate(source.tanggal)}
+        </div>
+      )}
+      {source.supplier && (
+        <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>
+          Supplier: {source.supplier}
+        </div>
+      )}
+      {source.dapur && (
+        <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>
+          Dapur: {source.dapur}
+        </div>
+      )}
+      {source.po && (
+        <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 2 }}>
+          PO: {source.po}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <details>
+      <summary style={{ cursor: "pointer", color: "var(--color-primary)", fontWeight: 700 }}>Buka sumber koreksi</summary>
+      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8, minWidth: 190 }}>
+        {sourceGroups.map(group => (
+          <div key={group.label}>
+            <div style={{ fontSize: 11, color: "var(--color-muted)", fontWeight: 700, marginBottom: 3 }}>{group.label}</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+              {group.sources.map(source => renderSource(source, group.href))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
 }
 
 export default function RingkasanMingguanBelanja() {
@@ -159,6 +214,7 @@ export default function RingkasanMingguanBelanja() {
                     <th style={{ textAlign: "right" }}>Belanja Aktual</th>
                     <th style={{ textAlign: "right" }}>Modal Invoice</th>
                     <th style={{ textAlign: "right" }}>Selisih</th>
+                    <th>Aksi Koreksi</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -171,6 +227,7 @@ export default function RingkasanMingguanBelanja() {
                       <td style={{ textAlign: "right", color: item.selisih > 0 ? "#b91c1c" : item.selisih < 0 ? "#047857" : "#64748b", fontWeight: 700 }} className="rupiah">
                         {formatDifference(item.selisih)}
                       </td>
+                      <td><CorrectionSources item={item} /></td>
                     </tr>
                   ))}
                 </tbody>
