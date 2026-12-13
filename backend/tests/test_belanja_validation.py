@@ -9,7 +9,11 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 from database import Base
-from routers.belanja import _validate_belanja_allocations, create_belanja
+from routers.belanja import (
+    _validate_belanja_allocations,
+    belanja_ringkasan_mingguan,
+    create_belanja,
+)
 from routers.po import _po_purchase_health, get_po_belanja_status, get_po_health_overview
 
 
@@ -140,6 +144,47 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertEqual(len(health["transactions"]), 1)
         self.assertTrue(health["transactions"][0]["details"][0]["tambahan_di_luar_rencana"])
         self.assertEqual(health["nilai_belanja_tambahan"], 3000)
+
+    def test_weekly_summary_compares_actual_belanja_and_invoice_modal(self):
+        detail = self._detail("2", "2")
+        detail["satuan"] = "Kg"
+        create_belanja({
+            "tanggal_belanja": "2026-11-09",
+            "is_lunas": True,
+            "details": [detail],
+        }, self.db, SimpleNamespace(id=None))
+
+        invoice = models.Invoice(
+            nomor_invoice="INV-TEST",
+            tanggal_invoice=date(2026, 11, 9),
+            total=Decimal("1000"),
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            po_detail_id=self.po_detail.id,
+            nama_item="Beras",
+            qty=Decimal("1"),
+            satuan="Kg",
+            harga_beli=Decimal("1000"),
+            subtotal=Decimal("1000"),
+        ))
+        self.db.commit()
+
+        result = belanja_ringkasan_mingguan(
+            tanggal_dari=date(2026, 11, 9),
+            tanggal_sampai=date(2026, 11, 9),
+            dapur_id=None,
+            db=self.db,
+            _=SimpleNamespace(),
+        )
+
+        self.assertEqual(result["summary"]["belanja_aktual"], 2000)
+        self.assertEqual(result["summary"]["modal_invoice"], 1000)
+        self.assertEqual(result["summary"]["selisih"], 1000)
+        self.assertEqual(result["weeks"][0]["selisih"], 1000)
+        self.assertEqual(result["items"][0]["selisih"], 1000)
 
     def test_actual_purchase_below_po_quantity_keeps_po_plan_unchanged(self):
         detail = self._detail("2", "2")

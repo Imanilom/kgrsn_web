@@ -437,6 +437,7 @@ export const reimbursementApi = {
 // ─── Belanja Harian ───────────────────────────────────────────────────────────
 export const belanjaHarianApi = {
   summary: (params) => api.get("/belanja/summary-harian", { params }),
+  weeklySummary: (params) => api.get("/belanja/ringkasan-mingguan", { params }),
 };
 
 // ─── Database Backup ──────────────────────────────────────────────────────────

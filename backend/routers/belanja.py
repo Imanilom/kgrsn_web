@@ -615,6 +615,181 @@ def belanja_summary_harian(
     ]
 
 
+@router.get("/ringkasan-mingguan")
+def belanja_ringkasan_mingguan(
+    tanggal_dari: date,
+    tanggal_sampai: date,
+    dapur_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.get_current_user),
+):
+    if tanggal_dari > tanggal_sampai:
+        raise HTTPException(status_code=400, detail="Tanggal mulai tidak boleh setelah tanggal akhir")
+
+    transactions = (
+        db.query(models.TransaksiBelanja)
+        .options(
+            joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi)
+            .joinedload(models.BelanjaPOAlokasi.po)
+            .joinedload(models.PurchaseOrder.dapur),
+        )
+        .filter(
+            models.TransaksiBelanja.tanggal_belanja >= tanggal_dari,
+            models.TransaksiBelanja.tanggal_belanja <= tanggal_sampai,
+            or_(
+                models.TransaksiBelanja.auto_po_id.is_(None),
+                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
+            ),
+        )
+        .order_by(models.TransaksiBelanja.tanggal_belanja)
+        .all()
+    )
+
+    invoice_details = (
+        db.query(models.InvoiceDetail)
+        .join(models.Invoice)
+        .options(joinedload(models.InvoiceDetail.invoice))
+        .filter(
+            models.Invoice.tanggal_invoice >= tanggal_dari,
+            models.Invoice.tanggal_invoice <= tanggal_sampai,
+            models.Invoice.is_draft == False,
+            models.Invoice.status != models.InvoiceStatus.cancelled,
+        )
+    )
+    if dapur_id:
+        invoice_details = invoice_details.filter(models.Invoice.dapur_id == dapur_id)
+    invoice_details = invoice_details.all()
+
+    weeks = {}
+    items = {}
+    total_actual = Decimal(0)
+    total_invoice = Decimal(0)
+
+    def week_key(value: date) -> date:
+        return value - timedelta(days=value.weekday())
+
+    def ensure_week(value: date) -> dict:
+        start = week_key(value)
+        if start not in weeks:
+            weeks[start] = {
+                "tanggal_mulai": start,
+                "tanggal_selesai": start + timedelta(days=6),
+                "belanja_aktual": Decimal(0),
+                "modal_invoice": Decimal(0),
+            }
+        return weeks[start]
+
+    def clean_item_name(value: str) -> str:
+        return (value or "").strip()
+
+    def ensure_item(name: str, unit: str) -> dict:
+        key = (clean_item_name(name).casefold(), (unit or "").strip().casefold())
+        if key not in items:
+            items[key] = {
+                "nama_item": clean_item_name(name) or "Item tidak diketahui",
+                "satuan": (unit or "").strip() or None,
+                "belanja_aktual": Decimal(0),
+                "modal_invoice": Decimal(0),
+            }
+        return items[key]
+
+    for transaction in transactions:
+        transaction_date = transaction.tanggal_belanja
+        for detail in transaction.details:
+            detail_subtotal = Decimal(str(detail.subtotal or 0))
+            active_allocations = [
+                allocation for allocation in detail.alokasi
+                if allocation.status != "superseded"
+            ]
+            allocated_subtotal = sum(
+                (Decimal(str(allocation.subtotal or 0)) for allocation in active_allocations),
+                Decimal(0),
+            )
+            remainder = max(detail_subtotal - allocated_subtotal, Decimal(0))
+
+            selected_subtotal = Decimal(0)
+            if dapur_id:
+                for allocation in active_allocations:
+                    allocation_dapur_id = (
+                        allocation.po.dapur_id
+                        if allocation.po
+                        else None
+                    )
+                    if allocation_dapur_id == dapur_id:
+                        selected_subtotal += Decimal(str(allocation.subtotal or 0))
+                auto_dapur_id = (
+                    transaction.auto_po.dapur_id
+                    if transaction.auto_po
+                    else None
+                )
+                if auto_dapur_id == dapur_id:
+                    selected_subtotal += remainder
+            else:
+                selected_subtotal = detail_subtotal
+
+            if selected_subtotal <= 0:
+                continue
+            ensure_week(transaction_date)["belanja_aktual"] += selected_subtotal
+            ensure_item(detail.nama_item, detail.satuan)["belanja_aktual"] += selected_subtotal
+            total_actual += selected_subtotal
+
+    for detail in invoice_details:
+        invoice_modal = Decimal(str(detail.qty or 0)) * Decimal(str(detail.harga_beli or 0))
+        if invoice_modal <= 0:
+            continue
+        invoice_date = detail.invoice.tanggal_invoice
+        ensure_week(invoice_date)["modal_invoice"] += invoice_modal
+        ensure_item(detail.nama_item, detail.satuan)["modal_invoice"] += invoice_modal
+        total_invoice += invoice_modal
+
+    week_rows = []
+    for start in sorted(weeks):
+        row = weeks[start]
+        actual = row["belanja_aktual"]
+        invoice = row["modal_invoice"]
+        week_rows.append({
+            "tanggal_mulai": str(row["tanggal_mulai"]),
+            "tanggal_selesai": str(row["tanggal_selesai"]),
+            "belanja_aktual": float(actual),
+            "modal_invoice": float(invoice),
+            "selisih": float(actual - invoice),
+        })
+
+    item_rows = []
+    for item in items.values():
+        actual = item["belanja_aktual"]
+        invoice = item["modal_invoice"]
+        difference = actual - invoice
+        item_rows.append({
+            "nama_item": item["nama_item"],
+            "satuan": item["satuan"],
+            "belanja_aktual": float(actual),
+            "modal_invoice": float(invoice),
+            "selisih": float(difference),
+            "status": (
+                "belanja_lebih" if difference > 0
+                else "invoice_lebih" if difference < 0
+                else "sesuai"
+            ),
+        })
+    item_rows.sort(key=lambda row: row["nama_item"].casefold())
+
+    return {
+        "tanggal_dari": str(tanggal_dari),
+        "tanggal_sampai": str(tanggal_sampai),
+        "dapur_id": dapur_id,
+        "summary": {
+            "belanja_aktual": float(total_actual),
+            "modal_invoice": float(total_invoice),
+            "selisih": float(total_actual - total_invoice),
+        },
+        "weeks": week_rows,
+        "items": item_rows,
+    }
+
+
 @router.get("/match-po/{item_id}")
 def match_po_untuk_item(
     item_id: int,

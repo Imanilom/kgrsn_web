@@ -30,6 +30,7 @@ const menuGroups = [
     roles: ["admin", "super_admin", "admin_koperasi", "auditor"],
     items: [
       { href: "/belanja", icon: "🛒", label: "Transaksi Belanja", roles: ["admin_koperasi", "auditor"] },
+      { href: "/belanja/ringkasan-mingguan", icon: "📊", label: "Ringkasan Mingguan", roles: ["admin", "super_admin", "admin_koperasi", "auditor"] },
       { href: "/rekap-pembelanjaan", icon: "🛒", label: "Rekap Pembelanjaan", roles: ["auditor"] },
       { href: "/supplier", icon: "🏭", label: "Manajemen Supplier", roles: ["admin", "super_admin", "finance"] },
       { href: "/reimbursement", icon: "💸", label: "Reimbursement", roles: ["admin", "super_admin"] },
