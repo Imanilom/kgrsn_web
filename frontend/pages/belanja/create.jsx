@@ -255,7 +255,10 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
             )}
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12 }}>
-            {sisaAlokasi !== 0 && parseFloat(item.qty_beli) > 0 && (
+            {totalAlokasi === 0 && parseFloat(item.qty_beli) > 0 && (
+              <span style={{ color: "#059669", fontWeight: 600 }}>✓ Belanja manual tanpa alokasi PO</span>
+            )}
+            {sisaAlokasi !== 0 && totalAlokasi > 0 && parseFloat(item.qty_beli) > 0 && (
               <span style={{ color: sisaAlokasi > 0 ? "#f59e0b" : "#ef4444", fontWeight: 600 }}>
                 {sisaAlokasi > 0 ? `⚠️ Sisa ${sisaAlokasi} belum dialokasi` : `❌ Kelebihan alokasi ${Math.abs(sisaAlokasi)}`}
               </span>
@@ -281,7 +284,7 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
           </div>
         )})}
 
-        {sisaAlokasi > 0 && availablePos.length > 0 && (
+        {sisaAlokasi > 0 && totalAlokasi > 0 && availablePos.length > 0 && (
           <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "8px 0", padding: 8, background: "#fff7ed", borderRadius: 6, fontSize: 12 }}>
             <span style={{ flex: 1 }}>Item di luar daftar rencana tetap harus ditautkan ke PO sumber.</span>
             <select className="form-control" style={{ maxWidth: 250 }} value={extraPoId} onChange={e => setExtraPoId(e.target.value)}>
@@ -577,7 +580,7 @@ export default function BelanjaCreate() {
     const qty = parseFloat(it.qty_beli) || 0;
     if (!it.nama_item || qty <= 0) return false;
     const allocated = (it.alokasi || []).reduce((sum, allocation) => sum + (parseFloat(allocation.qty_alokasi) || 0), 0);
-    return Math.round(qty * 1000) !== Math.round(allocated * 1000);
+    return allocated > 0 && Math.round(qty * 1000) !== Math.round(allocated * 1000);
   });
 
   const handleSave = async () => {

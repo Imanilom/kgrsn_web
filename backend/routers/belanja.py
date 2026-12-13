@@ -115,7 +115,7 @@ def _validate_belanja_allocations(
                 status_code=400,
                 detail=f"Total alokasi ({row_allocated}) melebihi qty beli ({qty_beli}) untuk {detail.get('nama_item', 'item')}.",
             )
-        if row_allocated != qty_beli:
+        if row_allocated > 0 and row_allocated != qty_beli:
             raise HTTPException(
                 status_code=400,
                 detail=(

@@ -88,14 +88,24 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
 
         self.assertIn("melebihi qty beli", error.exception.detail)
 
-    def test_rejects_unallocated_purchase(self):
+    def test_accepts_manual_purchase_without_po_allocation(self):
         detail = self._detail("2", "0")
         detail["alokasi"] = []
 
-        with self.assertRaises(HTTPException) as error:
-            _validate_belanja_allocations(self.db, [detail])
+        _validate_belanja_allocations(self.db, [detail])
 
-        self.assertIn("seluruh qty belanja", error.exception.detail.lower())
+        result = create_belanja({
+            "tanggal_belanja": "2026-11-09",
+            "is_lunas": True,
+            "details": [detail],
+        }, self.db, SimpleNamespace(id=None))
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            id=result["id"]
+        ).one()
+
+        self.assertEqual(len(transaction.details), 1)
+        self.assertEqual(transaction.details[0].qty_beli, Decimal("2.000"))
+        self.assertEqual(transaction.details[0].alokasi, [])
 
     def test_accepts_purchase_allocated_as_po_extra(self):
         detail = {
