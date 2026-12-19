@@ -6,10 +6,13 @@ dan mengalokasikan qty ke masing-masing PO detail.
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import case, func, and_, or_
+from sqlalchemy.exc import ProgrammingError, OperationalError
 from typing import Optional, List
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import json
+import re
+from difflib import SequenceMatcher
 import models, schemas, auth
 from database import get_db
 from services.excel_importer import normalize_nama
@@ -630,16 +633,222 @@ def belanja_summary_harian(
     ]
 
 
+
+
+DATE_IN_NAME_RE = re.compile(
+    r"\b(?:\d{1,2}\s+(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember)"
+    r"(?:\s+\d{4})?|\d{4}-\d{2}-\d{2})\b",
+    re.IGNORECASE,
+)
+UNIT_ALIASES = {
+    "l": "liter",
+    "ltr": "liter",
+    "litre": "liter",
+    "liter": "liter",
+    "kg": "kg",
+    "kilo": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "pcs": "pcs",
+    "pc": "pcs",
+    "buah": "pcs",
+    "dus": "dus",
+    "box": "box",
+    "pack": "pack",
+}
+
+
+def normalize_week_item_name(value: str) -> str:
+    """Normalize item names for weekly purchase-versus-invoice grouping."""
+    if not value:
+        return ""
+    normalized = str(value).strip().casefold()
+    normalized = DATE_IN_NAME_RE.sub(" ", normalized)
+    normalized = re.sub(r"\btambahan\b", " ", normalized)
+    normalized = re.sub(r"[^\w\s]", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalize_nama(normalized)
+
+
+def normalize_week_item_unit(value: str) -> str:
+    unit = str(value or "").strip().casefold()
+    unit = re.sub(r"[^\w]+", "", unit)
+    return UNIT_ALIASES.get(unit, unit)
+
+
+def rounded_rupiah(value: Decimal) -> int:
+    if value is None:
+        return 0
+    return int(value.quantize(Decimal("1")))
+
+
+def week_start_sunday(value: date) -> date:
+    return value - timedelta(days=(value.weekday() + 1) % 7)
+
+
+def item_similarity(left: str, right: str) -> float:
+    left = normalize_week_item_name(left)
+    right = normalize_week_item_name(right)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    return SequenceMatcher(None, left, right).ratio()
+
+
+def classify_weekly_difference(
+    *,
+    actual: Decimal,
+    invoice: Decimal,
+    actual_qty: Decimal,
+    invoice_qty: Decimal,
+    rounding_limit: int = 1000,
+    pair_net_zero: bool = False,
+) -> str:
+    difference = Decimal(rounded_rupiah(actual - invoice))
+    if pair_net_zero:
+        return "nama_satuan_beda"
+    if actual == 0 and invoice > 0:
+        return "belanja_belum_masuk"
+    if invoice == 0 and actual > 0:
+        return "tidak_ada_di_invoice"
+    if abs(difference) <= rounding_limit:
+        return "pembulatan"
+    if actual_qty != 0 and invoice_qty != 0:
+        if abs(actual_qty - invoice_qty) > Decimal("0.001"):
+            return "qty_beda"
+    actual_unit = actual / actual_qty if actual_qty != 0 else Decimal(0)
+    invoice_unit = invoice / invoice_qty if invoice_qty != 0 else Decimal(0)
+    if abs(actual_unit - invoice_unit) > Decimal("1"):
+        return "harga_beda"
+    return "qty_beda"
+
+
+def find_weekly_pair_groups(rows: list, tolerance: int = 1) -> list:
+    """Return opposite-signed, similarly named or equally valued rows grouped together."""
+    available = list(rows)
+    used = set()
+    groups = []
+    group_number = 0
+    for left_index, left in enumerate(available):
+        if left_index in used:
+            continue
+        left_difference = rounded_rupiah(Decimal(str(left["belanja_aktual"])) - Decimal(str(left["modal_invoice"])))
+        if left_difference == 0:
+            continue
+        candidates = []
+        for right_index, right in enumerate(available):
+            if right_index <= left_index or right_index in used:
+                continue
+            if (
+                left.get("minggu_mulai") != right.get("minggu_mulai")
+                or (
+                    set(left.get("dapur_ids", []))
+                    and set(right.get("dapur_ids", []))
+                    and set(left.get("dapur_ids", [])) != set(right.get("dapur_ids", []))
+                )
+            ):
+                continue
+            right_difference = rounded_rupiah(Decimal(str(right["belanja_aktual"])) - Decimal(str(right["modal_invoice"])))
+            if left_difference * right_difference >= 0:
+                continue
+            if abs(abs(left_difference) - abs(right_difference)) > tolerance:
+                continue
+            left_name = normalize_week_item_name(left["nama_item"])
+            right_name = normalize_week_item_name(right["nama_item"])
+            left_unit = normalize_week_item_unit(left["satuan"])
+            right_unit = normalize_week_item_unit(right["satuan"])
+            similarity = item_similarity(left_name, right_name)
+            same_token = bool(set(left_name.split()) & set(right_name.split()))
+            if (
+                left_name == right_name
+                or left_unit != right_unit
+                or similarity >= 0.55
+                or (same_token and similarity >= 0.35)
+            ):
+                confidence = 0.98 if abs(abs(left_difference) - abs(right_difference)) <= tolerance and similarity >= 0.55 else 0.72
+                confidence = max(confidence, min(0.99, similarity))
+                candidates.append((confidence, right_index, right))
+        if not candidates:
+            continue
+        _, right_index, right = max(candidates, key=lambda candidate: candidate[0])
+        used.add(left_index)
+        used.add(right_index)
+        group_number += 1
+        pair_rows = [left, right]
+        netto = sum(
+            rounded_rupiah(Decimal(str(row["belanja_aktual"])) - Decimal(str(row["modal_invoice"])))
+            for row in pair_rows
+        )
+        groups.append({
+            "group_id": f"pair-{group_number}",
+            "baris": pair_rows,
+            "selisih_netto": netto,
+            "alasan": "nama/satuan beda",
+            "confidence": round(max(
+                item_similarity(left["nama_item"], right["nama_item"]),
+                0.98 if netto == 0 else 0.72,
+            ), 2),
+        })
+    return groups
+
+
+def _week_add_source(
+    item: dict,
+    source_type: str,
+    source_id: int,
+    label: str,
+    metadata: Optional[dict] = None,
+) -> None:
+    if not source_id:
+        return
+    source = item[source_type].get(source_id, {"id": source_id, "label": label})
+    source["label"] = label
+    for key, value in (metadata or {}).items():
+        if value:
+            source[key] = value
+    item[source_type][source_id] = source
+
+
 @router.get("/ringkasan-mingguan")
 def belanja_ringkasan_mingguan(
     tanggal_dari: date,
     tanggal_sampai: date,
     dapur_id: Optional[int] = None,
+    dapur_ids: Optional[str] = None,
+    hanya_selisih: bool = True,
+    penyebab: Optional[str] = None,
+    q: Optional[str] = None,
+    min_abs: int = 0,
+    sort: str = "selisih_desc",
+    group_pairs: bool = True,
+    status_review: Optional[str] = None,
+    pembulatan_limit: int = 1000,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.get_current_user),
 ):
     if tanggal_dari > tanggal_sampai:
         raise HTTPException(status_code=400, detail="Tanggal mulai tidak boleh setelah tanggal akhir")
+
+    selected_dapur_ids = []
+    if dapur_ids:
+        try:
+            selected_dapur_ids = list(dict.fromkeys(
+                int(value) for value in dapur_ids.split(",") if value.strip()
+            ))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="dapur_ids harus berupa daftar ID dipisahkan koma.") from None
+    elif dapur_id:
+        selected_dapur_ids = [dapur_id]
+
+    current_role = getattr(_, "role", None)
+    current_dapur_id = getattr(_, "dapur_id", None)
+    if current_role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_dapur_ids and current_dapur_id not in selected_dapur_ids:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_dapur_ids = [current_dapur_id]
 
     transactions = (
         db.query(models.TransaksiBelanja)
@@ -647,17 +856,20 @@ def belanja_ringkasan_mingguan(
             joinedload(models.TransaksiBelanja.supplier),
             joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
             selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.item),
+            selectinload(models.TransaksiBelanja.details)
             .selectinload(models.TransaksiBelanjDetail.alokasi)
             .joinedload(models.BelanjaPOAlokasi.po)
+            .joinedload(models.PurchaseOrder.dapur),
+            selectinload(models.TransaksiBelanja.details)
+            .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
+            .joinedload(models.BelanjaPOTambahan.po)
             .joinedload(models.PurchaseOrder.dapur),
         )
         .filter(
             models.TransaksiBelanja.tanggal_belanja >= tanggal_dari,
             models.TransaksiBelanja.tanggal_belanja <= tanggal_sampai,
-            or_(
-                models.TransaksiBelanja.auto_po_id.is_(None),
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-            ),
+            actual_purchase_filter(),
         )
         .order_by(models.TransaksiBelanja.tanggal_belanja)
         .all()
@@ -669,6 +881,7 @@ def belanja_ringkasan_mingguan(
         .options(
             joinedload(models.InvoiceDetail.invoice).joinedload(models.Invoice.dapur),
             joinedload(models.InvoiceDetail.invoice).joinedload(models.Invoice.po),
+            joinedload(models.InvoiceDetail.po_detail).joinedload(models.PODetail.item),
             joinedload(models.InvoiceDetail.supplier),
         )
         .filter(
@@ -678,8 +891,17 @@ def belanja_ringkasan_mingguan(
             models.Invoice.status != models.InvoiceStatus.cancelled,
         )
     )
-    if dapur_id:
-        invoice_details = invoice_details.filter(models.Invoice.dapur_id == dapur_id)
+    if selected_dapur_ids:
+        invoice_details = invoice_details.filter(
+            or_(
+                models.Invoice.dapur_id.in_(selected_dapur_ids),
+                models.Invoice.po_id.in_(
+                    db.query(models.PurchaseOrder.id).filter(
+                        models.PurchaseOrder.dapur_id.in_(selected_dapur_ids)
+                    )
+                ),
+            )
+        )
     invoice_details = invoice_details.all()
 
     weeks = {}
@@ -687,141 +909,129 @@ def belanja_ringkasan_mingguan(
     total_actual = Decimal(0)
     total_invoice = Decimal(0)
 
-    def week_key(value: date) -> date:
-        days_since_sunday = (value.weekday() + 1) % 7
-        return value - timedelta(days=days_since_sunday)
-
     def ensure_week(value: date) -> dict:
-        start = week_key(value)
+        start = week_start_sunday(value)
         if start not in weeks:
             weeks[start] = {
                 "tanggal_mulai": start,
                 "tanggal_selesai": start + timedelta(days=6),
                 "belanja_aktual": Decimal(0),
                 "modal_invoice": Decimal(0),
+                "selisih_nyata": Decimal(0),
+                "netto_nol": Decimal(0),
             }
         return weeks[start]
 
-    def clean_item_name(value: str) -> str:
-        normalized = normalize_nama(value)
-        return normalized.title() if normalized else ""
-
-    def clean_unit(value: str) -> str:
-        unit = (value or "").strip().casefold()
-        aliases = {
-            "l": "Liter",
-            "ltr": "Liter",
-            "liter": "Liter",
-            "litre": "Liter",
-            "kg": "Kg",
-            "kilo": "Kg",
-            "kilogram": "Kg",
-        }
-        return aliases.get(unit, (value or "").strip())
-
-    def ensure_item(name: str, unit: str) -> dict:
-        clean_name = clean_item_name(name)
-        clean_satuan = clean_unit(unit)
-        key = (clean_name.casefold(), clean_satuan.casefold())
+    def ensure_item(
+        *,
+        name: str,
+        unit: str,
+        item_id: Optional[int],
+        dapur_ids_for_item: Optional[List[int]] = None,
+        week_start: Optional[date] = None,
+    ) -> dict:
+        clean_name = normalize_week_item_name(name)
+        clean_unit = normalize_week_item_unit(unit)
+        display_name = str(name or "").strip() or "Item tidak diketahui"
+        display_unit = str(unit or "").strip() or None
+        week_key = str(week_start) if week_start else "all"
+        dapur_key = ",".join(str(value) for value in sorted(set(dapur_ids_for_item or [])))
+        key = (
+            f"item:{item_id}:{clean_unit}:{week_key}:d{dapur_key}"
+            if item_id
+            else f"name:{clean_name}:{clean_unit}:{week_key}:d{dapur_key}"
+        )
         if key not in items:
             items[key] = {
-                "nama_item": clean_name or "Item tidak diketahui",
-                "satuan": clean_satuan or None,
+                "kunci_item": key,
+                "item_id": item_id,
+                "nama_item": display_name,
+                "nama_normalized": clean_name,
+                "satuan": display_unit,
+                "satuan_normalized": clean_unit,
                 "belanja_aktual": Decimal(0),
                 "modal_invoice": Decimal(0),
+                "qty_belanja": Decimal(0),
+                "qty_invoice": Decimal(0),
+                "belanja_count": 0,
+                "invoice_count": 0,
+                "po_count": set(),
+                "dapur_ids": set(),
+                "dapur_names": set(),
+                "minggu_mulai": week_key,
                 "invoice_sources": {},
                 "po_sources": {},
                 "belanja_sources": {},
             }
-        return items[key]
-
-    def add_source(
-        item: dict,
-        source_type: str,
-        source_id: int,
-        label: str,
-        metadata: Optional[dict] = None,
-    ) -> None:
-        if source_id:
-            source = item[source_type].get(source_id, {"id": source_id, "label": label})
-            source["label"] = label
-            for key, value in (metadata or {}).items():
-                if value:
-                    source[key] = value
-            item[source_type][source_id] = source
+        item = items[key]
+        for dapur_id_value in dapur_ids_for_item or []:
+            if dapur_id_value:
+                item["dapur_ids"].add(dapur_id_value)
+        return item
 
     for transaction in transactions:
-        transaction_date = transaction.tanggal_belanja
+        transaction_dapurs = set()
+        if transaction.auto_po and transaction.auto_po.dapur_id:
+            transaction_dapurs.add(transaction.auto_po.dapur_id)
+        source_dapurs = set()
+        source_pos = set()
+        if transaction.auto_po:
+            source_pos.add(transaction.auto_po.nomor_po)
+            if transaction.auto_po.dapur:
+                source_dapurs.add(transaction.auto_po.dapur.nama)
         for detail in transaction.details:
             detail_subtotal = Decimal(str(detail.subtotal or 0))
             active_allocations = [
                 allocation for allocation in detail.alokasi
                 if allocation.status != "superseded"
             ]
-            allocated_subtotal = sum(
+            allocation_subtotal = sum(
                 (Decimal(str(allocation.subtotal or 0)) for allocation in active_allocations),
                 Decimal(0),
             )
-            remainder = max(detail_subtotal - allocated_subtotal, Decimal(0))
-
+            remainder = max(detail_subtotal - allocation_subtotal, Decimal(0))
+            detail_dapur_ids = set()
             selected_subtotal = Decimal(0)
-            if dapur_id:
-                for allocation in active_allocations:
-                    allocation_dapur_id = (
-                        allocation.po.dapur_id
-                        if allocation.po
-                        else None
-                    )
-                    if allocation_dapur_id == dapur_id:
+            for allocation in active_allocations:
+                if allocation.po and allocation.po.dapur_id:
+                    if not selected_dapur_ids or allocation.po.dapur_id in selected_dapur_ids:
+                        detail_dapur_ids.add(allocation.po.dapur_id)
                         selected_subtotal += Decimal(str(allocation.subtotal or 0))
-                auto_dapur_id = (
-                    transaction.auto_po.dapur_id
-                    if transaction.auto_po
-                    else None
-                )
-                if auto_dapur_id == dapur_id:
-                    selected_subtotal += remainder
-            else:
+                        source_pos.add(allocation.po.nomor_po)
+                        if allocation.po.dapur:
+                            source_dapurs.add(allocation.po.dapur.nama)
+            if transaction.auto_po and transaction.auto_po.dapur_id:
+                if not selected_dapur_ids or transaction.auto_po.dapur_id in selected_dapur_ids:
+                    detail_dapur_ids.add(transaction.auto_po.dapur_id)
+                    if remainder:
+                        selected_subtotal += remainder
+            if not detail_dapur_ids and not selected_dapur_ids:
+                detail_dapur_ids = transaction_dapurs
                 selected_subtotal = detail_subtotal
-
+            if not detail_dapur_ids and not selected_subtotal:
+                detail_dapur_ids = set()
+                selected_subtotal = detail_subtotal if not selected_dapur_ids else Decimal(0)
             if selected_subtotal <= 0:
                 continue
-            ensure_week(transaction_date)["belanja_aktual"] += selected_subtotal
-            item = ensure_item(detail.nama_item, detail.satuan)
+
+            item = ensure_item(
+                name=detail.nama_item,
+                unit=detail.satuan,
+                item_id=detail.item_id,
+                dapur_ids_for_item=detail_dapur_ids,
+                week_start=week_start_sunday(transaction.tanggal_belanja),
+            )
             item["belanja_aktual"] += selected_subtotal
-            source_dapurs = set()
-            source_pos = set()
-            if transaction.auto_po_id:
-                if not dapur_id or (
-                    transaction.auto_po
-                    and transaction.auto_po.dapur_id == dapur_id
-                ):
-                    if transaction.auto_po.nomor_po:
-                        source_pos.add(transaction.auto_po.nomor_po)
-                    if transaction.auto_po.dapur:
-                        source_dapurs.add(transaction.auto_po.dapur.nama)
-                add_source(
-                    item,
-                    "po_sources",
-                    transaction.auto_po_id,
-                    transaction.auto_po.nomor_po if transaction.auto_po else str(transaction.auto_po_id),
-                )
+            item["qty_belanja"] += Decimal(str(detail.qty_beli or 0))
+            item["belanja_count"] += 1
+            item["dapur_names"].update(source_dapurs)
             for allocation in active_allocations:
-                if allocation.po_id and (
-                    not dapur_id
-                    or (allocation.po and allocation.po.dapur_id == dapur_id)
-                ):
-                    add_source(
-                        item,
-                        "po_sources",
-                        allocation.po_id,
-                        allocation.po.nomor_po if allocation.po else str(allocation.po_id),
-                    )
-                    if allocation.po.nomor_po:
-                        source_pos.add(allocation.po.nomor_po)
-                    if allocation.po.dapur:
-                        source_dapurs.add(allocation.po.dapur.nama)
-            add_source(
+                if allocation.po_id:
+                    item["po_count"].add(allocation.po_id)
+            if transaction.auto_po_id:
+                item["po_count"].add(transaction.auto_po_id)
+            ensure_week(transaction.tanggal_belanja)["belanja_aktual"] += selected_subtotal
+            _week_add_source(
                 item,
                 "belanja_sources",
                 transaction.id,
@@ -831,94 +1041,412 @@ def belanja_ringkasan_mingguan(
                     "supplier": transaction.supplier.nama if transaction.supplier else transaction.supplier_nama,
                     "dapur": ", ".join(sorted(source_dapurs)),
                     "po": ", ".join(sorted(source_pos)),
+                    "qty": float(detail.qty_beli or 0),
+                    "harga_satuan": float(detail.harga_satuan or 0),
+                    "subtotal": float(selected_subtotal),
                 },
             )
             total_actual += selected_subtotal
 
     for detail in invoice_details:
+        invoice = detail.invoice
+        dapur_id_value = invoice.dapur_id
+        if not dapur_id_value and invoice.po:
+            dapur_id_value = invoice.po.dapur_id
         invoice_modal = Decimal(str(detail.qty or 0)) * Decimal(str(detail.harga_beli or 0))
         if invoice_modal <= 0:
             continue
-        invoice_date = detail.invoice.tanggal_invoice
-        ensure_week(invoice_date)["modal_invoice"] += invoice_modal
-        item = ensure_item(detail.nama_item, detail.satuan)
+        item_id = (
+            detail.po_detail.item_id
+            if detail.po_detail and detail.po_detail.item_id
+            else None
+        )
+        item = ensure_item(
+            name=detail.nama_item,
+            unit=detail.satuan,
+            item_id=item_id,
+            dapur_ids_for_item=[dapur_id_value] if dapur_id_value else [],
+            week_start=week_start_sunday(invoice.tanggal_invoice),
+        )
         item["modal_invoice"] += invoice_modal
-        add_source(
+        item["qty_invoice"] += Decimal(str(detail.qty or 0))
+        item["invoice_count"] += 1
+        if dapur_id_value:
+            item["dapur_ids"].add(dapur_id_value)
+        if invoice.dapur:
+            item["dapur_names"].add(invoice.dapur.nama)
+        if invoice.po_id:
+            item["po_count"].add(invoice.po_id)
+        ensure_week(invoice.tanggal_invoice)["modal_invoice"] += invoice_modal
+        _week_add_source(
             item,
             "invoice_sources",
-            detail.invoice.id,
-            detail.invoice.nomor_invoice,
+            invoice.id,
+            invoice.nomor_invoice,
             {
-                "tanggal": str(detail.invoice.tanggal_invoice),
+                "tanggal": str(invoice.tanggal_invoice),
                 "supplier": detail.supplier.nama if detail.supplier else detail.supplier_nama,
-                "dapur": detail.invoice.dapur.nama if detail.invoice.dapur else None,
-                "po": detail.invoice.po.nomor_po if detail.invoice.po else None,
+                "dapur": invoice.dapur.nama if invoice.dapur else None,
+                "po": invoice.po.nomor_po if invoice.po else None,
+                "qty": float(detail.qty or 0),
+                "harga_beli": float(detail.harga_beli or 0),
+                "subtotal": float(invoice_modal),
             },
         )
-        if detail.invoice.po_id:
-            add_source(
+        if invoice.po_id:
+            _week_add_source(
                 item,
                 "po_sources",
-                detail.invoice.po_id,
-                detail.invoice.po.nomor_po if detail.invoice.po else f"PO #{detail.invoice.po_id}",
+                invoice.po_id,
+                invoice.po.nomor_po if invoice.po else f"PO #{invoice.po_id}",
             )
         total_invoice += invoice_modal
+
+    item_rows = []
+    for item in items.values():
+        actual = item["belanja_aktual"]
+        invoice = item["modal_invoice"]
+        difference = rounded_rupiah(actual - invoice)
+        if difference == 0 and hanya_selisih:
+            continue
+        actual_qty = item["qty_belanja"]
+        invoice_qty = item["qty_invoice"]
+        cause = classify_weekly_difference(
+            actual=actual,
+            invoice=invoice,
+            actual_qty=actual_qty,
+            invoice_qty=invoice_qty,
+            rounding_limit=pembulatan_limit,
+        )
+        item_rows.append({
+            "kunci_item": item["kunci_item"],
+            "item_id": item["item_id"],
+            "nama_item": item["nama_item"],
+            "nama_normalized": item["nama_normalized"],
+            "satuan": item["satuan"],
+            "satuan_normalized": item["satuan_normalized"],
+            "dapur_ids": sorted(item["dapur_ids"]),
+            "dapur_names": sorted(item["dapur_names"]),
+            "minggu_mulai": item["minggu_mulai"],
+            "belanja_aktual": float(actual),
+            "modal_invoice": float(invoice),
+            "selisih": difference,
+            "qty_belanja": float(actual_qty),
+            "qty_invoice": float(invoice_qty),
+            "harga_rata_belanja": float(actual / actual_qty) if actual_qty else 0,
+            "harga_rata_invoice": float(invoice / invoice_qty) if invoice_qty else 0,
+            "jumlah_blj": item["belanja_count"],
+            "jumlah_inv": item["invoice_count"],
+            "jumlah_po": len(item["po_count"]),
+            "penyebab": cause,
+            "invoice_sources": list(item["invoice_sources"].values()),
+            "po_sources": list(item["po_sources"].values()),
+            "belanja_sources": list(item["belanja_sources"].values()),
+            "status_review": "belum_dicek",
+            "catatan_review": None,
+        })
+
+    reviews = []
+    try:
+        reviews = db.query(models.SelisihBelanjaReview).filter(
+            models.SelisihBelanjaReview.tanggal_mulai >= week_start_sunday(tanggal_dari),
+            models.SelisihBelanjaReview.tanggal_selesai <= tanggal_sampai,
+        ).all()
+    except (ProgrammingError, OperationalError):
+        db.rollback()
+    review_by_key = {}
+    for review in reviews:
+        review_by_key.setdefault(review.kunci_item, review)
+    for row in item_rows:
+        review = review_by_key.get(row["kunci_item"])
+        if review:
+            row["status_review"] = review.status
+            row["catatan_review"] = review.catatan
+
+    if group_pairs:
+        paired_rows = [
+            row for row in item_rows
+            if row["selisih"] != 0
+        ]
+        groups = find_weekly_pair_groups(paired_rows)
+        paired_keys = {
+            row["kunci_item"]
+            for group in groups
+            for row in group["baris"]
+        }
+        display_rows = []
+        for group in groups:
+            net_difference = sum(row["selisih"] for row in group["baris"])
+            if abs(net_difference) <= 1:
+                for pair_row in group["baris"]:
+                    pair_row["penyebab"] = "nama_satuan_beda"
+                group_statuses = {
+                    pair_row.get("status_review", "belum_dicek")
+                    for pair_row in group["baris"]
+                }
+                group_status = (
+                    next(iter(group_statuses))
+                    if len(group_statuses) == 1
+                    else "belum_dicek"
+                )
+                group_notes = [
+                    pair_row.get("catatan_review")
+                    for pair_row in group["baris"]
+                    if pair_row.get("catatan_review")
+                ]
+                display_rows.append({
+                    "jenis": "grup",
+                    "group_id": group["group_id"],
+                    "kunci_item": group["group_id"],
+                    "nama_item": " / ".join(row["nama_item"] for row in group["baris"]),
+                    "satuan": " / ".join(row["satuan"] or "-" for row in group["baris"]),
+                    "dapur_ids": sorted({
+                        dapur_id_value
+                        for row in group["baris"]
+                        for dapur_id_value in row["dapur_ids"]
+                    }),
+                    "dapur_names": sorted({
+                        dapur_name
+                        for row in group["baris"]
+                        for dapur_name in row["dapur_names"]
+                    }),
+                    "belanja_aktual": sum(row["belanja_aktual"] for row in group["baris"]),
+                    "modal_invoice": sum(row["modal_invoice"] for row in group["baris"]),
+                    "selisih": net_difference,
+                    "penyebab": "nama_satuan_beda",
+                    "penjelasan": "Nama/satuan beda - netto nol",
+                    "confidence": group["confidence"],
+                    "baris": group["baris"],
+                    "status_review": group_status,
+                    "catatan_review": "; ".join(group_notes) if group_notes else None,
+                })
+        display_rows.extend(
+            row for row in item_rows
+            if row["kunci_item"] not in paired_keys
+        )
+    else:
+        display_rows = [
+            dict(row, jenis="item")
+            for row in item_rows
+        ]
+
+    if status_review:
+        display_rows = [
+            row for row in display_rows
+            if row.get("status_review") == status_review
+        ]
+
+    penyebab_filter = [
+        value for value in (penyebab or "").split(",")
+        if value.strip()
+    ]
+    if penyebab_filter:
+        display_rows = [
+            row for row in display_rows
+            if row["penyebab"] in penyebab_filter
+        ]
+    if q:
+        needle = normalize_week_item_name(q)
+        display_rows = [
+            row for row in display_rows
+            if needle in normalize_week_item_name(row["nama_item"])
+        ]
+    if min_abs:
+        display_rows = [
+            row for row in display_rows
+            if abs(row["selisih"]) >= min_abs
+        ]
+
+    if sort == "selisih_asc":
+        display_rows.sort(key=lambda row: row["selisih"])
+    elif sort == "nama":
+        display_rows.sort(key=lambda row: row["nama_item"].casefold())
+    else:
+        display_rows.sort(key=lambda row: abs(row["selisih"]), reverse=True)
+
+    selisih_total = rounded_rupiah(total_actual - total_invoice)
+    rounded_item_total = sum(
+        rounded_rupiah(Decimal(str(row["belanja_aktual"])) - Decimal(str(row["modal_invoice"])))
+        for row in item_rows
+    )
+    selisih_total = rounded_rupiah(Decimal(selisih_total))
+    pair_net = sum(
+        row["selisih"]
+        for row in item_rows
+        if row["penyebab"] == "nama_satuan_beda"
+    )
+    selisih_real = sum(
+        row["selisih"]
+        for row in item_rows
+        if row["penyebab"] not in {"nama_satuan_beda", "pembulatan"}
+    )
+    selisih_explained = selisih_total - selisih_real
+    netto_nol = pair_net
+
+    cause_counts = {}
+    cause_values = {}
+    for row in item_rows:
+        cause = row["penyebab"]
+        cause_counts[cause] = cause_counts.get(cause, 0) + 1
+        cause_values[cause] = cause_values.get(cause, 0) + row["selisih"]
 
     week_rows = []
     for start in sorted(weeks):
         row = weeks[start]
         actual = row["belanja_aktual"]
         invoice = row["modal_invoice"]
+        week_real = sum(
+            item["selisih"]
+            for item in item_rows
+            if item.get("minggu_mulai") == str(start)
+            and item["penyebab"] not in {"nama_satuan_beda", "pembulatan"}
+        )
+        week_pair = sum(
+            item["selisih"]
+            for item in item_rows
+            if item.get("minggu_mulai") == str(start)
+            and item["penyebab"] == "nama_satuan_beda"
+        )
         week_rows.append({
             "tanggal_mulai": str(row["tanggal_mulai"]),
             "tanggal_selesai": str(row["tanggal_selesai"]),
             "belanja_aktual": float(actual),
             "modal_invoice": float(invoice),
-            "selisih": float(actual - invoice),
+            "selisih": rounded_rupiah(actual - invoice),
+            "selisih_nyata": week_real,
+            "netto_nol": week_pair,
         })
-
-    item_rows = []
-    for item in items.values():
-        actual = item["belanja_aktual"]
-        invoice = item["modal_invoice"]
-        difference = actual - invoice
-        item_rows.append({
-            "nama_item": item["nama_item"],
-            "satuan": item["satuan"],
-            "belanja_aktual": float(actual),
-            "modal_invoice": float(invoice),
-            "selisih": float(difference),
-            "status": (
-                "belanja_lebih" if difference > 0
-                else "invoice_lebih" if difference < 0
-                else "sesuai"
-            ),
-            "invoice_sources": [
-                source
-                for source in item["invoice_sources"].values()
-            ],
-            "po_sources": [
-                source
-                for source in item["po_sources"].values()
-            ],
-            "belanja_sources": [
-                source
-                for source in item["belanja_sources"].values()
-            ],
-        })
-    item_rows.sort(key=lambda row: row["nama_item"].casefold())
 
     return {
         "tanggal_dari": str(tanggal_dari),
         "tanggal_sampai": str(tanggal_sampai),
-        "dapur_id": dapur_id,
+        "dapur_id": selected_dapur_ids[0] if len(selected_dapur_ids) == 1 else None,
+        "dapur_ids": selected_dapur_ids,
         "summary": {
             "belanja_aktual": float(total_actual),
             "modal_invoice": float(total_invoice),
-            "selisih": float(total_actual - total_invoice),
+            "selisih": selisih_total,
+            "selisih_terjelaskan": selisih_explained,
+            "selisih_nyata": selisih_real,
+            "netto_nol": netto_nol,
+        },
+        "ringkasan_penyebab": {
+            "jumlah": cause_counts,
+            "nominal": cause_values,
         },
         "weeks": week_rows,
-        "items": item_rows,
+        "items": display_rows,
+        "total_rows": len(display_rows),
+        "rounded_item_total": rounded_item_total,
+        "definisi": {
+            "selisih": "actual - invoice, dibulatkan ke integer rupiah",
+            "positif": "belanja aktual lebih besar dari modal invoice",
+            "negatif": "modal invoice lebih besar dari belanja aktual",
+            "pembulatan_limit": pembulatan_limit,
+        },
+    }
+
+
+@router.post("/ringkasan-mingguan/review")
+def simpan_review_selisih_belanja(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    try:
+        tanggal_mulai = date.fromisoformat(str(payload["tanggal_mulai"]))
+        tanggal_selesai = date.fromisoformat(str(payload["tanggal_selesai"]))
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Rentang minggu review tidak valid.") from None
+    kunci_item = str(payload.get("kunci_item") or "").strip()
+    status = str(payload.get("status") or "").strip()
+    if not kunci_item:
+        raise HTTPException(status_code=422, detail="kunci_item wajib diisi.")
+    if status not in {"belum_dicek", "sudah_dikoreksi", "diabaikan"}:
+        raise HTTPException(status_code=422, detail="Status review tidak valid.")
+    dapur_id_value = payload.get("dapur_id")
+    try:
+        dapur_id_value = int(dapur_id_value) if dapur_id_value not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="dapur_id tidak valid.") from None
+
+    review = db.query(models.SelisihBelanjaReview).filter(
+        models.SelisihBelanjaReview.tanggal_mulai == tanggal_mulai,
+        models.SelisihBelanjaReview.tanggal_selesai == tanggal_selesai,
+        models.SelisihBelanjaReview.kunci_item == kunci_item,
+        (
+            models.SelisihBelanjaReview.dapur_id == dapur_id_value
+            if dapur_id_value is not None
+            else models.SelisihBelanjaReview.dapur_id.is_(None)
+        ),
+    ).first()
+    if not review:
+        review = models.SelisihBelanjaReview(
+            tanggal_mulai=tanggal_mulai,
+            tanggal_selesai=tanggal_selesai,
+            dapur_id=dapur_id_value,
+            kunci_item=kunci_item,
+            nama_item=str(payload.get("nama_item") or "") or None,
+            satuan=str(payload.get("satuan") or "") or None,
+            status=status,
+            catatan=str(payload.get("catatan") or "").strip() or None,
+            actor_id=current_user.id,
+        )
+        db.add(review)
+    else:
+        review.status = status
+        review.catatan = str(payload.get("catatan") or "").strip() or None
+        review.actor_id = current_user.id
+    db.commit()
+    db.refresh(review)
+    return {
+        "id": review.id,
+        "kunci_item": review.kunci_item,
+        "status": review.status,
+        "catatan": review.catatan,
+    }
+
+
+@router.post("/ringkasan-mingguan/anggap-sama")
+def anggap_sama_alias_selisih(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    nama_normalized = normalize_week_item_name(str(payload.get("nama_normalized") or payload.get("nama_item") or ""))
+    satuan_normalized = normalize_week_item_unit(str(payload.get("satuan_normalized") or payload.get("satuan") or ""))
+    target_item_id = payload.get("target_item_id")
+    try:
+        target_item_id = int(target_item_id) if target_item_id not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="target_item_id tidak valid.") from None
+    if not nama_normalized:
+        raise HTTPException(status_code=422, detail="Nama item alias wajib diisi.")
+    alias = db.query(models.AliasesSelisihBelanja).filter(
+        models.AliasesSelisihBelanja.nama_normalized == nama_normalized,
+        models.AliasesSelisihBelanja.satuan_normalized == satuan_normalized,
+        (
+            models.AliasesSelisihBelanja.target_item_id == target_item_id
+            if target_item_id is not None
+            else models.AliasesSelisihBelanja.target_item_id.is_(None)
+        ),
+    ).first()
+    if not alias:
+        alias = models.AliasesSelisihBelanja(
+            nama_normalized=nama_normalized,
+            satuan_normalized=satuan_normalized,
+            target_item_id=target_item_id,
+            nama_tampil=str(payload.get("nama_tampil") or "").strip() or None,
+            satuan_tampil=str(payload.get("satuan_tampil") or "").strip() or None,
+            created_by=current_user.id,
+        )
+        db.add(alias)
+    db.commit()
+    db.refresh(alias)
+    return {
+        "id": alias.id,
+        "nama_normalized": alias.nama_normalized,
+        "satuan_normalized": alias.satuan_normalized,
     }
 
 

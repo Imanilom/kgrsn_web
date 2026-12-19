@@ -668,3 +668,13 @@ Untuk memeriksa kontrak API yang sedang berjalan, gunakan FastAPI `/docs`. Backe
 - `OperasionalCost` tidak mempunyai `dapur_id`; laporan kelompok tidak membagi biaya ini secara asumtif. Biaya ditampilkan sebagai biaya bersama dan dikurangkan satu kali pada total konsolidasi. PO operasional tetap dihitung pada biaya operasional, bukan modal bahan baku.
 - `GET /api/dashboard/financial-summary` memakai service laporan yang sama untuk KPI dan tren. Nilai hutang berjalan berarti sisa hutang supplier saat ini; nota tertunda berarti estimasi PO yang belum dikonfirmasi.
 - Belum ada migrasi skema untuk dukungan fitur ini; penandaan periode disimpan pada tabel audit yang telah tersedia. Tes unit menghitung nilai dari database uji SQLite; tidak ada perubahan data produksi.
+
+## 12. Ringkasan Belanja Mingguan
+
+- Endpoint `GET /api/belanja/ringkasan-mingguan` membandingkan BLJ aktual menurut tanggal nota dengan nilai pembelian invoice (`qty × harga_beli`) dalam rentang Minggu–Sabtu.
+- Pengelompokan utama memakai `item_id` master dan satuan dasar. Jika `item_id` tidak tersedia, dipakai nama yang dinormalisasi dengan format lowercase, pemotongan tanggal pada nama, penghapusan kata `tambahan`, pembersihan tanda baca, dan penyatuan spasi.
+- Pasangan dengan selisih berlawanan tanda dan nominal yang sama ditandai `nama_satuan_beda` bila nama/satuan berbeda. Pasangan tersebut ditampilkan sebagai satu grup dengan netto nol bila jumlah baris seimbang.
+- Penyebab `belanja_belum_masuk`, `tidak_ada_di_invoice`, `nama_satuan_beda`, `harga_beda`, `qty_beda`, dan `pembulatan` dihitung backend. Ambang pembulatan default adalah Rp1.000.
+- Nilai selisih dibulatkan ke integer rupiah. Positif berarti BLJ aktual lebih besar dari modal invoice.
+- Status tindak lanjut disimpan aditif pada tabel `selisih_belanja_review`. Alias permanen yang dibuat lewat **Anggap sama** disimpan aditif pada `aliases_selisih_belanja`; tindakan ini hanya lewat konfirmasi eksplisit admin/finance.
+- Halaman mendukung filter dapur banyak, pencarian debounce, penyebab, status review, ambang selisih, sorting, ekspor CSV, URL query, dan drawer sumber koreksi. Tidak ada perubahan data lewat tampilan ringkasan kecuali status review atau alias yang disimpan lewat aksi.

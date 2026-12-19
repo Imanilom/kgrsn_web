@@ -1204,6 +1204,52 @@ def calculate_profit_loss_groups(
             include_draft=include_draft,
             overhead_mode="aktual",
         )
+        per_kitchen_purchase = ZERO
+        configured_overhead = ZERO
+        for kitchen_id in groups[0]["dapur_ids"]:
+            kitchen = db.get(models.Dapur, kitchen_id)
+            if not kitchen:
+                continue
+            per_kitchen_report = calculate_profit_loss(
+                db,
+                start_date,
+                end_date,
+                dapur_ids=[kitchen_id],
+                jenis_invoice=jenis_invoice,
+                include_draft=include_draft,
+                overhead_mode=(
+                    "persen"
+                    if kitchen.laporan_terpisah and kitchen.overhead_persen is not None
+                    else "aktual"
+                ),
+                overhead_persen=kitchen.overhead_persen if (
+                    kitchen.laporan_terpisah and kitchen.overhead_persen is not None
+                ) else ZERO,
+                include_unallocated_operational_cost=False,
+            )
+            per_kitchen_purchase += decimal_value(
+                per_kitchen_report["harga_pokok_pembelian"]["total_belanja_aktual"]
+            )
+            configured_overhead += decimal_value(per_kitchen_report["sisa_margin_pusat"])
+        base_operating = decimal_value(report["biaya_operasional"]["total"])
+        synchronized_operating = base_operating + configured_overhead
+        synchronized_net = decimal_value(report["laba_kotor"]) - synchronized_operating
+        report["harga_pokok_pembelian"]["total_belanja_aktual"] = money_value(
+            per_kitchen_purchase
+        )
+        report["biaya_operasional"]["overhead_persen"] = money_value(configured_overhead)
+        report["biaya_operasional"]["total"] = money_value(synchronized_operating)
+        if configured_overhead:
+            report["biaya_operasional"]["per_kategori"]["overhead_persen"] = money_value(
+                configured_overhead
+            )
+        report["sisa_margin_pusat"] = money_value(configured_overhead)
+        report["laba_bersih"] = money_value(synchronized_net)
+        report["margin_bersih_persen"] = money_value(
+            synchronized_net / decimal_value(report["pendapatan"]["invoice_semua"]) * Decimal(100)
+            if decimal_value(report["pendapatan"]["invoice_semua"]) > ZERO
+            else ZERO
+        )
         report.update({
             "grup_label": groups[0]["label"],
             "grup_type": "gabungan",

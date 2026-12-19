@@ -443,7 +443,9 @@ export const reimbursementApi = {
 // ─── Belanja Harian ───────────────────────────────────────────────────────────
 export const belanjaHarianApi = {
   summary: (params) => api.get("/belanja/summary-harian", { params }),
-  weeklySummary: (params) => api.get("/belanja/ringkasan-mingguan", { params }),
+  weeklySummary: (params, config = {}) => api.get("/belanja/ringkasan-mingguan", { params, ...config }),
+  saveWeeklyReview: (data) => api.post("/belanja/ringkasan-mingguan/review", data),
+  saveWeeklyAlias: (data) => api.post("/belanja/ringkasan-mingguan/anggap-sama", data),
 };
 
 // ─── Database Backup ──────────────────────────────────────────────────────────

@@ -258,6 +258,7 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
             tanggal_dari=date(2026, 11, 9),
             tanggal_sampai=date(2026, 11, 9),
             dapur_id=None,
+            hanya_selisih=False,
             db=self.db,
             _=SimpleNamespace(),
         )
@@ -317,6 +318,7 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
             tanggal_dari=date(2026, 11, 9),
             tanggal_sampai=date(2026, 11, 9),
             dapur_id=None,
+            hanya_selisih=False,
             db=self.db,
             _=SimpleNamespace(),
         )

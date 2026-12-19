@@ -3,7 +3,7 @@ Semua model SQLAlchemy untuk sistem PO Management.
 """
 from sqlalchemy import (
     Column, Integer, String, Text, DateTime, Date,
-    Numeric, Boolean, ForeignKey, Enum as SAEnum, JSON, UniqueConstraint
+    Numeric, Boolean, ForeignKey, Enum as SAEnum, JSON, UniqueConstraint, Index
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -1014,6 +1014,55 @@ class LaporanKeuanganAuditLog(Base):
     details = Column(JSON, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), index=True)
     actor = relationship("User")
+
+
+class SelisihBelanjaReview(Base):
+    __tablename__ = "selisih_belanja_review"
+    __table_args__ = (
+        Index("ix_selisih_belanja_review_period", "tanggal_mulai", "tanggal_selesai"),
+        Index("ix_selisih_belanja_review_status", "status"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    tanggal_mulai = Column(Date, nullable=False)
+    tanggal_selesai = Column(Date, nullable=False)
+    dapur_id = Column(Integer, ForeignKey("dapur.id", ondelete="SET NULL"), nullable=True)
+    kunci_item = Column(String(300), nullable=False)
+    nama_item = Column(String(200), nullable=True)
+    satuan = Column(String(30), nullable=True)
+    status = Column(String(20), nullable=False, default="belum_dicek")
+    catatan = Column(Text, nullable=True)
+    actor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    dapur = relationship("Dapur")
+    actor = relationship("User")
+
+
+class AliasesSelisihBelanja(Base):
+    __tablename__ = "aliases_selisih_belanja"
+    __table_args__ = (
+        UniqueConstraint(
+            "nama_normalized",
+            "satuan_normalized",
+            "target_item_id",
+            name="uq_alias_selisih_belanja",
+        ),
+        Index("ix_alias_selisih_belanja_name", "nama_normalized"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    nama_normalized = Column(String(200), nullable=False)
+    satuan_normalized = Column(String(30), nullable=True)
+    target_item_id = Column(Integer, ForeignKey("master_item.id", ondelete="SET NULL"), nullable=True)
+    nama_tampil = Column(String(200), nullable=True)
+    satuan_tampil = Column(String(30), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    target_item = relationship("MasterItem")
+    creator = relationship("User")
 
 
 class TransaksiBelanjDetail(Base):

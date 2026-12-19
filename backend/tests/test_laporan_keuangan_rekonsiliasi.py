@@ -414,6 +414,13 @@ class LaporanKeuanganRekonsiliasiTests(unittest.TestCase):
             dapur_ids=[self.kitchen.id, second_kitchen.id],
             group_by="dapur",
         )
+        combined = calculate_profit_loss_groups(
+            self.db,
+            date(2026, 11, 1),
+            date(2026, 11, 30),
+            dapur_ids=[self.kitchen.id, second_kitchen.id],
+            group_by="gabungan",
+        )
         margin = calculate_margin_groups(
             self.db,
             date(2026, 11, 1),
@@ -442,6 +449,9 @@ class LaporanKeuanganRekonsiliasiTests(unittest.TestCase):
         self.assertEqual(len(grouped["groups"]), 2)
         self.assertEqual(grouped["totals"]["pendapatan"], 300)
         self.assertEqual(grouped["totals"]["modal"], 200)
+        self.assertEqual(combined["totals"]["pendapatan"], grouped["totals"]["pendapatan"])
+        self.assertEqual(combined["totals"]["modal"], grouped["totals"]["modal"])
+        self.assertEqual(combined["totals"]["laba_bersih"], grouped["totals"]["laba_bersih"])
         self.assertEqual(grouped["unallocated_operational_cost"], 30)
         self.assertEqual(
             grouped["totals"]["pendapatan"],
