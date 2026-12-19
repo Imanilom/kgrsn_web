@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from typing import Optional
 from datetime import date, timedelta
 from decimal import Decimal
@@ -41,6 +41,7 @@ def generate_nomor_invoice(db: Session) -> str:
 @router.get("/", response_model=schemas.InvoiceListResponse)
 def list_invoice(
     dapur_id: Optional[int] = None,
+    dapur_ids: Optional[str] = None,
     status: Optional[models.InvoiceStatus] = None,
     tanggal_dari: Optional[date] = None,
     tanggal_sampai: Optional[date] = None,
@@ -56,10 +57,38 @@ def list_invoice(
         .options(joinedload(models.Invoice.dapur))
     )
 
-    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
-        q = q.filter(models.Invoice.dapur_id == current_user.dapur_id)
+    selected_dapur_ids = []
+    if dapur_ids:
+        try:
+            selected_dapur_ids = list(dict.fromkeys(
+                int(value) for value in dapur_ids.split(",") if value.strip()
+            ))
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="dapur_ids harus berupa daftar ID dipisahkan koma.",
+            ) from None
     elif dapur_id:
-        q = q.filter(models.Invoice.dapur_id == dapur_id)
+        selected_dapur_ids = [dapur_id]
+
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_dapur_ids and current_user.dapur_id not in selected_dapur_ids:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_dapur_ids = [current_user.dapur_id]
+
+    if selected_dapur_ids:
+        kitchen_po_ids = db.query(models.PurchaseOrder.id).filter(
+            models.PurchaseOrder.dapur_id.in_(selected_dapur_ids)
+        )
+        q = q.filter(or_(
+            models.Invoice.dapur_id.in_(selected_dapur_ids),
+            and_(
+                models.Invoice.dapur_id.is_(None),
+                models.Invoice.po_id.in_(kitchen_po_ids),
+            ),
+        ))
 
     if status:
         q = q.filter(models.Invoice.status == status)
@@ -81,14 +110,6 @@ def list_invoice(
             models.Invoice.is_draft == False
         )
 
-    total_value = summary_q.enable_eagerloads(False).with_entities(
-        func.coalesce(func.sum(models.Invoice.total), 0)
-    ).scalar() or 0
-    unpaid_value = summary_q.filter(
-        models.Invoice.status == models.InvoiceStatus.unpaid
-    ).enable_eagerloads(False).with_entities(
-        func.coalesce(func.sum(models.Invoice.total), 0)
-    ).scalar() or 0
     filtered_invoice_ids = summary_q.enable_eagerloads(False).with_entities(
         models.Invoice.id
     ).subquery()
@@ -96,10 +117,26 @@ def list_invoice(
         func.coalesce(func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_beli), 0),
         func.coalesce(func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_jual), 0),
     ).filter(
-        models.InvoiceDetail.invoice_id.in_(filtered_invoice_ids)
+        models.InvoiceDetail.invoice_id.in_(filtered_invoice_ids.select())
     ).first()
     total_harga_beli = Decimal(str(margin_summary[0] or 0))
     total_harga_jual = Decimal(str(margin_summary[1] or 0))
+    total_value = total_harga_jual
+    unpaid_invoice_ids = summary_q.filter(
+        models.Invoice.status == models.InvoiceStatus.unpaid
+    ).enable_eagerloads(False).with_entities(
+        models.Invoice.id
+    ).subquery()
+    unpaid_value = Decimal(str(
+        db.query(
+            func.coalesce(
+                func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_jual),
+                0,
+            )
+        ).filter(
+            models.InvoiceDetail.invoice_id.in_(unpaid_invoice_ids.select())
+        ).scalar() or 0
+    ))
     total_margin_nominal = total_harga_jual - total_harga_beli
     skip = (page - 1) * limit
     items = q.order_by(models.Invoice.created_at.desc()).offset(skip).limit(limit).all()

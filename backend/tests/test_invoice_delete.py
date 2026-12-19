@@ -1,5 +1,6 @@
 import unittest
 from datetime import date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -8,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 import models
 from database import Base
-from routers.invoice import delete_invoice
+from routers.invoice import delete_invoice, list_invoice
 
 
 class InvoiceDeleteTests(unittest.TestCase):
@@ -63,6 +64,98 @@ class InvoiceDeleteTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIsNotNone(self.db.query(models.Invoice).filter_by(id=invoice.id).first())
+
+    def test_invoice_list_filters_one_or_multiple_kitchens(self):
+        first = self._create_invoice(models.InvoiceStatus.unpaid)
+        second_dapur = models.Dapur(kode="D-INV-2", nama="Dapur Invoice 2")
+        self.db.add(second_dapur)
+        self.db.flush()
+        second_po = models.PurchaseOrder(
+            nomor_po="PO-INV-2",
+            dapur_id=second_dapur.id,
+            tanggal_po=date(2026, 12, 2),
+            status=models.POStatus.approved,
+        )
+        self.db.add(second_po)
+        self.db.flush()
+        second = models.Invoice(
+            nomor_invoice="INV-MULTI-2",
+            po_id=second_po.id,
+            dapur_id=second_dapur.id,
+            tanggal_invoice=date(2026, 12, 2),
+            status=models.InvoiceStatus.paid,
+        )
+        third_dapur = models.Dapur(kode="D-INV-3", nama="Dapur Invoice 3")
+        self.db.add(third_dapur)
+        self.db.flush()
+        third_po = models.PurchaseOrder(
+            nomor_po="PO-INV-3",
+            dapur_id=third_dapur.id,
+            tanggal_po=date(2026, 12, 3),
+            status=models.POStatus.approved,
+        )
+        self.db.add(third_po)
+        self.db.flush()
+        third = models.Invoice(
+            nomor_invoice="INV-MULTI-3",
+            po_id=third_po.id,
+            dapur_id=third_dapur.id,
+            tanggal_invoice=date(2026, 12, 3),
+            status=models.InvoiceStatus.paid,
+        )
+        self.db.add_all([second, third])
+        self.db.commit()
+
+        one = list_invoice(
+            dapur_ids=str(self.dapur.id),
+            page=1,
+            limit=50,
+            db=self.db,
+            current_user=self.user,
+        )
+        several = list_invoice(
+            dapur_ids=f"{self.dapur.id},{second_dapur.id}",
+            page=1,
+            limit=50,
+            db=self.db,
+            current_user=self.user,
+        )
+
+        self.assertEqual(one["total"], 1)
+        self.assertEqual({item["nomor_invoice"] for item in one["data"]}, {first.nomor_invoice})
+        self.assertEqual(several["total"], 2)
+        self.assertEqual(
+            {item["nomor_invoice"] for item in several["data"]},
+            {first.nomor_invoice, second.nomor_invoice},
+        )
+
+    def test_invoice_summary_uses_detail_formula_for_sales_and_purchase(self):
+        invoice = self._create_invoice(models.InvoiceStatus.unpaid)
+        invoice.total = Decimal("10000")
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            nama_item="Beras",
+            qty=Decimal("2"),
+            harga_jual=Decimal("4000"),
+            harga_beli=Decimal("3000"),
+            subtotal=Decimal("8000"),
+        ))
+        self.db.commit()
+
+        result = list_invoice(
+            dapur_ids=str(self.dapur.id),
+            page=1,
+            limit=50,
+            db=self.db,
+            current_user=self.user,
+        )
+
+        self.assertEqual(result["total_value"], Decimal("8000"))
+        self.assertEqual(result["unpaid_value"], Decimal("8000"))
+        self.assertEqual(result["total_harga_beli"], Decimal("6000"))
+        self.assertEqual(result["total_harga_jual"], Decimal("8000"))
+        self.assertEqual(result["total_margin_nominal"], Decimal("2000"))
 
 
 if __name__ == "__main__":

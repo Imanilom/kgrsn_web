@@ -2,10 +2,13 @@ import { useEffect, useState } from "react";
 import { invoiceApi, dapurApi } from "@/lib/api";
 import { formatRupiah, formatDate, StatusBadge } from "@/components/Layout";
 import Link from "next/link";
+import { useRouter } from "next/router";
 
 export default function InvoicePage() {
+  const router = useRouter();
   const [invoices, setInvoices] = useState([]);
   const [dapur, setDapur] = useState([]);
+  const [openDapurFilter, setOpenDapurFilter] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pagination, setPagination] = useState({ page: 1, total: 0, total_pages: 1, size: 50 });
   const [listSummary, setListSummary] = useState({
@@ -16,7 +19,7 @@ export default function InvoicePage() {
     margin_persen_total: 0,
   });
   const [filter, setFilter] = useState({
-    dapur_id: "", status: "", search: "",
+    dapur_ids: [], status: "", search: "",
     tanggal_dari: "", tanggal_sampai: "", jenis_po: ""
   });
   const [marginModal, setMarginModal] = useState(null);
@@ -27,7 +30,9 @@ export default function InvoicePage() {
 
   useEffect(() => {
     const userData = localStorage.getItem("user");
-    if (userData) setUser(JSON.parse(userData));
+    Promise.resolve().then(() => {
+      if (userData) setUser(JSON.parse(userData));
+    });
   }, []);
   const isAdmin = ["super_admin", "admin"].includes(user?.role);
   const canDeleteInvoice = ["super_admin", "admin", "finance", "admin_koperasi"].includes(user?.role);
@@ -35,7 +40,7 @@ export default function InvoicePage() {
   const load = async (page = currentPage) => {
     setLoading(true);
     const params = { page, limit: 50 };
-    if (filter.dapur_id) params.dapur_id = filter.dapur_id;
+    if (filter.dapur_ids.length) params.dapur_ids = filter.dapur_ids.join(",");
     if (filter.status) params.status = filter.status;
     if (filter.tanggal_dari) params.tanggal_dari = filter.tanggal_dari;
     if (filter.tanggal_sampai) params.tanggal_sampai = filter.tanggal_sampai;
@@ -61,7 +66,26 @@ export default function InvoicePage() {
   };
 
   useEffect(() => { dapurApi.list({ is_active: true }).then(r => setDapur(r.data)); }, []);
-  useEffect(() => { setCurrentPage(1); load(1); }, [filter.dapur_id, filter.status, filter.tanggal_dari, filter.tanggal_sampai, filter.search, filter.jenis_po]);
+  useEffect(() => {
+    if (!router.isReady) return;
+    const ids = typeof router.query.dapur_ids === "string"
+      ? router.query.dapur_ids.split(",").filter(Boolean)
+      : [];
+    Promise.resolve().then(() => setFilter(previous => ({ ...previous, dapur_ids: ids })));
+  }, [router.isReady]);
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      setCurrentPage(1);
+      load(1);
+    });
+  }, [filter.dapur_ids, filter.status, filter.tanggal_dari, filter.tanggal_sampai, filter.search, filter.jenis_po]);
+  useEffect(() => {
+    if (!router.isReady) return;
+    const query = { ...router.query };
+    if (filter.dapur_ids.length) query.dapur_ids = filter.dapur_ids.join(",");
+    else delete query.dapur_ids;
+    router.replace({ pathname: router.pathname, query }, undefined, { shallow: true });
+  }, [router.isReady, filter.dapur_ids]);
 
   const handleMarkPaid = async (id) => {
     if (!confirm("Tandai invoice ini sebagai LUNAS?")) return;
@@ -119,7 +143,7 @@ export default function InvoicePage() {
           inv.dapur?.nama || "",
           inv.tanggal_invoice,
           inv.jatuh_tempo || "",
-          inv.total,
+          inv.total_harga_jual || inv.total,
           total_beli,
           margin_nominal,
           margin_persen,
@@ -169,7 +193,7 @@ export default function InvoicePage() {
         marginPerDapur[dapurId].totalBeli += parseFloat(inv.total_harga_beli || 0);
         marginPerDapur[dapurId].totalMargin += parseFloat(inv.total_margin_nominal || 0);
       } else {
-        marginPerDapur[dapurId].totalJual += parseFloat(inv.total || 0);
+        marginPerDapur[dapurId].totalJual += parseFloat(inv.total_harga_jual || inv.total || 0);
       }
     });
   }
@@ -203,14 +227,14 @@ export default function InvoicePage() {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 14, marginBottom: 20 }}>
           {[
             {
-              icon: "🧾", label: "Total Tagihan", accent: "#3b82f6", color: "#1d4ed8",
+              icon: "🧾", label: "Total Nilai Jual Filter", accent: "#3b82f6", color: "#1d4ed8",
               value: formatRupiah(totalAll),
-              sub: `${pagination.total} invoice · Unpaid: ${formatRupiah(totalUnpaid)}`,
+              sub: `${pagination.total} invoice · Σ(qty × harga_jual) · Unpaid: ${formatRupiah(totalUnpaid)}`,
             },
             {
               icon: "🛒", label: "Total Modal (Beli)", accent: "#ef4444", color: "#dc2626",
               value: formatRupiah(totalModalAll),
-              sub: "Total harga beli dari detail invoice",
+              sub: "Σ(qty × harga_beli) dari detail invoice",
             },
             {
               icon: "💹", label: "Total Keuntungan", accent: "#10b981", color: "#059669",
@@ -290,11 +314,73 @@ export default function InvoicePage() {
             <input placeholder="Cari nomor invoice atau dapur..."
               value={filter.search} onChange={e => setFilter({ ...filter, search: e.target.value })} />
           </div>
-          <select className="form-control" style={{ width: 180 }} value={filter.dapur_id}
-            onChange={e => setFilter({ ...filter, dapur_id: e.target.value })}>
-            <option value="">Semua Dapur</option>
-            {dapur.map(d => <option key={d.id} value={d.id}>{d.nama}</option>)}
-          </select>
+          <div style={{ position: "relative", minWidth: 220 }}>
+            <button
+              type="button"
+              className="form-control"
+              style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
+              onClick={() => setOpenDapurFilter(open => !open)}
+              aria-expanded={openDapurFilter}
+            >
+              {filter.dapur_ids.length === 0
+                ? "Semua Dapur"
+                : filter.dapur_ids.length === 1
+                  ? dapur.find(item => String(item.id) === filter.dapur_ids[0])?.nama || "1 Dapur"
+                  : `${filter.dapur_ids.length} Dapur dipilih`}
+              <span style={{ float: "right" }}>▾</span>
+            </button>
+            {openDapurFilter && (
+              <div style={{
+                position: "absolute",
+                zIndex: 30,
+                top: "calc(100% + 6px)",
+                left: 0,
+                width: 280,
+                maxHeight: 260,
+                overflowY: "auto",
+                background: "white",
+                border: "1px solid var(--color-border)",
+                borderRadius: 10,
+                boxShadow: "0 10px 30px rgba(15,23,42,0.12)",
+                padding: 8,
+              }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 8px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={filter.dapur_ids.length === 0}
+                    onChange={() => setFilter(previous => ({ ...previous, dapur_ids: [] }))}
+                  />
+                  <strong>Semua Dapur</strong>
+                </label>
+                {dapur.map(item => (
+                  <label key={item.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 8px", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={filter.dapur_ids.includes(String(item.id))}
+                      onChange={event => {
+                        const id = String(item.id);
+                        setFilter(previous => {
+                          const selected = event.target.checked
+                            ? [...previous.dapur_ids, id]
+                            : previous.dapur_ids.filter(value => value !== id);
+                          return { ...previous, dapur_ids: [...new Set(selected)] };
+                        });
+                      }}
+                    />
+                    {item.nama}
+                  </label>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ width: "100%", marginTop: 6 }}
+                  onClick={() => setOpenDapurFilter(false)}
+                >
+                  Terapkan
+                </button>
+              </div>
+            )}
+          </div>
           <select className="form-control" style={{ width: 150 }} value={filter.status}
             onChange={e => setFilter({ ...filter, status: e.target.value })}>
             <option value="">Semua Status</option>
@@ -376,14 +462,14 @@ export default function InvoicePage() {
                         </span>
                       </td>
                       <td style={{ textAlign: "right", fontWeight: 700 }} className="rupiah">
-                        {formatRupiah(inv.total)}
+                        {formatRupiah(inv.total_harga_jual || inv.total)}
                       </td>
                       <td style={{ textAlign: "right", color: "var(--color-muted)", fontSize: 13 }}>
                         {inv.pagu > 0 ? (
                           <>
                             <div>{formatRupiah(inv.pagu)}</div>
-                            <div style={{ fontSize: 11, color: inv.total > inv.pagu ? "var(--color-danger)" : "var(--color-success)" }}>
-                              {inv.total > inv.pagu ? "Over-budget" : "Aman"}
+                            <div style={{ fontSize: 11, color: (inv.total_harga_jual || inv.total) > inv.pagu ? "var(--color-danger)" : "var(--color-success)" }}>
+                              {(inv.total_harga_jual || inv.total) > inv.pagu ? "Over-budget" : "Aman"}
                             </div>
                           </>
                         ) : "-"}
