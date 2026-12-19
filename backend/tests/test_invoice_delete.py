@@ -129,6 +129,123 @@ class InvoiceDeleteTests(unittest.TestCase):
             {first.nomor_invoice, second.nomor_invoice},
         )
 
+    def test_invoice_modal_excludes_operational_po_but_revenue_includes_it(self):
+        bahan_po = models.PurchaseOrder(
+            nomor_po="PO-BAHAN-CONSISTENCY",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 12, 1),
+            status=models.POStatus.approved,
+            jenis_po=models.JenisPO.bahan_baku,
+        )
+        ops_po = models.PurchaseOrder(
+            nomor_po="PO-OPS-CONSISTENCY",
+            dapur_id=self.dapur.id,
+            tanggal_po=date(2026, 12, 1),
+            status=models.POStatus.approved,
+            jenis_po=models.JenisPO.ops,
+        )
+        self.db.add_all([bahan_po, ops_po])
+        self.db.flush()
+        bahan = models.Invoice(
+            nomor_invoice="INV-BAHAN-CONSISTENCY",
+            po_id=bahan_po.id,
+            dapur_id=self.dapur.id,
+            tanggal_invoice=date(2026, 12, 1),
+            status=models.InvoiceStatus.paid,
+            total=Decimal("1150"),
+        )
+        ops = models.Invoice(
+            nomor_invoice="INV-OPS-CONSISTENCY",
+            po_id=ops_po.id,
+            dapur_id=self.dapur.id,
+            tanggal_invoice=date(2026, 12, 1),
+            status=models.InvoiceStatus.paid,
+            total=Decimal("1150"),
+        )
+        self.db.add_all([bahan, ops])
+        self.db.flush()
+        self.db.add_all([
+            models.InvoiceDetail(
+                invoice_id=bahan.id,
+                nama_item="Beras",
+                qty=Decimal("1"),
+                harga_jual=Decimal("1150"),
+                harga_beli=Decimal("1000"),
+            ),
+            models.InvoiceDetail(
+                invoice_id=ops.id,
+                nama_item="Sewa Alat",
+                qty=Decimal("1"),
+                harga_jual=Decimal("1150"),
+                harga_beli=Decimal("1000"),
+            ),
+        ])
+        self.db.commit()
+
+        result = list_invoice(
+            dapur_ids=str(self.dapur.id),
+            tanggal_dari=date(2026, 12, 1),
+            tanggal_sampai=date(2026, 12, 1),
+            page=1,
+            limit=50,
+            db=self.db,
+            current_user=self.user,
+        )
+
+        self.assertEqual(result["total_value"], Decimal("2300"))
+        self.assertEqual(result["total_harga_beli"], Decimal("1000"))
+
+    def test_paid_invoice_filter_excludes_draft(self):
+        paid = models.Invoice(
+            nomor_invoice="INV-PAID-OFFICIAL",
+            po_id=self.po.id,
+            dapur_id=self.dapur.id,
+            tanggal_invoice=date(2026, 12, 1),
+            status=models.InvoiceStatus.paid,
+            is_draft=False,
+            total=Decimal("1000"),
+        )
+        draft = models.Invoice(
+            nomor_invoice="INV-PAID-DRAFT",
+            po_id=self.po.id,
+            dapur_id=self.dapur.id,
+            tanggal_invoice=date(2026, 12, 1),
+            status=models.InvoiceStatus.paid,
+            is_draft=True,
+            total=Decimal("900"),
+        )
+        self.db.add_all([paid, draft])
+        self.db.flush()
+        self.db.add_all([
+            models.InvoiceDetail(
+                invoice_id=paid.id,
+                nama_item="Official",
+                qty=Decimal("1"),
+                harga_jual=Decimal("1000"),
+                harga_beli=Decimal("800"),
+            ),
+            models.InvoiceDetail(
+                invoice_id=draft.id,
+                nama_item="Draft",
+                qty=Decimal("1"),
+                harga_jual=Decimal("900"),
+                harga_beli=Decimal("700"),
+            ),
+        ])
+        self.db.commit()
+
+        result = list_invoice(
+            status=models.InvoiceStatus.paid,
+            page=1,
+            limit=50,
+            db=self.db,
+            current_user=self.user,
+        )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["total_value"], Decimal("1000"))
+        self.assertEqual(result["total_harga_beli"], Decimal("800"))
+
     def test_invoice_summary_uses_detail_formula_for_sales_and_purchase(self):
         invoice = self._create_invoice(models.InvoiceStatus.unpaid)
         invoice.total = Decimal("10000")

@@ -557,6 +557,31 @@ def _purchase_value_for_filters(transaction, dapur_ids=None, jenis_invoice=None)
     return value
 
 
+def actual_purchase_total_for_transactions(transactions, dapur_ids=None, jenis_invoice=None):
+    """Sum canonical actual purchase values for a transaction list and optional kitchen filter."""
+    if not dapur_ids:
+        return sum(
+            (
+                decimal_value(transaction.total)
+                for transaction in transactions
+                if is_actual_purchase(transaction)
+            ),
+            ZERO,
+        )
+    return sum(
+        (
+            _purchase_value_for_filters(
+                transaction,
+                dapur_ids=dapur_ids,
+                jenis_invoice=jenis_invoice,
+            )
+            for transaction in transactions
+            if is_actual_purchase(transaction)
+        ),
+        ZERO,
+    )
+
+
 def calculate_profit_loss(
     db,
     start_date,
@@ -572,6 +597,17 @@ def calculate_profit_loss(
     if start_date > end_date:
         raise ValueError("Tanggal mulai tidak boleh melewati tanggal akhir")
     selected_kitchens = list(dict.fromkeys(dapur_ids or []))
+    all_active_kitchen_ids = [
+        row[0]
+        for row in db.query(models.Dapur.id)
+        .filter(models.Dapur.is_active.is_(True))
+        .order_by(models.Dapur.id)
+        .all()
+    ]
+    aggregate_all_kitchens = (
+        bool(selected_kitchens)
+        and set(selected_kitchens) == set(all_active_kitchen_ids)
+    )
     is_full_calendar_month = (
         start_date.year == end_date.year
         and start_date.month == end_date.month
@@ -699,7 +735,8 @@ def calculate_profit_loss(
     ).all()
     actual_transactions = [
         transaction for transaction in actual_transactions
-        if not selected_kitchens
+        if aggregate_all_kitchens
+        or not selected_kitchens
         or transaction_kitchen_ids(transaction).intersection(selected_kitchens)
     ]
     estimate_query = (
@@ -738,8 +775,12 @@ def calculate_profit_loss(
     transaction_by_id = {}
     actual_purchase_total = ZERO
     for transaction in actual_transactions:
-        amount = _purchase_value_for_filters(
-            transaction, selected_kitchens, jenis_invoice
+        amount = (
+            decimal_value(transaction.total)
+            if aggregate_all_kitchens or not selected_kitchens
+            else _purchase_value_for_filters(
+                transaction, selected_kitchens, jenis_invoice
+            )
         )
         actual_purchase_total += amount
         key = _period_key(transaction.tanggal_belanja, monthly_buckets)
@@ -1204,7 +1245,6 @@ def calculate_profit_loss_groups(
             include_draft=include_draft,
             overhead_mode="aktual",
         )
-        per_kitchen_purchase = ZERO
         configured_overhead = ZERO
         for kitchen_id in groups[0]["dapur_ids"]:
             kitchen = db.get(models.Dapur, kitchen_id)
@@ -1227,16 +1267,10 @@ def calculate_profit_loss_groups(
                 ) else ZERO,
                 include_unallocated_operational_cost=False,
             )
-            per_kitchen_purchase += decimal_value(
-                per_kitchen_report["harga_pokok_pembelian"]["total_belanja_aktual"]
-            )
             configured_overhead += decimal_value(per_kitchen_report["sisa_margin_pusat"])
         base_operating = decimal_value(report["biaya_operasional"]["total"])
         synchronized_operating = base_operating + configured_overhead
         synchronized_net = decimal_value(report["laba_kotor"]) - synchronized_operating
-        report["harga_pokok_pembelian"]["total_belanja_aktual"] = money_value(
-            per_kitchen_purchase
-        )
         report["biaya_operasional"]["overhead_persen"] = money_value(configured_overhead)
         report["biaya_operasional"]["total"] = money_value(synchronized_operating)
         if configured_overhead:

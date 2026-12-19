@@ -678,3 +678,11 @@ Untuk memeriksa kontrak API yang sedang berjalan, gunakan FastAPI `/docs`. Backe
 - Nilai selisih dibulatkan ke integer rupiah. Positif berarti BLJ aktual lebih besar dari modal invoice.
 - Status tindak lanjut disimpan aditif pada tabel `selisih_belanja_review`. Alias permanen yang dibuat lewat **Anggap sama** disimpan aditif pada `aliases_selisih_belanja`; tindakan ini hanya lewat konfirmasi eksplisit admin/finance.
 - Halaman mendukung filter dapur banyak, pencarian debounce, penyebab, status review, ambang selisih, sorting, ekspor CSV, URL query, dan drawer sumber koreksi. Tidak ada perubahan data lewat tampilan ringkasan kecuali status review atau alias yang disimpan lewat aksi.
+
+## 13. Konsistensi nilai dashboard, invoice, dan transaksi belanja
+
+- Dashboard laporan dan halaman laporan default memakai periode bulan berjalan agar cocok dengan default halaman Invoice dan Transaksi Belanja.
+- Pendapatan dashboard/invoice dihitung dari `InvoiceDetail.qty × InvoiceDetail.harga_jual`, termasuk invoice paid dan unpaid, tanpa draft/cancelled.
+- Nilai Belanja Aktual pada halaman transaksi dan dashboard dihitung hanya dari transaksi aktual: estimasi PO dengan `receipt_confirmed_at` kosong dikecualikan.
+- Untuk gabungan semua dapur, nilai belanja aktual memakai total header transaksi aktual agar sama dengan ringkasan halaman Transaksi Belanja.
+- Untuk satu atau beberapa dapur, nilai dialokasikan menurut detail alokasi PO/estimasi PO pada dapur tersebut agar tidak dibebankan dua kali.

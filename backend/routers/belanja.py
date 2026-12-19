@@ -19,6 +19,8 @@ from services.excel_importer import normalize_nama
 from services.laporan_keuangan import (
     LATE_NOTE_WARNING_DAYS,
     actual_purchase_filter,
+    _purchase_options,
+    actual_purchase_total_for_transactions,
 )
 from services.supplier_service import get_or_create_supplier
 
@@ -1861,6 +1863,15 @@ def list_belanja(
             1,
         ), else_=0)), 0),
     ).one()
+    summary_actual_transactions = (
+        q.filter(actual_purchase_filter())
+        .options(*_purchase_options())
+        .all()
+    )
+    canonical_actual_total = actual_purchase_total_for_transactions(
+        summary_actual_transactions,
+        dapur_ids=[dapur_id] if dapur_id is not None else None,
+    )
     debt_ids = q.with_entities(models.TransaksiBelanja.hutang_id).filter(
         models.TransaksiBelanja.hutang_id.isnot(None)
     ).distinct().subquery()
@@ -1989,7 +2000,7 @@ def list_belanja(
         "summary": {
             "jumlah_transaksi": total,
             "total_nilai": float(summary_values[0] or 0),
-            "total_nilai_aktual": float(summary_values[1] or 0),
+            "total_nilai_aktual": float(canonical_actual_total),
             "total_estimasi": float(summary_values[2] or 0),
             "total_sisa_hutang": float(total_sisa_hutang or 0),
             "jumlah_transaksi_aktual": int(summary_values[3] or 0),

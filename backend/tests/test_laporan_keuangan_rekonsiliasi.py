@@ -370,6 +370,35 @@ class LaporanKeuanganRekonsiliasiTests(unittest.TestCase):
             1,
         )
 
+    def test_all_kitchens_actual_purchase_includes_manual_transaction_total(self):
+        transaction = models.TransaksiBelanja(
+            nomor_transaksi="BLJ-MANUAL-AGGREGATE",
+            tanggal_belanja=date(2026, 11, 12),
+            supplier_id=self.supplier.id,
+            total=Decimal("125000"),
+        )
+        self.db.add(transaction)
+        self.db.flush()
+        self.db.add(models.TransaksiBelanjDetail(
+            transaksi_id=transaction.id,
+            nama_item="Manual Tanpa PO",
+            satuan="pcs",
+            qty_beli=5,
+            harga_satuan=25000,
+            subtotal=125000,
+        ))
+        self.db.commit()
+
+        grouped = calculate_profit_loss_groups(
+            self.db,
+            date(2026, 11, 1),
+            date(2026, 11, 30),
+            dapur_ids=[self.kitchen.id],
+            group_by="gabungan",
+        )
+
+        self.assertEqual(grouped["totals"]["belanja_aktual"], 125000)
+
     def test_grouped_reports_cover_selected_kitchens_once_and_keep_global_cost_separate(self):
         second_kitchen = models.Dapur(kode="D-REKON-2", nama="Dapur Rekon 2")
         self.db.add(second_kitchen)

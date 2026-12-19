@@ -92,6 +92,8 @@ def list_invoice(
 
     if status:
         q = q.filter(models.Invoice.status == status)
+        if status != models.InvoiceStatus.cancelled:
+            q = q.filter(models.Invoice.is_draft == False)
     if tanggal_dari:
         q = q.filter(models.Invoice.tanggal_invoice >= tanggal_dari)
     if tanggal_sampai:
@@ -113,14 +115,28 @@ def list_invoice(
     filtered_invoice_ids = summary_q.enable_eagerloads(False).with_entities(
         models.Invoice.id
     ).subquery()
-    margin_summary = db.query(
+    purchase_summary = db.query(
         func.coalesce(func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_beli), 0),
+    ).join(
+        models.Invoice,
+        models.Invoice.id == models.InvoiceDetail.invoice_id,
+    ).outerjoin(
+        models.PurchaseOrder,
+        models.PurchaseOrder.id == models.Invoice.po_id,
+    ).filter(
+        models.InvoiceDetail.invoice_id.in_(filtered_invoice_ids.select()),
+        or_(
+            models.PurchaseOrder.jenis_po == models.JenisPO.bahan_baku,
+            models.Invoice.po_id.is_(None),
+        ),
+    ).first()
+    revenue_summary = db.query(
         func.coalesce(func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_jual), 0),
     ).filter(
         models.InvoiceDetail.invoice_id.in_(filtered_invoice_ids.select())
     ).first()
-    total_harga_beli = Decimal(str(margin_summary[0] or 0))
-    total_harga_jual = Decimal(str(margin_summary[1] or 0))
+    total_harga_beli = Decimal(str(purchase_summary[0] or 0))
+    total_harga_jual = Decimal(str(revenue_summary[0] or 0))
     total_value = total_harga_jual
     unpaid_invoice_ids = summary_q.filter(
         models.Invoice.status == models.InvoiceStatus.unpaid
@@ -150,9 +166,29 @@ def list_invoice(
         ).filter(
             models.InvoiceDetail.invoice_id.in_(item_ids)
         ).group_by(models.InvoiceDetail.invoice_id).all()
+        purchase_rows = db.query(
+            models.InvoiceDetail.invoice_id,
+            func.coalesce(func.sum(models.InvoiceDetail.qty * models.InvoiceDetail.harga_beli), 0).label("total_harga_beli_bahan"),
+        ).join(
+            models.Invoice,
+            models.Invoice.id == models.InvoiceDetail.invoice_id,
+        ).outerjoin(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.Invoice.po_id,
+        ).filter(
+            models.InvoiceDetail.invoice_id.in_(item_ids),
+            or_(
+                models.PurchaseOrder.jenis_po == models.JenisPO.bahan_baku,
+                models.Invoice.po_id.is_(None),
+            ),
+        ).group_by(models.InvoiceDetail.invoice_id).all()
+        purchase_by_invoice = {
+            row.invoice_id: row.total_harga_beli_bahan
+            for row in purchase_rows
+        }
         margin_map = {
             row.invoice_id: {
-                "total_harga_beli": row.total_harga_beli or 0,
+                "total_harga_beli": purchase_by_invoice.get(row.invoice_id, 0),
                 "total_harga_jual": row.total_harga_jual or 0,
             }
             for row in margin_rows

@@ -6,6 +6,9 @@ import { useRouter } from "next/router";
 
 export default function InvoicePage() {
   const router = useRouter();
+  const now = new Date();
+  const currentMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  const currentMonthEnd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const [invoices, setInvoices] = useState([]);
   const [dapur, setDapur] = useState([]);
   const [openDapurFilter, setOpenDapurFilter] = useState(false);
@@ -20,7 +23,7 @@ export default function InvoicePage() {
   });
   const [filter, setFilter] = useState({
     dapur_ids: [], status: "", search: "",
-    tanggal_dari: "", tanggal_sampai: "", jenis_po: ""
+    tanggal_dari: currentMonthStart, tanggal_sampai: currentMonthEnd, jenis_po: ""
   });
   const [marginModal, setMarginModal] = useState(null);
   const [marginLoading, setMarginLoading] = useState(false);

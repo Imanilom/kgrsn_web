@@ -17,7 +17,7 @@ export default function Dashboard() {
   const userRole = user?.role;
   const userDapurId = user?.dapur_id;
   const now = new Date();
-  const [startDate, setStartDate] = useState(`${now.getFullYear()}-01-01`);
+  const [startDate, setStartDate] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`);
   const [endDate, setEndDate] = useState(now.toISOString().slice(0, 10));
   const [selectedDapurIds, setSelectedDapurIds] = useState([]);
   const [groupBy, setGroupBy] = useState("gabungan");
