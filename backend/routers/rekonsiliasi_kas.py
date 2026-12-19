@@ -29,6 +29,11 @@ from services.po_supplier_debt import (
     record_po_supplier_receipt,
     reconcile_po_supplier_transactions,
 )
+from services.laporan_keuangan import (
+    is_period_marked_reported,
+    month_bounds,
+    pending_transfers_without_actual_note,
+)
 from services.rekonsiliasi_engine import (
     get_mutation_clues,
     suggest_reconciliation,
@@ -419,7 +424,9 @@ def _transaction_balance_map(
                 Decimal(str(debts[transaction.hutang_id] or 0)),
                 Decimal(0),
             )
-        if has_ambiguous_legacy_link:
+        if transaction.status == models.BelanjaStatus.lunas:
+            remaining = Decimal(0)
+        elif has_ambiguous_legacy_link:
             remaining = min(total, remaining_from_debt) if remaining_from_debt is not None else None
         elif remaining_from_debt is not None:
             remaining = min(remaining_from_links, remaining_from_debt)
@@ -784,27 +791,28 @@ def _rank_candidates(
     balance_by_transaction: dict[int, dict] | None = None,
     allow_any_date: bool = False,
 ) -> list[dict]:
-    ranked = [
-        (
-            _candidate_signals(
-                mutasi,
-                item,
-                supplier_aliases,
-                balance_by_transaction,
-            ),
-            item,
-        )
-        for item in transactions
-        if (allow_any_date or _transaction_in_payment_window(mutasi, item))
-        and not (
+    ranked = []
+    for item in transactions:
+        if not (
+            allow_any_date or _transaction_in_payment_window(mutasi, item)
+        ):
+            continue
+        if (
             getattr(item, "auto_po_id", None) is not None
             and getattr(item, "receipt_confirmed_at", None) is None
+        ):
+            continue
+        candidate = _candidate_signals(
+            mutasi,
+            item,
+            supplier_aliases,
+            balance_by_transaction,
         )
-        and not (
-            balance_by_transaction is not None
-            and balance_by_transaction.get(item.id, {}).get("sisa_belum_dibayar") == 0
-        )
-    ]
+        remaining = candidate.get("sisa_belum_dibayar")
+        if remaining == 0:
+            candidate["nominal_rekonsiliasi"] = candidate["total"]
+            candidate["sudah_lunas"] = True
+        ranked.append((candidate, item))
     ranked.sort(key=lambda pair: (
         not pair[0]["alias_terkonfirmasi"],
         not pair[0]["penerima_cocok"],
@@ -854,24 +862,33 @@ def _exact_amount_combinations(
     target_cents = int(target.quantize(Decimal("0.01")) * 100)
     if target_cents <= 0:
         return []
-    eligible = [
-        candidate for candidate in candidates
-        if candidate.get("sisa_belum_dibayar") is not None
-        and candidate.get("sisa_belum_dibayar") > 0
-        and not candidate.get("alokasi_perlu_diperiksa")
-        and (
-            candidate.get("penerima_cocok")
-            or candidate.get("nomor_referensi_cocok")
-            or candidate.get("nomor_po_cocok")
-            or candidate.get("kemiripan_nama", 0) >= 65
-            or candidate.get("kemiripan_item", 0) >= 70
-            or candidate.get("kemiripan_lokasi_po", 0) >= 85
-        )
-    ][:max_candidates]
+    eligible = []
+    for candidate in candidates:
+        reconciliation_amount = candidate.get("nominal_rekonsiliasi")
+        if reconciliation_amount is None:
+            reconciliation_amount = candidate.get("sisa_belum_dibayar")
+        if (
+            reconciliation_amount is not None
+            and Decimal(str(reconciliation_amount)) > 0
+            and not candidate.get("alokasi_perlu_diperiksa")
+            and (
+                candidate.get("penerima_cocok")
+                or candidate.get("nomor_referensi_cocok")
+                or candidate.get("nomor_po_cocok")
+                or candidate.get("kemiripan_nama", 0) >= 65
+                or candidate.get("kemiripan_item", 0) >= 70
+                or candidate.get("kemiripan_lokasi_po", 0) >= 85
+            )
+        ):
+            eligible.append(candidate)
+    eligible = eligible[:max_candidates]
     states: dict[int, list[list[int]]] = {0: [[]]}
     exact_combinations = []
     for candidate in eligible:
-        amount = Decimal(str(candidate["sisa_belum_dibayar"]))
+        amount = Decimal(str(
+            candidate.get("nominal_rekonsiliasi")
+            or candidate["sisa_belum_dibayar"]
+        ))
         cents = int(amount.quantize(Decimal("0.01")) * 100)
         if cents <= 0 or cents > target_cents:
             continue
@@ -1011,8 +1028,14 @@ def _serialize_mutasi(
         status_final = "perlu_tindak_lanjut"
         exact_amount_candidates = [
             item for item in candidates
-            if item.get("sisa_belum_dibayar") is not None
-            and Decimal(str(item["sisa_belum_dibayar"])).quantize(Decimal("0.01"))
+            if (
+                item.get("nominal_rekonsiliasi")
+                or item.get("sisa_belum_dibayar")
+            ) is not None
+            and Decimal(str(
+                item.get("nominal_rekonsiliasi")
+                or item.get("sisa_belum_dibayar")
+            )).quantize(Decimal("0.01"))
             == Decimal(str(mutasi.jumlah)).quantize(Decimal("0.01"))
             and (
                 item.get("penerima_cocok")
@@ -2171,6 +2194,145 @@ def list_unmatched_transactions(
         results,
         key=lambda item: (-item["sisa_belum_dibayar"], item["tanggal_belanja"], item["id"]),
     )
+
+
+@router.get("/transfers-without-note")
+def list_transfers_without_note(
+    bulan: str,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    """List monthly supplier debits that do not yet have an actual purchase note."""
+    try:
+        start_date, end_date = month_bounds(bulan)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    mutasis = pending_transfers_without_actual_note(db, start_date, end_date)
+    if not mutasis:
+        return {
+            "bulan": bulan,
+            "jumlah": 0,
+            "total": 0,
+            "items": [],
+        }
+
+    mutasi_ids = [mutasi.id for mutasi in mutasis]
+    legacy_transaction_ids = {
+        mutasi.transaksi_belanja_id
+        for mutasi in mutasis
+        if mutasi.transaksi_belanja_id is not None
+    }
+    link_rows = db.query(
+        models.MutasiKasTransaksi.mutasi_kas_id,
+        models.MutasiKasTransaksi.transaksi_belanja_id,
+    ).filter(
+        models.MutasiKasTransaksi.mutasi_kas_id.in_(mutasi_ids)
+    ).all()
+    transaction_ids = legacy_transaction_ids | {
+        transaction_id for _, transaction_id in link_rows
+    }
+    transactions_by_id = {
+        transaction.id: transaction
+        for transaction in db.query(models.TransaksiBelanja)
+        .options(joinedload(models.TransaksiBelanja.auto_po))
+        .filter(models.TransaksiBelanja.id.in_(transaction_ids))
+        .all()
+    } if transaction_ids else {}
+    transaction_ids_by_mutasi = {}
+    for mutasi in mutasis:
+        transaction_ids_by_mutasi[mutasi.id] = set()
+        if mutasi.transaksi_belanja_id is not None:
+            transaction_ids_by_mutasi[mutasi.id].add(mutasi.transaksi_belanja_id)
+    for mutasi_id, transaction_id in link_rows:
+        transaction_ids_by_mutasi.setdefault(mutasi_id, set()).add(transaction_id)
+
+    po_rows = db.query(
+        models.MutasiKasPO.mutasi_kas_id,
+        models.PurchaseOrder.id,
+        models.PurchaseOrder.nomor_po,
+        models.PurchaseOrder.tanggal_po,
+        models.MutasiKasPO.supplier_id,
+        models.Supplier.nama,
+    ).join(
+        models.PurchaseOrder,
+        models.PurchaseOrder.id == models.MutasiKasPO.po_id,
+    ).outerjoin(
+        models.Supplier,
+        models.Supplier.id == models.MutasiKasPO.supplier_id,
+    ).filter(
+        models.MutasiKasPO.mutasi_kas_id.in_(mutasi_ids)
+    ).all()
+    po_links_by_mutasi = {}
+    for mutasi_id, po_id, po_number, po_date, supplier_id, supplier_name in po_rows:
+        po_links_by_mutasi.setdefault(mutasi_id, []).append({
+            "po_id": po_id,
+            "nomor_po": po_number,
+            "tanggal_po": po_date.isoformat() if po_date else None,
+            "supplier_id": supplier_id,
+            "supplier_nama": supplier_name,
+        })
+
+    confirmed_aliases = _supplier_aliases_by_name(db)
+    reported_month = is_period_marked_reported(db, bulan)
+    results = []
+    for mutasi in mutasis:
+        recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
+        aliases = confirmed_aliases.get(recipient_alias, [])
+        supplier_ids = {
+            alias.supplier_id
+            for alias in aliases
+            if alias.is_locked or alias.confirmation_count >= 2
+        }
+        supplier_names = {
+            alias.supplier.nama
+            for alias in aliases
+            if (alias.is_locked or alias.confirmation_count >= 2)
+            and alias.supplier is not None
+        }
+        po_links = po_links_by_mutasi.get(mutasi.id, [])
+        if not supplier_ids:
+            supplier_ids = {
+                link["supplier_id"] for link in po_links
+                if link["supplier_id"] is not None
+            }
+            supplier_names = {
+                link["supplier_nama"] for link in po_links
+                if link["supplier_id"] in supplier_ids and link["supplier_nama"]
+            }
+        supplier_id = next(iter(supplier_ids)) if len(supplier_ids) == 1 else None
+        supplier_name = next(iter(supplier_names)) if len(supplier_names) == 1 else None
+        linked_estimates = []
+        for transaction_id in sorted(transaction_ids_by_mutasi[mutasi.id]):
+            transaction = transactions_by_id.get(transaction_id)
+            if (
+                transaction is not None
+                and transaction.auto_po_id is not None
+                and transaction.receipt_confirmed_at is None
+            ):
+                linked_estimates.append({
+                    "transaksi_id": transaction.id,
+                    "nomor_transaksi": transaction.nomor_transaksi,
+                    "po_id": transaction.auto_po_id,
+                })
+        results.append({
+            "id": mutasi.id,
+            "tanggal": mutasi.tanggal.isoformat(),
+            "deskripsi": mutasi.deskripsi,
+            "jumlah": float(mutasi.jumlah),
+            "supplier_id": supplier_id,
+            "supplier_nama": supplier_name,
+            "po_links": po_links,
+            "transaksi_estimasi": linked_estimates,
+            "bulan_sudah_dilaporkan": reported_month,
+        })
+
+    return {
+        "bulan": bulan,
+        "jumlah": len(results),
+        "total": float(sum((Decimal(str(item["jumlah"])) for item in results), Decimal(0))),
+        "items": results,
+    }
 
 
 @router.post("/{mutasi_id}/match-po")
@@ -3437,6 +3599,12 @@ def cocokkan_mutasi(
                     "karena tautan mutasi lama belum memiliki alokasi. Periksa riwayat pembayaran."
                 ),
             )
+        if (
+            remaining == 0
+            and transaction.status == models.BelanjaStatus.lunas
+            and allocations[transaction.id] == Decimal(str(transaction.total or 0))
+        ):
+            continue
         if allocations[transaction.id] > Decimal(str(remaining)):
             raise HTTPException(
                 status_code=400,

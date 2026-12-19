@@ -117,7 +117,7 @@ class LaporanDashboardTests(unittest.TestCase):
         self.assertEqual(dapur_a_result["total_transaksi"], 1)
         self.assertEqual(dapur_a_result["belanja_tidak_teralokasi"], 0)
 
-    def test_hpp_uses_realized_quantity_with_invoice_quantity_fallback(self):
+    def test_hpp_uses_invoice_quantity_for_all_invoice_detail_costs(self):
         invoice = models.Invoice(
             nomor_invoice="INV-PAID",
             tanggal_invoice=date(2026, 11, 5),
@@ -132,6 +132,7 @@ class LaporanDashboardTests(unittest.TestCase):
             nama_item="Item realisasi",
             qty=10,
             qty_realisasi=4,
+            harga_jual=100,
             harga_beli=5,
             subtotal=100,
         ))
@@ -148,7 +149,138 @@ class LaporanDashboardTests(unittest.TestCase):
         result = _hitung_laba_rugi(self.db, self.start_date, self.end_date)
 
         self.assertEqual(result["pendapatan"]["invoice_terbayar"], 1000)
-        self.assertEqual(result["harga_pokok_pembelian"]["total"], 35)
+        self.assertEqual(result["harga_pokok_pembelian"]["total"], 65)
+
+    def test_profit_loss_includes_unpaid_excludes_drafts_by_default_and_compares_actual_purchases(self):
+        def add_invoice(number, status, *, draft=False, qty=1, sale=0, purchase=0, realized=None):
+            invoice = models.Invoice(
+                nomor_invoice=number,
+                tanggal_invoice=date(2026, 11, 10),
+                total=Decimal(str(sale * qty)),
+                status=status,
+                is_draft=draft,
+            )
+            self.db.add(invoice)
+            self.db.flush()
+            self.db.add(models.InvoiceDetail(
+                invoice_id=invoice.id,
+                nama_item=number,
+                qty=qty,
+                qty_realisasi=realized,
+                harga_jual=sale,
+                harga_beli=purchase,
+                subtotal=sale * qty,
+            ))
+
+        add_invoice("INV-PNL-PAID", models.InvoiceStatus.paid, qty=2, sale=15, purchase=10, realized=1)
+        add_invoice("INV-PNL-UNPAID", models.InvoiceStatus.unpaid, qty=1, sale=30, purchase=20)
+        add_invoice("INV-PNL-DRAFT", models.InvoiceStatus.unpaid, draft=True, qty=2, sale=10, purchase=5)
+        add_invoice("INV-PNL-CANCELLED", models.InvoiceStatus.cancelled, qty=1, sale=100, purchase=80)
+        estimate_kitchen = models.Dapur(kode="D-PNL", nama="Dapur PNL")
+        self.db.add(estimate_kitchen)
+        self.db.flush()
+        pending_po, _ = self._create_po("PO-PNL-ESTIMATE", estimate_kitchen, 900)
+        self.db.add_all([
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-PNL-ACTUAL",
+                tanggal_belanja=date(2026, 11, 12),
+                total=Decimal("25"),
+            ),
+            models.TransaksiBelanja(
+                nomor_transaksi="BLJ-PNL-ESTIMATE",
+                tanggal_belanja=date(2026, 11, 13),
+                total=Decimal("900"),
+                auto_po_id=pending_po.id,
+            ),
+            models.OperasionalCost(
+                tanggal=date(2026, 11, 14),
+                kategori=models.KategoriOperasional.utilitas,
+                deskripsi="Biaya uji",
+                jumlah=Decimal("7"),
+                periode_bulan=11,
+                periode_tahun=2026,
+            ),
+        ])
+        self.db.commit()
+
+        result = _hitung_laba_rugi(self.db, self.start_date, self.end_date)
+        with_drafts = _hitung_laba_rugi(
+            self.db, self.start_date, self.end_date, include_draft=True
+        )
+
+        self.assertEqual(result["pendapatan"]["invoice_terbayar"], 30)
+        self.assertEqual(result["pendapatan"]["invoice_belum_terbayar"], 30)
+        self.assertEqual(result["pendapatan"]["invoice_semua"], 60)
+        self.assertEqual(result["harga_pokok_pembelian"]["total"], 40)
+        self.assertEqual(result["harga_pokok_pembelian"]["total_belanja_aktual"], 25)
+        self.assertEqual(result["harga_pokok_pembelian"]["selisih_invoice_vs_belanja"], 15)
+        self.assertEqual(
+            sum(
+                period["estimasi_belum_dikonfirmasi"]
+                for period in result["pembelian_per_periode"]["periode"]
+            ),
+            900,
+        )
+        self.assertEqual(result["biaya_operasional"]["total"], 7)
+        self.assertEqual(result["laba_kotor"], 20)
+        self.assertEqual(result["laba_bersih"], 13)
+        self.assertEqual(with_drafts["pendapatan"]["invoice_semua"], 80)
+        self.assertEqual(with_drafts["harga_pokok_pembelian"]["total"], 50)
+
+    def test_operating_po_cost_and_configured_overhead_are_operational_not_hpp(self):
+        kitchen = models.Dapur(kode="D-OPS-PNL", nama="Dapur Ops PNL")
+        self.db.add(kitchen)
+        self.db.flush()
+        po = models.PurchaseOrder(
+            nomor_po="PO-OPS-PNL",
+            dapur_id=kitchen.id,
+            tanggal_po=date(2026, 11, 5),
+            status=models.POStatus.approved,
+            total_nilai=Decimal("30"),
+            jenis_po=models.JenisPO.ops,
+        )
+        self.db.add(po)
+        self.db.flush()
+        invoice = models.Invoice(
+            nomor_invoice="INV-OPS-PNL",
+            po_id=po.id,
+            dapur_id=kitchen.id,
+            tanggal_invoice=date(2026, 11, 10),
+            total=Decimal("100"),
+            status=models.InvoiceStatus.unpaid,
+            is_draft=False,
+        )
+        self.db.add(invoice)
+        self.db.flush()
+        self.db.add(models.InvoiceDetail(
+            invoice_id=invoice.id,
+            nama_item="Operasional",
+            qty=1,
+            harga_jual=100,
+            harga_beli=30,
+        ))
+        self.db.add(models.TransaksiBelanja(
+            nomor_transaksi="BLJ-OPS-PNL",
+            tanggal_belanja=date(2026, 11, 12),
+            total=Decimal("30"),
+        ))
+        self.db.commit()
+
+        result = _hitung_laba_rugi(
+            self.db,
+            self.start_date,
+            self.end_date,
+            overhead_mode="persen",
+            overhead_persen_val=10,
+        )
+
+        self.assertEqual(result["harga_pokok_pembelian"]["total"], 0)
+        self.assertEqual(result["harga_pokok_pembelian"]["total_po_ops_dipindah_ke_operasional"], 30)
+        self.assertEqual(result["biaya_operasional"]["po_ops_invoice"], 30)
+        self.assertEqual(result["biaya_operasional"]["overhead_persen"], 10)
+        self.assertEqual(result["biaya_operasional"]["total"], 40)
+        self.assertEqual(result["laba_kotor"], 100)
+        self.assertEqual(result["laba_bersih"], 60)
 
     def test_supplier_debt_summary_orders_suppliers_by_outstanding_balance(self):
         suppliers = [

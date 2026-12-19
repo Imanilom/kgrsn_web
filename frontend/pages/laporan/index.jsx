@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Layout from "@/components/Layout";
 import { laporanApi, dapurApi } from "@/lib/api";
 import Link from "next/link";
@@ -77,6 +77,10 @@ export default function LaporanPage() {
   const now = new Date();
   const [startDate, setStartDate] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`);
   const [endDate, setEndDate] = useState(formatDateInput(now));
+  const [dapurs, setDapurs] = useState([]);
+  const [selectedDapurIds, setSelectedDapurIds] = useState([]);
+  const [groupBy, setGroupBy] = useState("gabungan");
+  const [customGroupText, setCustomGroupText] = useState("");
 
   // Data per-grup L/R (gabungan + terpisah)
   const [grups, setGrups] = useState([]);
@@ -89,18 +93,33 @@ export default function LaporanPage() {
   const [ringkasan, setRingkasan] = useState(null);
   const [loading, setLoading] = useState(false);
 
-  const load = async () => {
+  useEffect(() => {
+    dapurApi.list()
+      .then(result => setDapurs(result.data))
+      .catch(error => console.error("Gagal memuat daftar dapur", error));
+  }, []);
+
+  const load = useCallback(async () => {
     setLoading(true);
     try {
       const tahunForTrend = parseInt(startDate.split("-")[0]) || new Date().getFullYear();
+      const customGroups = customGroupText.split(";").map((group, index) => {
+        const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
+        return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
+      }).filter(Boolean);
+      const groupParams = {
+        dapur_ids: selectedDapurIds.join(","),
+        group_by: groupBy,
+        ...(groupBy === "kustom" ? { custom_groups: JSON.stringify(customGroups) } : {}),
+      };
       const [perGrupRes, belanjaPerGrupRes, belanjaRes, hp, rs] = await Promise.all([
-        laporanApi.labaRugiPerGrup(startDate, endDate),
+        laporanApi.labaRugi(startDate, endDate, undefined, undefined, false, groupParams),
         laporanApi.pembelianPerGrup(startDate, endDate),
         laporanApi.pembelanjaan(startDate, endDate),
         laporanApi.hutangPiutang(startDate, endDate),
-        laporanApi.ringkasan(tahunForTrend),
+        laporanApi.ringkasan(tahunForTrend, undefined, groupParams),
       ]);
-      const newGrups = perGrupRes.data.grups || [];
+      const newGrups = perGrupRes.data.groups || perGrupRes.data.grups || [];
       setGrups(newGrups);
       setGrupsBelanja(belanjaPerGrupRes.data.grups || []);
       setSelectedGrupIdx(idx => (idx >= newGrups.length ? 0 : idx));
@@ -109,13 +128,24 @@ export default function LaporanPage() {
       setRingkasan(rs.data);
     } catch (e) { console.error(e); }
     finally { setLoading(false); }
-  };
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText]);
 
-  useEffect(() => { load(); }, [startDate, endDate]);
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => active && load());
+    return () => { active = false; };
+  }, [load]);
 
   // Grup yang sedang ditampilkan (L/R dan Belanja mengikuti selectedGrupIdx yang sama)
   const labaRugi = grups[selectedGrupIdx] || null;
-  const belanjaGrup = grupsBelanja[selectedGrupIdx] || null;
+  const belanjaGrup = (
+    groupBy === "gabungan"
+      && selectedDapurIds.length === 0
+      && grupsBelanja.length === grups.length
+      && grupsBelanja[selectedGrupIdx]?.grup_label === labaRugi?.grup_label
+      ? grupsBelanja[selectedGrupIdx]
+      : null
+  ) || null;
 
   const netPos = hutangPiutang?.net_position;
 
@@ -131,11 +161,33 @@ export default function LaporanPage() {
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 800, margin: 0 }}>📈 Dashboard Laporan Keuangan</h1>
           <p style={{ color: "var(--color-muted)", margin: "4px 0 0", fontSize: 13 }}>
-            Pendapatan dari invoice terbayar, belanja dari BLJ aktual, dan saldo hutang supplier
+            Pendapatan invoice paid + unpaid non-cancelled, belanja aktual, dan sisa hutang supplier
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {/* Dropdown Grup Laporan */}
+          <select
+            multiple
+            aria-label="Pilih dapur laporan"
+            value={selectedDapurIds}
+            onChange={event => setSelectedDapurIds(Array.from(event.target.selectedOptions, option => option.value))}
+            style={{ minHeight: 40 }}
+          >
+            {dapurs.map(kitchen => <option key={kitchen.id} value={String(kitchen.id)}>{kitchen.nama}</option>)}
+          </select>
+          <select aria-label="Mode pengelompokan dapur" value={groupBy} onChange={event => setGroupBy(event.target.value)}>
+            <option value="dapur">Per dapur</option>
+            <option value="gabungan">Gabungan</option>
+            <option value="kustom">Kelompok kustom</option>
+          </select>
+          {groupBy === "kustom" && (
+            <input
+              aria-label="Kelompok dapur kustom"
+              placeholder="Contoh ID: 1,2;3"
+              value={customGroupText}
+              onChange={event => setCustomGroupText(event.target.value)}
+            />
+          )}
           {grups.length > 1 && (
             <select
               style={{
@@ -218,7 +270,7 @@ export default function LaporanPage() {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16, marginBottom: 24 }}>
             <KPICard icon="💰" label="Pendapatan" accent="#10b981" color="#059669"
               href="/invoice?status=paid"
-              value={formatRupiah(labaRugi.pendapatan?.invoice_terbayar)}
+              value={formatRupiah(labaRugi.pendapatan?.invoice_semua)}
               sub={`Invoice terbayar — klik untuk lihat`} />
             <KPICard icon="🛒" label="Belanja Aktual" accent="#ef4444" color="#dc2626"
               href="/belanja"
@@ -257,7 +309,7 @@ export default function LaporanPage() {
               </div>
               <div style={{ padding: "16px 20px" }}>
                 {[
-                  { label: "Pendapatan (Invoice Terbayar)", value: labaRugi.pendapatan?.invoice_terbayar, color: "#059669", sign: "+", indent: false, show: true },
+                  { label: "Pendapatan (Invoice paid + unpaid)", value: labaRugi.pendapatan?.invoice_semua, color: "#059669", sign: "+", indent: false, show: true },
                   { label: "HPP — Harga Pokok Pembelian", value: labaRugi.harga_pokok_pembelian?.total, color: "#dc2626", sign: "−", indent: false, show: true },
                   { label: "= LABA KOTOR (Bruto)", value: labaRugi.laba_kotor, color: "#3b82f6", bold: true, border: true, show: true },
                   { label: "Biaya Operasional", value: labaRugi.biaya_operasional?.total, color: "#b45309", sign: "−", indent: false, show: true },

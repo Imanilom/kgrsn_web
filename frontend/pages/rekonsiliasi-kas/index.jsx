@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { rekonsiliasiKasApi, supplierApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import WeekRangePicker from "@/components/WeekRangePicker";
@@ -24,6 +25,11 @@ export default function RekonsiliasiKasPage() {
   const [dailySummary, setDailySummary] = useState([]);
   const [unmatchedTransactions, setUnmatchedTransactions] = useState([]);
   const [unmatchedLoading, setUnmatchedLoading] = useState(true);
+  const [transferMonth, setTransferMonth] = useState(() => getLocalDateString().slice(0, 7));
+  const [pendingTransfers, setPendingTransfers] = useState([]);
+  const [pendingTransferTotal, setPendingTransferTotal] = useState(0);
+  const [pendingTransferCount, setPendingTransferCount] = useState(0);
+  const [pendingTransferLoading, setPendingTransferLoading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
@@ -153,7 +159,9 @@ export default function RekonsiliasiKasPage() {
     params.tanggal_mulai = period.start;
     params.tanggal_selesai = period.end;
 
-    setUnmatchedLoading(true);
+    Promise.resolve().then(() => {
+      if (active) setUnmatchedLoading(true);
+    });
     Promise.all([
       rekonsiliasiKasApi.list(params),
       rekonsiliasiKasApi.dailySummary({
@@ -203,6 +211,24 @@ export default function RekonsiliasiKasPage() {
 
     return () => { active = false; };
   }, [filter, period]);
+
+  useEffect(() => {
+    let active = true;
+    rekonsiliasiKasApi.transfersWithoutNote({ bulan: transferMonth })
+      .then(response => {
+        if (!active) return;
+        setPendingTransfers(response.data.items || []);
+        setPendingTransferTotal(Number(response.data.total) || 0);
+        setPendingTransferCount(Number(response.data.jumlah) || 0);
+      })
+      .catch(requestError => {
+        if (active) setError(requestError.response?.data?.detail || "Gagal memuat transfer yang belum menjadi nota.");
+      })
+      .finally(() => {
+        if (active) setPendingTransferLoading(false);
+      });
+    return () => { active = false; };
+  }, [transferMonth]);
 
   useEffect(() => {
     if (!showAliasManager) return undefined;
@@ -530,7 +556,10 @@ export default function RekonsiliasiKasPage() {
       );
       const transferRemaining = Math.max(Number(mutasi.jumlah) - alreadyAllocated, 0);
       const candidateRemaining = Number(
-        candidate.sisa_belum_dibayar ?? candidate.total ?? 0,
+        candidate.nominal_rekonsiliasi
+          ?? candidate.sisa_belum_dibayar
+          ?? candidate.total
+          ?? 0,
       );
       current[transactionId] = Math.min(candidateRemaining, transferRemaining);
       return { ...previous, [mutasi.id]: current };
@@ -552,7 +581,12 @@ export default function RekonsiliasiKasPage() {
       ...previous,
       [mutasi.id]: Object.fromEntries(candidates.map(candidate => [
         String(candidate.id),
-        Number(candidate.sisa_belum_dibayar).toFixed(2),
+        Number(
+          candidate.nominal_rekonsiliasi
+            ?? candidate.sisa_belum_dibayar
+            ?? candidate.total
+            ?? 0,
+        ).toFixed(2),
       ])),
     }));
   };
@@ -1025,6 +1059,96 @@ export default function RekonsiliasiKasPage() {
         </div>
       )}
 
+      <section className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <strong>Transfer belum jadi nota</strong>
+            <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
+              Debit supplier yang belum tertaut ke BLJ aktual: {pendingTransferCount} baris · {formatRupiah(pendingTransferTotal)}
+            </div>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+            Bulan
+            <input
+              type="month"
+              className="form-control"
+              value={transferMonth}
+              onChange={event => setTransferMonth(event.target.value)}
+            />
+          </label>
+        </div>
+        {pendingTransferLoading ? (
+          <div style={{ marginTop: 12, fontSize: 12, color: "var(--color-muted)" }}>Memuat transfer...</div>
+        ) : pendingTransfers.length === 0 ? (
+          <div style={{ marginTop: 12, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada transfer pembelian yang menunggu nota untuk bulan ini.</div>
+        ) : (
+          <div style={{ overflowX: "auto", marginTop: 12 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <thead>
+                <tr>
+                  <th style={{ textAlign: "left", padding: 8 }}>Tanggal / Mutasi</th>
+                  <th style={{ textAlign: "left", padding: 8 }}>Supplier / Deskripsi</th>
+                  <th style={{ textAlign: "right", padding: 8 }}>Nominal transfer</th>
+                  <th style={{ textAlign: "left", padding: 8 }}>Tindak lanjut</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pendingTransfers.map(transfer => {
+                  const poLinks = [
+                    ...transfer.po_links,
+                    ...transfer.transaksi_estimasi.map(estimate => ({
+                      po_id: estimate.po_id,
+                      nomor_po: `PO terkait ${estimate.nomor_transaksi}`,
+                    })),
+                  ].filter((po, index, rows) => rows.findIndex(item => item.po_id === po.po_id) === index);
+                  const hasPO = poLinks.length > 0;
+                  const createNoteHref = `/belanja/create?${new URLSearchParams({
+                    mutasi_id: String(transfer.id),
+                    tanggal_belanja: transfer.tanggal,
+                    supplier_id: transfer.supplier_id ? String(transfer.supplier_id) : "",
+                    jumlah_transfer: String(transfer.jumlah),
+                    bulan_sudah_dilaporkan: String(transfer.bulan_sudah_dilaporkan),
+                  }).toString()}`;
+                  return (
+                    <tr key={transfer.id} style={{ borderTop: "1px solid var(--color-border)" }}>
+                      <td style={{ padding: 8 }}>{formatDate(transfer.tanggal)}<br /><strong>Mutasi #{transfer.id}</strong></td>
+                      <td style={{ padding: 8 }}>
+                        {transfer.supplier_nama || "Supplier belum teridentifikasi"}
+                        <div style={{ color: "var(--color-muted)", marginTop: 3 }}>{transfer.deskripsi}</div>
+                      </td>
+                      <td style={{ padding: 8, textAlign: "right", fontWeight: 700 }}>{formatRupiah(transfer.jumlah)}</td>
+                      <td style={{ padding: 8 }}>
+                        {transfer.bulan_sudah_dilaporkan && (
+                          <div style={{ color: "#b91c1c", marginBottom: 6 }}>
+                            Peringatan: bulan ini sudah ditandai pernah dilaporkan/ditutup.
+                          </div>
+                        )}
+                        {hasPO ? (
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {poLinks.map(po => (
+                              <Link key={po.po_id} href={`/po/${po.po_id}#supplier-receipts`} className="btn btn-primary btn-sm">
+                                Catat nota · {po.nomor_po}
+                              </Link>
+                            ))}
+                          </div>
+                        ) : (
+                          <div>
+                            <Link href={createNoteHref} className="btn btn-primary btn-sm">Buat nota dari transfer</Link>
+                            <div style={{ color: "var(--color-muted)", marginTop: 5 }}>
+                              Nota wajib dialokasikan penuh ke qty PO. Jika PO belum ada, buat PO terlebih dahulu.
+                            </div>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       <details className="card" style={{ marginBottom: 16, padding: 14 }}>
         <summary style={{ cursor: "pointer", fontWeight: 700 }}>
           BLJ dengan sisa belum dibayar pada periode • {jumlahSisaBLJ} transaksi • {formatRupiah(nominalSisaBLJ)}
@@ -1133,7 +1257,12 @@ export default function RekonsiliasiKasPage() {
               .filter(item => selectedIds.includes(String(item.id)));
             const selectedCandidate = selectedCandidates[0];
             const selectedTotal = selectedCandidates.reduce(
-              (total, item) => total + Number(item.sisa_belum_dibayar ?? item.total ?? 0),
+              (total, item) => total + Number(
+                item.nominal_rekonsiliasi
+                  ?? item.sisa_belum_dibayar
+                  ?? item.total
+                  ?? 0,
+              ),
               0,
             );
             const matchedAllocationTotal = matchedTransactions.reduce(
@@ -1325,6 +1454,26 @@ export default function RekonsiliasiKasPage() {
                                   </div>
                                 </div>
                               )}
+                              {candidate.transaksi_ids?.length > 0 && candidate.items?.length > 0 && (
+                                <div style={{ marginTop: 6 }}>
+                                  <div style={{ fontSize: 12, color: "var(--color-muted)", marginBottom: 4 }}>
+                                    Kombinasi BLJ supplier yang sama:
+                                  </div>
+                                  {candidate.items.map(item => (
+                                    <div key={item.id} style={{ fontSize: 12, marginTop: 3 }}>
+                                      <strong>{item.nomor_transaksi}</strong> • {formatDate(item.tanggal_belanja)} • {item.supplier || "Tanpa supplier"} • {formatRupiah(item.total)}
+                                    </div>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    style={{ marginTop: 8 }}
+                                    onClick={() => handleApplyCombination(mutasi, candidate.transaksi_ids)}
+                                  >
+                                    Pilih kombinasi BLJ ini
+                                  </button>
+                                </div>
+                              )}
                               {candidate.peringatan?.map(warning => (
                                 <div key={warning} style={{ marginTop: 4, color: "#92400e", fontSize: 11 }}>{warning}</div>
                               ))}
@@ -1405,7 +1554,8 @@ export default function RekonsiliasiKasPage() {
                             />
                             <span>
                               <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(kandidat.total)}
-                              {kandidat.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(kandidat.sisa_belum_dibayar)}</>}
+                              {kandidat.sudah_lunas && <> • Sudah lunas; nominal rekonsiliasi {formatRupiah(kandidat.nominal_rekonsiliasi)}</>}
+                              {!kandidat.sudah_lunas && kandidat.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(kandidat.sisa_belum_dibayar)}</>}
                               {kandidat.alokasi_perlu_diperiksa && (
                                 <span style={{ display: "block", color: "#b91c1c", marginTop: 3 }}>
                                   Riwayat alokasi lama belum lengkap; sisa pembayaran perlu diperiksa.
@@ -1436,7 +1586,12 @@ export default function RekonsiliasiKasPage() {
                           </div>
                           {selectedCandidates.map(candidate => (
                             <label key={`allocation-${candidate.id}`} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, marginTop: 6 }}>
-                              <span>{candidate.nomor_transaksi} • Sisa {candidate.sisa_belum_dibayar == null ? "belum diketahui" : formatRupiah(candidate.sisa_belum_dibayar)}</span>
+                              <span>
+                                {candidate.nomor_transaksi} •
+                                {candidate.sudah_lunas
+                                  ? ` Sudah lunas; nominal rekonsiliasi ${formatRupiah(candidate.nominal_rekonsiliasi)}`
+                                  : ` Sisa ${candidate.sisa_belum_dibayar == null ? "belum diketahui" : formatRupiah(candidate.sisa_belum_dibayar)}`}
+                              </span>
                               <input
                                 aria-label={`Alokasi pembayaran ${candidate.nomor_transaksi}`}
                                 className="form-control"

@@ -2,16 +2,142 @@
 Laporan Keuangan router.
 Menyediakan berbagai laporan: pembelanjaan, margin, operasional, laba-rugi.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import extract, func, or_
 from typing import Optional
 from datetime import date
 from decimal import Decimal
+import json
 import models, auth
 from database import get_db
+from services.laporan_keuangan import (
+    apply_safe_debt_status_repairs,
+    build_reconciliation_report,
+    calculate_margin_groups,
+    calculate_margin_report,
+    calculate_profit_loss,
+    calculate_profit_loss_groups,
+    is_period_marked_reported,
+    mark_period_reported,
+    month_bounds,
+    resolve_report_groups,
+)
 
 router = APIRouter()
+
+
+@router.get("/periode/status")
+def status_laporan_periode(
+    bulan: str = Query(..., min_length=7, max_length=7),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.super_admin,
+        models.UserRole.finance,
+        models.UserRole.akuntan,
+        models.UserRole.operator,
+    )),
+):
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+    try:
+        month_bounds(bulan)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    entry = db.query(models.LaporanKeuanganAuditLog).filter(
+        models.LaporanKeuanganAuditLog.action == "period_marked_reported",
+        models.LaporanKeuanganAuditLog.entity_type == "period",
+        models.LaporanKeuanganAuditLog.entity_id == int(bulan.replace("-", "")),
+    ).order_by(models.LaporanKeuanganAuditLog.id.desc()).first()
+    return {
+        "bulan": bulan,
+        "dilaporkan": entry is not None,
+        "dilaporkan_pada": entry.created_at.isoformat() if entry and entry.created_at else None,
+        "dilaporkan_oleh": entry.actor.nama if entry and entry.actor else None,
+    }
+
+
+@router.post("/periode/tandai-dilaporkan")
+def tandai_laporan_periode(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.super_admin,
+        models.UserRole.finance,
+    )),
+):
+    bulan = payload.get("bulan")
+    try:
+        changed = mark_period_reported(db, bulan, current_user.id)
+        db.commit()
+    except (TypeError, ValueError) as error:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {
+        "bulan": bulan,
+        "dilaporkan": True,
+        "baru_ditandai": changed,
+    }
+
+
+@router.get("/rekonsiliasi-total")
+def rekonsiliasi_total(
+    bulan: str = Query(..., min_length=7, max_length=7),
+    dapur_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.super_admin,
+        models.UserRole.finance,
+        models.UserRole.akuntan,
+        models.UserRole.operator,
+    )),
+):
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if dapur_id is not None and dapur_id != current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akses hanya untuk dapur akun Anda")
+        dapur_id = current_user.dapur_id
+    try:
+        month_bounds(bulan)
+        return build_reconciliation_report(db, bulan, dapur_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rekonsiliasi-total/perbaiki-aman")
+def perbaiki_rekonsiliasi_total(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.super_admin,
+        models.UserRole.finance,
+    )),
+):
+    bulan = payload.get("bulan")
+    dapur_id = payload.get("dapur_id")
+    try:
+        month_bounds(bulan)
+        if dapur_id is not None:
+            dapur_id = int(dapur_id)
+            if not db.query(models.Dapur.id).filter(models.Dapur.id == dapur_id).first():
+                raise ValueError("Dapur tidak ditemukan")
+        changed = apply_safe_debt_status_repairs(
+            db,
+            actor_id=current_user.id,
+            month=bulan,
+            dapur_id=dapur_id,
+        )
+        db.commit()
+        return {"updated": len(changed), "changes": changed}
+    except (TypeError, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 BULAN_NAMA = [
     "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -292,84 +418,47 @@ def laporan_margin(
     start_date: date,
     end_date: date,
     dapur_id: Optional[int] = None,
+    dapur_ids: Optional[str] = None,
+    group_by: Optional[str] = None,
+    custom_groups: Optional[str] = None,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance,
+        models.UserRole.akuntan, models.UserRole.operator,
     )),
 ):
     """Laporan margin keuntungan berdasarkan nilai yang tersimpan di InvoiceDetail."""
-    tgl_mulai = start_date
-    tgl_selesai = end_date
-
-    po_query = db.query(models.PurchaseOrder.id).filter(
-        models.PurchaseOrder.tanggal_po >= tgl_mulai,
-        models.PurchaseOrder.tanggal_po <= tgl_selesai,
-        models.PurchaseOrder.status != models.POStatus.cancelled,
-    )
-    if dapur_id:
-        po_query = po_query.filter(models.PurchaseOrder.dapur_id == dapur_id)
-        
-    po_ids = [row[0] for row in po_query.all()]
-    invoices = db.query(models.Invoice).options(
-        joinedload(models.Invoice.details)
-    ).filter(
-        models.Invoice.po_id.in_(po_ids),
-        models.Invoice.is_draft == False,
-        models.Invoice.status != models.InvoiceStatus.cancelled,
-    ).all()
-
-    if not po_ids or not invoices:
-        return {
-            "periode": f"{tgl_mulai.strftime('%d %b %Y')} - {tgl_selesai.strftime('%d %b %Y')}",
-            "total_margin": 0,
-            "total_pendapatan": 0,
-            "total_harga_beli": 0,
-            "margin_persen": 0,
-            "per_item": [],
-        }
-
-    item_agg = {}
-    for invoice in invoices:
-        for detail in invoice.details:
-            nama = (detail.nama_item or "").strip() or "Tanpa Nama"
-            qty = Decimal(str(detail.qty or 0))
-            total_beli = qty * Decimal(str(detail.harga_beli or 0))
-            total_jual = Decimal(str(detail.subtotal or 0))
-
-            if nama not in item_agg:
-                item_agg[nama] = {"nama_item": nama, "qty_total": Decimal(0), "total_harga_beli": Decimal(0), "total_harga_jual": Decimal(0)}
-            item_agg[nama]["qty_total"] += qty
-            item_agg[nama]["total_harga_beli"] += total_beli
-            item_agg[nama]["total_harga_jual"] += total_jual
-
-    per_item = []
-    for v in item_agg.values():
-        beli = float(v["total_harga_beli"])
-        jual = float(v["total_harga_jual"])
-        margin = jual - beli
-        per_item.append({
-            "nama_item": v["nama_item"],
-            "qty_total": float(v["qty_total"]),
-            "total_harga_beli": beli,
-            "total_harga_jual": jual,
-            "total_margin": margin,
-            "margin_persen": round((margin / beli * 100) if beli > 0 else 0, 2),
-        })
-
-    per_item.sort(key=lambda x: x["total_margin"], reverse=True)
-
-    total_beli = sum(x["total_harga_beli"] for x in per_item)
-    total_jual = sum(x["total_harga_jual"] for x in per_item)
-    total_margin = sum(x["total_margin"] for x in per_item)
-
-    return {
-        "periode": f"{tgl_mulai.strftime('%d %b %Y')} - {tgl_selesai.strftime('%d %b %Y')}",
-        "total_pendapatan": total_jual,
-        "total_harga_beli": total_beli,
-        "total_margin": total_margin,
-        "margin_persen": round((total_margin / total_beli * 100) if total_beli > 0 else 0, 2),
-        "per_item": per_item,
-    }
+    selected_ids = []
+    if dapur_ids:
+        try:
+            selected_ids = list(dict.fromkeys(int(item) for item in dapur_ids.split(",") if item.strip()))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="dapur_ids harus berupa daftar ID dipisahkan koma.") from None
+    elif dapur_id is not None:
+        selected_ids = [dapur_id]
+    grouped_request = bool(group_by or dapur_ids)
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_ids and selected_ids != [current_user.dapur_id]:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_ids = [current_user.dapur_id]
+        grouped_request = True
+    try:
+        if grouped_request:
+            return calculate_margin_groups(
+                db,
+                start_date,
+                end_date,
+                dapur_ids=selected_ids,
+                group_by=group_by or "gabungan",
+                custom_groups=json.loads(custom_groups) if custom_groups else None,
+            )
+        return calculate_margin_report(
+            db, start_date, end_date, dapur_ids=selected_ids
+        )
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 
@@ -531,165 +620,21 @@ def _hitung_laba_rugi(
     overhead_mode: str = "aktual", # "aktual" | "persen"
     overhead_persen_val: float = 0.0,
     dapur_id_single: int = None,  # untuk filter satu dapur (backward-compat)
+    include_draft: bool = False,
 ):
-    """
-    Helper bersama untuk menghitung Laporan Laba Rugi.
-
-    Args:
-        dapur_ids: Jika diisi, filter invoice hanya untuk dapur-dapur tersebut.
-        overhead_mode: "aktual" = pakai OperasionalCost, "persen" = X% × laba_kotor.
-        overhead_persen_val: Nilai persen (4.0 → 4%).
-        dapur_id_single: Backward compat — filter satu dapur (deprecated, pakai dapur_ids).
-    """
-    # Resolve filter dapur
-    filter_dapur_ids = None
-    if dapur_ids:
-        filter_dapur_ids = dapur_ids
-    elif dapur_id_single:
-        filter_dapur_ids = [dapur_id_single]
-
-    def _apply_dapur(q, model_col):
-        if filter_dapur_ids:
-            return q.filter(model_col.in_(filter_dapur_ids))
-        return q
-
-    def _apply_jenis_invoice(q):
-        if jenis_invoice is not None:
-            return q.join(
-                models.PurchaseOrder,
-                models.Invoice.po_id == models.PurchaseOrder.id,
-            ).filter(models.PurchaseOrder.jenis_po == jenis_invoice)
-        return q
-
-    # ── Pendapatan: Invoice paid ──────────────────────────────────────────────
-    pendapatan_q = _apply_jenis_invoice(_apply_dapur(
-        db.query(func.sum(models.Invoice.total)).filter(
-            models.Invoice.tanggal_invoice >= tgl_mulai,
-            models.Invoice.tanggal_invoice <= tgl_selesai,
-            models.Invoice.status == models.InvoiceStatus.paid,
-            models.Invoice.is_draft == False,
-        ),
-        models.Invoice.dapur_id,
-    ))
-    pendapatan = float(pendapatan_q.scalar() or 0)
-
-    # Pendapatan semua (termasuk unpaid, kecuali cancelled) untuk referensi
-    pendapatan_semua_q = _apply_jenis_invoice(_apply_dapur(
-        db.query(func.sum(models.Invoice.total)).filter(
-            models.Invoice.tanggal_invoice >= tgl_mulai,
-            models.Invoice.tanggal_invoice <= tgl_selesai,
-            models.Invoice.status != models.InvoiceStatus.cancelled,
-            models.Invoice.is_draft == False,
-        ),
-        models.Invoice.dapur_id,
-    ))
-    pendapatan_semua = float(pendapatan_semua_q.scalar() or 0)
-
-    # ── HPP ───────────────────────────────────────────────────────────────────
-    hpp_base = db.query(
-        func.sum(
-            func.coalesce(
-                models.InvoiceDetail.qty_realisasi,
-                models.InvoiceDetail.qty,
-            ) * models.InvoiceDetail.harga_beli
-        )
-    ).join(
-        models.Invoice, models.Invoice.id == models.InvoiceDetail.invoice_id
-    ).filter(
-        models.Invoice.tanggal_invoice >= tgl_mulai,
-        models.Invoice.tanggal_invoice <= tgl_selesai,
-        models.Invoice.status == models.InvoiceStatus.paid,
-        models.Invoice.is_draft == False,
+    filter_dapur_ids = dapur_ids or (
+        [dapur_id_single] if dapur_id_single else None
     )
-    if filter_dapur_ids:
-        hpp_base = hpp_base.filter(models.Invoice.dapur_id.in_(filter_dapur_ids))
-    hpp_base = _apply_jenis_invoice(hpp_base)
-    hpp = float(hpp_base.scalar() or 0)
-
-    # ── Saldo Tertahan ────────────────────────────────────────────────────────
-    saldo_q = _apply_jenis_invoice(_apply_dapur(
-        db.query(func.sum(models.Invoice.total)).filter(
-            models.Invoice.tanggal_invoice >= tgl_mulai,
-            models.Invoice.tanggal_invoice <= tgl_selesai,
-            models.Invoice.status == models.InvoiceStatus.unpaid,
-            models.Invoice.is_draft == False,
-        ),
-        models.Invoice.dapur_id,
-    ))
-    saldo_tertahan = float(saldo_q.scalar() or 0)
-
-    # ── Laba Kotor ────────────────────────────────────────────────────────────
-    laba_kotor = pendapatan - hpp
-
-    # ── Overhead & Laba Bersih ────────────────────────────────────────────────
-    overhead_per_kategori = {}
-    if overhead_mode == "persen":
-        # Dapur terpisah: operasional nol, laba bersih 1/3 dari laba kotor
-        operasional = 0.0
-        catatan_overhead = "Biaya operasional untuk dapur terpisah diset 0"
-        
-        margin_kotor_persen_temp = (laba_kotor / pendapatan * 100) if pendapatan > 0 else 0
-        if margin_kotor_persen_temp <= 12:
-            laba_bersih = round(pendapatan * 0.04, 2)
-        else:
-            laba_bersih = round(laba_kotor / 3, 2)
-            
-        sisa_margin_pusat = laba_kotor - laba_bersih
-    else:
-        # Overhead = biaya operasional aktual (tidak difilter per dapur)
-        overhead_costs = db.query(models.OperasionalCost).filter(
-            models.OperasionalCost.tanggal >= tgl_mulai,
-            models.OperasionalCost.tanggal <= tgl_selesai,
-        ).all()
-        for c in overhead_costs:
-            kat = c.kategori.value
-            overhead_per_kategori[kat] = overhead_per_kategori.get(kat, 0) + float(c.jumlah)
-        operasional = sum(overhead_per_kategori.values())
-        catatan_overhead = "Gaji, utilitas, transport, dll (OperasionalCost aktual)"
-        laba_bersih = laba_kotor - operasional
-        sisa_margin_pusat = 0.0
-
-    margin_kotor = round((laba_kotor / pendapatan * 100) if pendapatan > 0 else 0, 2)
-    margin_bersih = round((laba_bersih / pendapatan * 100) if pendapatan > 0 else 0, 2)
-
-    return {
-        "periode": f"{tgl_mulai.strftime('%d %b %Y')} - {tgl_selesai.strftime('%d %b %Y')}",
-        "start_date": tgl_mulai.isoformat(),
-        "end_date": tgl_selesai.isoformat(),
-        "jenis_invoice": jenis_invoice.value if jenis_invoice is not None else None,
-        "overhead_mode": overhead_mode,
-        "overhead_persen": overhead_persen_val if overhead_mode == "persen" else None,
-        "pendapatan": {
-            "invoice_terbayar": pendapatan,
-            "invoice_semua": pendapatan_semua,
-            "catatan": "Pendapatan dari invoice dengan status PAID",
-        },
-        "harga_pokok_pembelian": {
-            "total": hpp,
-            "total_belanja": hpp,
-            "total_po": hpp,
-            "sumber": "InvoiceDetail",
-            "catatan": "Qty realisasi (fallback ke Qty invoice) x harga beli dari invoice berstatus PAID",
-        },
-        "biaya_operasional": {
-            "total": operasional,
-            "per_kategori": overhead_per_kategori,
-            "catatan": catatan_overhead,
-        },
-        "saldo_tertahan": {
-            "total": saldo_tertahan,
-            "catatan": "Invoice unpaid — barang sudah dikirim tapi belum dibayar dapur",
-        },
-        "hutang_yang_harus_dibayar": {
-            "total": saldo_tertahan,
-            "catatan": "Representasi dari saldo tertahan/unpaid yang belum dibayar",
-        },
-        "sisa_margin_pusat": sisa_margin_pusat,
-        "laba_kotor": laba_kotor,
-        "laba_bersih": laba_bersih,
-        "margin_kotor_persen": margin_kotor,
-        "margin_bersih_persen": margin_bersih,
-    }
+    return calculate_profit_loss(
+        db,
+        tgl_mulai,
+        tgl_selesai,
+        dapur_ids=filter_dapur_ids,
+        jenis_invoice=jenis_invoice,
+        include_draft=include_draft,
+        overhead_mode=overhead_mode,
+        overhead_persen=overhead_persen_val,
+    )
 
 
 @router.get("/laba-rugi")
@@ -697,10 +642,18 @@ def laporan_laba_rugi(
     start_date: date,
     end_date: date,
     dapur_id: Optional[int] = None,
+    dapur_ids: Optional[str] = None,
+    group_by: Optional[str] = None,
+    custom_groups: Optional[str] = None,
     jenis_invoice: Optional[models.JenisPO] = None,
+    include_draft: bool = False,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin,
+        models.UserRole.super_admin,
+        models.UserRole.finance,
+        models.UserRole.akuntan,
+        models.UserRole.operator,
     )),
 ):
     """
@@ -712,6 +665,37 @@ def laporan_laba_rugi(
     """
     tgl_mulai = start_date
     tgl_selesai = end_date
+    selected_ids = []
+    if dapur_ids:
+        try:
+            selected_ids = list(dict.fromkeys(int(item) for item in dapur_ids.split(",") if item.strip()))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="dapur_ids harus berupa daftar ID dipisahkan koma.") from None
+    elif dapur_id is not None:
+        selected_ids = [dapur_id]
+    grouped_request = bool(group_by or dapur_ids)
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_ids and selected_ids != [current_user.dapur_id]:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_ids = [current_user.dapur_id]
+        grouped_request = True
+    if grouped_request:
+        try:
+            parsed_custom_groups = json.loads(custom_groups) if custom_groups else None
+            return calculate_profit_loss_groups(
+                db,
+                tgl_mulai,
+                tgl_selesai,
+                dapur_ids=selected_ids,
+                group_by=group_by or "gabungan",
+                custom_groups=parsed_custom_groups,
+                jenis_invoice=jenis_invoice,
+                include_draft=include_draft,
+            )
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     if dapur_id:
         # Cek konfigurasi dapur
@@ -732,6 +716,7 @@ def laporan_laba_rugi(
             jenis_invoice=jenis_invoice,
             overhead_mode=mode,
             overhead_persen_val=pct,
+            include_draft=include_draft,
         )
         hasil["dapur"] = {"id": dapur.id, "nama": dapur.nama, "kode": dapur.kode,
                           "laporan_terpisah": dapur.laporan_terpisah,
@@ -741,6 +726,7 @@ def laporan_laba_rugi(
             db, tgl_mulai, tgl_selesai,
             jenis_invoice=jenis_invoice,
             overhead_mode="aktual",
+            include_draft=include_draft,
         )
         hasil["dapur"] = None
 
@@ -751,6 +737,7 @@ def laporan_laba_rugi(
 def laporan_laba_rugi_per_grup(
     start_date: date,
     end_date: date,
+    include_draft: bool = False,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_roles(
         models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
@@ -781,6 +768,7 @@ def laporan_laba_rugi_per_grup(
             db, tgl_mulai, tgl_selesai,
             dapur_ids=ids_gabungan,
             overhead_mode="aktual",
+            include_draft=include_draft,
         )
         lap_gabungan["grup_label"] = "Gabungan"
         lap_gabungan["grup_type"] = "gabungan"
@@ -796,6 +784,7 @@ def laporan_laba_rugi_per_grup(
             dapur_ids=[dapur.id],
             overhead_mode=mode,
             overhead_persen_val=pct,
+            include_draft=include_draft,
         )
         lap["grup_label"] = dapur.nama
         lap["grup_type"] = "terpisah"
@@ -816,71 +805,109 @@ def laporan_laba_rugi_per_grup(
 def laporan_ringkasan(
     tahun: int,
     dapur_id: Optional[int] = None,
+    dapur_ids: Optional[str] = None,
+    group_by: Optional[str] = None,
+    custom_groups: Optional[str] = None,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_roles(
-        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance
+    current_user: models.User = Depends(auth.require_roles(
+        models.UserRole.admin, models.UserRole.super_admin, models.UserRole.finance,
+        models.UserRole.akuntan, models.UserRole.operator,
     )),
 ):
     """Ringkasan laporan keuangan per bulan dalam satu tahun."""
+    selected_ids = []
+    if dapur_ids:
+        try:
+            selected_ids = list(dict.fromkeys(int(item) for item in dapur_ids.split(",") if item.strip()))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="dapur_ids harus berupa daftar ID dipisahkan koma.") from None
+    elif dapur_id is not None:
+        selected_ids = [dapur_id]
+    grouped_request = bool(group_by or dapur_ids)
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_ids and selected_ids != [current_user.dapur_id]:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_ids = [current_user.dapur_id]
+        grouped_request = True
+
+    try:
+        parsed_custom_groups = json.loads(custom_groups) if custom_groups else None
+        if grouped_request:
+            resolved_groups = resolve_report_groups(
+                db, selected_ids, group_by or "gabungan", parsed_custom_groups
+            )
+        else:
+            resolved_groups = []
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
     hasil = []
+    groups_by_label = {
+        group["label"]: {
+            "grup_label": group["label"],
+            "dapur_ids": group["dapur_ids"],
+            "per_bulan": [],
+        }
+        for group in resolved_groups
+    }
     for bulan in range(1, 13):
         from calendar import monthrange
         _, last_day = monthrange(tahun, bulan)
         tgl_mulai = date(tahun, bulan, 1)
         tgl_selesai = date(tahun, bulan, last_day)
-
-        pendapatan_q = db.query(func.sum(models.Invoice.total)).filter(
-            models.Invoice.tanggal_invoice >= tgl_mulai,
-            models.Invoice.tanggal_invoice <= tgl_selesai,
-            models.Invoice.status == models.InvoiceStatus.paid,
-            models.Invoice.is_draft == False,
-        )
-        if dapur_id:
-            pendapatan_q = pendapatan_q.filter(models.Invoice.dapur_id == dapur_id)
-        pendapatan = float(pendapatan_q.scalar() or 0)
-        
-        hpp_q = db.query(
-            func.sum(
-                func.coalesce(
-                    models.InvoiceDetail.qty_realisasi,
-                    models.InvoiceDetail.qty,
-                ) * models.InvoiceDetail.harga_beli
+        if grouped_request:
+            report = calculate_profit_loss_groups(
+                db,
+                tgl_mulai,
+                tgl_selesai,
+                dapur_ids=selected_ids,
+                group_by=group_by or "gabungan",
+                custom_groups=parsed_custom_groups,
             )
-        ).join(
-            models.Invoice, models.Invoice.id == models.InvoiceDetail.invoice_id
-        ).filter(
-            models.Invoice.tanggal_invoice >= tgl_mulai,
-            models.Invoice.tanggal_invoice <= tgl_selesai,
-            models.Invoice.status == models.InvoiceStatus.paid,
-            models.Invoice.is_draft == False,
-        )
-        if dapur_id:
-            hpp_q = hpp_q.filter(models.Invoice.dapur_id == dapur_id)
-        hpp = float(hpp_q.scalar() or 0)
-        
-        if dapur_id:
-            operasional = float(0)
+            total_row = {
+                "bulan": bulan,
+                "nama_bulan": BULAN_NAMA[bulan],
+                "pendapatan": report["totals"]["pendapatan"],
+                "hpp": report["totals"]["modal"],
+                "operasional": report["totals"]["biaya_operasional"],
+                "laba_kotor": report["totals"]["laba_kotor"],
+                "laba_bersih": report["totals"]["laba_bersih"],
+                "operasional_global_tidak_dialokasikan": report["unallocated_operational_cost"],
+            }
+            for group_report in report["groups"]:
+                groups_by_label[group_report["grup_label"]]["per_bulan"].append({
+                    "bulan": bulan,
+                    "nama_bulan": BULAN_NAMA[bulan],
+                    "pendapatan": group_report["pendapatan"]["invoice_semua"],
+                    "hpp": group_report["harga_pokok_pembelian"]["total"],
+                    "operasional": group_report["biaya_operasional"]["total"],
+                    "laba_kotor": group_report["laba_kotor"],
+                    "laba_bersih": group_report["laba_bersih"],
+                })
         else:
-            operasional = float(
-                db.query(func.sum(models.OperasionalCost.jumlah)).filter(
-                    models.OperasionalCost.periode_bulan == bulan,
-                    models.OperasionalCost.periode_tahun == tahun,
-                ).scalar() or 0
+            kitchen = db.get(models.Dapur, selected_ids[0]) if selected_ids else None
+            report = calculate_profit_loss(
+                db,
+                tgl_mulai,
+                tgl_selesai,
+                dapur_ids=selected_ids or None,
+                overhead_mode="persen" if kitchen and kitchen.laporan_terpisah and kitchen.overhead_persen is not None else "aktual",
+                overhead_persen=kitchen.overhead_persen if kitchen and kitchen.laporan_terpisah else 0,
             )
-        laba_kotor = pendapatan - hpp
-        laba_bersih = laba_kotor - operasional
+            total_row = {
+                "bulan": bulan,
+                "nama_bulan": BULAN_NAMA[bulan],
+                "pendapatan": report["pendapatan"]["invoice_semua"],
+                "hpp": report["harga_pokok_pembelian"]["total"],
+                "operasional": report["biaya_operasional"]["total"],
+                "laba_kotor": report["laba_kotor"],
+                "laba_bersih": report["laba_bersih"],
+            }
+        hasil.append(total_row)
 
-        hasil.append({
-            "bulan": bulan,
-            "nama_bulan": BULAN_NAMA[bulan],
-            "pendapatan": pendapatan,
-            "hpp": hpp,
-            "operasional": operasional,
-            "laba_kotor": laba_kotor,
-            "laba_bersih": laba_bersih,
-        })
-
-    return {
+    response = {
         "tahun": tahun,
         "per_bulan": hasil,
         "total_tahun": {
@@ -891,6 +918,15 @@ def laporan_ringkasan(
             "laba_bersih": sum(x["laba_bersih"] for x in hasil),
         },
     }
+    if grouped_request:
+        response.update({
+            "group_by": group_by or "gabungan",
+            "groups": list(groups_by_label.values()),
+            "definisi_biaya_global": (
+                "OperasionalCost tidak memiliki dapur_id; dialokasikan sebagai biaya bersama satu kali."
+            ),
+        })
+    return response
 
 @router.get("/akuntan/rab-mingguan")
 def laporan_rab_mingguan_akuntan(

@@ -1,14 +1,13 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { dashboardApi } from "@/lib/api";
+import { dashboardApi, dapurApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import { useCurrentUser } from "@/lib/useCurrentUser";
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, PieChart, Pie, Cell, Legend,
+  LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
+  ResponsiveContainer, Legend,
 } from "recharts";
 
-const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#3b82f6", "#8b5cf6"];
 const receiptRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan", "operator", "auditor"];
 const receiptManagementRoles = ["super_admin", "admin", "admin_koperasi", "finance", "akuntan"];
 
@@ -16,9 +15,15 @@ export default function Dashboard() {
   const user = useCurrentUser();
   const userRole = user?.role;
   const userDapurId = user?.dapur_id;
-  const [summary, setSummary] = useState(null);
-  const [trend, setTrend] = useState([]);
-  const [perDapur, setPerDapur] = useState([]);
+  const now = new Date();
+  const [startDate, setStartDate] = useState(`${now.getFullYear()}-01-01`);
+  const [endDate, setEndDate] = useState(now.toISOString().slice(0, 10));
+  const [selectedDapurIds, setSelectedDapurIds] = useState([]);
+  const [groupBy, setGroupBy] = useState("gabungan");
+  const [customGroupText, setCustomGroupText] = useState("");
+  const [dapurs, setDapurs] = useState([]);
+  const [financialData, setFinancialData] = useState(null);
+  const [financialError, setFinancialError] = useState("");
   const [pendingReceipts, setPendingReceipts] = useState([]);
   const [pendingReceiptError, setPendingReceiptError] = useState("");
   const [pendingReceiptsLoaded, setPendingReceiptsLoaded] = useState(false);
@@ -27,16 +32,44 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    Promise.all([
-      dashboardApi.summary(),
-      dashboardApi.monthlyTrend(),
-      dashboardApi.poPerDapur(),
-    ]).then(([s, t, d]) => {
-      setSummary(s.data);
-      setTrend(t.data);
-      setPerDapur(d.data);
-    }).catch(console.error)
-      .finally(() => setLoading(false));
+    let active = true;
+    dapurApi.list()
+      .then(result => { if (active) setDapurs(result.data); })
+      .catch(error => { if (active) setFinancialError(error.response?.data?.detail || "Gagal memuat daftar dapur."); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (userRole && ["akuntan", "operator"].includes(userRole) && userDapurId) {
+      Promise.resolve().then(() => setSelectedDapurIds([String(userDapurId)]));
+    }
+  }, [userRole, userDapurId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const customGroups = customGroupText.split(";").map((group, index) => {
+      const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
+      return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
+    }).filter(Boolean);
+    dashboardApi.financialSummary({
+      start_date: startDate,
+      end_date: endDate,
+      dapur_ids: selectedDapurIds.join(","),
+      group_by: groupBy,
+      ...(groupBy === "kustom" ? { custom_groups: JSON.stringify(customGroups) } : {}),
+    }, { signal: controller.signal })
+      .then(result => { if (active) { setFinancialData(result.data); setFinancialError(""); } })
+      .catch(error => {
+        if (active && error.name !== "CanceledError" && error.code !== "ERR_CANCELED") {
+          setFinancialError(error.response?.data?.detail || "Gagal memuat ringkasan keuangan.");
+        }
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; controller.abort(); };
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText]);
+
+  useEffect(() => {
     if (!userRole || !receiptRoles.includes(userRole)) return;
     dashboardApi.pendingReceipts()
       .then(result => {
@@ -49,7 +82,7 @@ export default function Dashboard() {
       });
   }, [userRole, userDapurId]);
 
-  if (loading) return (
+  if (loading && !financialData) return (
     <div className="loading-overlay">
       <div style={{ textAlign: "center" }}>
         <div className="spinner" style={{ width: 40, height: 40, borderWidth: 4 }}></div>
@@ -58,13 +91,15 @@ export default function Dashboard() {
     </div>
   );
 
-  const stats = summary ? [
-    { label: "Total PO", value: summary.total_po, icon: "📋", color: "primary" },
-    { label: "PO Menunggu Approval", value: summary.po_draft, icon: "⏳", color: "warning" },
-    { label: "Invoice Belum Lunas", value: summary.invoice_unpaid, icon: "💸", color: "danger" },
-    { label: "Total Nilai Invoice", value: formatRupiah(summary.total_invoice_value), icon: "💰", color: "success" },
-    { label: "Total Nilai PO (Beli)", value: formatRupiah(summary.total_po_value), icon: "📦", color: "info" },
-    { label: "Jumlah Dapur Aktif", value: summary.total_dapur, icon: "🍳", color: "primary" },
+  const kpi = financialData?.kpi;
+  const stats = kpi ? [
+    { label: "Pendapatan", value: formatRupiah(kpi.pendapatan), source: "Invoice paid + unpaid non-cancelled", icon: "💰" },
+    { label: "Modal", value: formatRupiah(kpi.modal), source: "Invoice bahan baku · qty × harga beli", icon: "🛒" },
+    { label: "Laba kotor", value: formatRupiah(kpi.laba_kotor), source: "Pendapatan − modal", icon: "📈" },
+    { label: "Hutang berjalan", value: formatRupiah(kpi.hutang_berjalan), source: "Sisa hutang supplier saat ini", icon: "🧾" },
+    { label: "Nota tertunda", value: `${kpi.nota_tertunda.jumlah} · ${formatRupiah(kpi.nota_tertunda.total)}`, source: "Estimasi PO belum dikonfirmasi", icon: "⏳" },
+    { label: "Transfer belum jadi nota", value: `${kpi.transfer_belum_jadi_nota.jumlah} · ${formatRupiah(kpi.transfer_belum_jadi_nota.total)}`, source: "Debit pembelian tanpa BLJ aktual", icon: "🏦" },
+    { label: "Selisih invoice vs belanja", value: formatRupiah(kpi.selisih_belanja_invoice), source: "Modal invoice − BLJ aktual", icon: "⚖️" },
   ] : [];
   const pendingReceiptRows = pendingReceipts.flatMap(po =>
     (po.suppliers || []).map(supplier => ({ ...supplier, ...po, key: `${po.po_id}-${supplier.supplier_id}` }))
@@ -87,19 +122,49 @@ export default function Dashboard() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Dashboard</h1>
-          <p className="page-subtitle">Ringkasan aktivitas Purchase Order</p>
+          <h1 className="page-title">Dashboard Keuangan</h1>
+          <p className="page-subtitle">Angka memakai definisi laporan keuangan yang sama</p>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <select
+            multiple
+            aria-label="Filter dapur dashboard"
+            value={selectedDapurIds}
+            disabled={["akuntan", "operator"].includes(userRole)}
+            onChange={event => setSelectedDapurIds(Array.from(event.target.selectedOptions, option => option.value))}
+            style={{ minHeight: 40 }}
+          >
+            {dapurs.map(kitchen => <option key={kitchen.id} value={String(kitchen.id)}>{kitchen.nama}</option>)}
+          </select>
+          <select aria-label="Mode pengelompokan dashboard" value={groupBy} onChange={event => setGroupBy(event.target.value)}>
+            <option value="dapur">Per dapur</option>
+            <option value="gabungan">Gabungan</option>
+            <option value="kustom">Kelompok kustom</option>
+          </select>
+          {groupBy === "kustom" && (
+            <input
+              aria-label="Kelompok dapur dashboard"
+              placeholder="Contoh ID: 1,2;3"
+              value={customGroupText}
+              onChange={event => setCustomGroupText(event.target.value)}
+            />
+          )}
+          <input type="date" value={startDate} onChange={event => setStartDate(event.target.value)} />
+          <input type="date" value={endDate} onChange={event => setEndDate(event.target.value)} />
         </div>
       </div>
 
+      {financialError && <div className="alert alert-error" style={{ marginBottom: 16 }}>{financialError}</div>}
       {/* Stat Cards */}
       <div className="stat-grid">
         {stats.map((s, i) => (
           <div key={i} className="stat-card">
-            <div className={`stat-icon ${s.color}`}>{s.icon}</div>
+            <div className="stat-icon primary">{s.icon}</div>
             <div>
               <div className="stat-value">{s.value}</div>
               <div className="stat-label">{s.label}</div>
+              <div style={{ fontSize: 10, color: "var(--color-muted)", marginTop: 4 }}>{s.source}</div>
+              <div style={{ fontSize: 9, color: "var(--color-muted)" }}>Diperbarui {financialData?.generated_at}</div>
             </div>
           </div>
         ))}
@@ -215,90 +280,46 @@ export default function Dashboard() {
       )}
 
       {/* Charts */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 24 }}>
-        {/* Monthly Trend */}
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title">📈 Trend PO per Bulan</div>
-          </div>
-          <ResponsiveContainer width="100%" height={240}>
-            <BarChart data={trend} margin={{ top: 5, right: 5, left: 5, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-              <XAxis dataKey="bulan" tick={{ fontSize: 11 }} />
-              <YAxis tick={{ fontSize: 11 }} />
-              <Tooltip
-                formatter={(val, name) => [
-                  name === "total_nilai" ? formatRupiah(val) : val,
-                  name === "total_nilai" ? "Nilai" : "Jumlah PO"
-                ]}
-              />
-              <Bar dataKey="total_po" fill="#6366f1" radius={[4, 4, 0, 0]} name="total_po" />
-            </BarChart>
-          </ResponsiveContainer>
+      <div className="card" style={{ marginBottom: 24 }}>
+        <div className="card-header">
+          <div className="card-title">📈 Tren bulanan pendapatan, modal, dan laba kotor</div>
+          <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Sumber: laporan keuangan · diperbarui {financialData?.generated_at}</div>
         </div>
-
-        {/* PO per Dapur */}
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title">🍳 PO per Dapur</div>
-          </div>
-          {perDapur.length > 0 ? (
-            <ResponsiveContainer width="100%" height={240}>
-              <PieChart>
-                <Pie
-                  data={perDapur}
-                  dataKey="total_po"
-                  nameKey="nama"
-                  cx="50%" cy="50%"
-                  innerRadius={60}
-                  outerRadius={90}
-                  paddingAngle={3}
-                >
-                  {perDapur.map((_, i) => (
-                    <Cell key={i} fill={COLORS[i % COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip formatter={(val) => [`${val} PO`, "Jumlah"]} />
-                <Legend iconType="circle" iconSize={10} />
-              </PieChart>
-            </ResponsiveContainer>
-          ) : (
-            <div className="empty-state">
-              <div className="empty-state-icon">📊</div>
-              <div className="empty-state-title">Belum ada data</div>
+        {financialData?.groups?.length > 1 && (
+          <div className="card" style={{ marginBottom: 24 }}>
+            <div className="card-header">
+              <div className="card-title">Perbandingan kelompok dapur · {financialData.group_by}</div>
+              <div style={{ fontSize: 11, color: "var(--color-muted)" }}>Sumber: laporan keuangan · diperbarui {financialData.generated_at}</div>
             </div>
-          )}
-        </div>
+            <ResponsiveContainer width="100%" height={280}>
+              <BarChart data={financialData.groups}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
+                <YAxis tick={{ fontSize: 11 }} tickFormatter={value => `${Math.round(value / 1000000)}jt`} />
+                <Tooltip formatter={value => formatRupiah(value)} />
+                <Legend />
+                <Bar dataKey="pendapatan" fill="#10b981" name="Pendapatan" />
+                <Bar dataKey="modal" fill="#ef4444" name="Modal" />
+                <Bar dataKey="laba_kotor" fill="#6366f1" name="Laba kotor" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+        {financialData?.trend?.length ? (
+          <ResponsiveContainer width="100%" height={280}>
+            <LineChart data={financialData.trend} margin={{ top: 8, right: 16, left: 8, bottom: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+              <XAxis dataKey="periode" tick={{ fontSize: 11 }} />
+              <YAxis tick={{ fontSize: 11 }} tickFormatter={value => `${Math.round(value / 1000000)}jt`} />
+              <Tooltip formatter={value => formatRupiah(value)} />
+              <Legend />
+              <Line type="monotone" dataKey="pendapatan" stroke="#10b981" strokeWidth={2} name="Pendapatan" />
+              <Line type="monotone" dataKey="modal" stroke="#ef4444" strokeWidth={2} name="Modal" />
+              <Line type="monotone" dataKey="laba_kotor" stroke="#6366f1" strokeWidth={2} name="Laba kotor" />
+            </LineChart>
+          </ResponsiveContainer>
+        ) : <div className="empty-state">Tidak ada data pada rentang yang dipilih.</div>}
       </div>
-
-      {/* Per Dapur Table */}
-      {perDapur.length > 0 && (
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title">📊 Rekapitulasi per Dapur</div>
-          </div>
-          <div className="table-wrapper">
-            <table>
-              <thead>
-                <tr>
-                  <th>Dapur</th>
-                  <th style={{ textAlign: "right" }}>Total PO</th>
-                  <th style={{ textAlign: "right" }}>Total Nilai PO</th>
-                </tr>
-              </thead>
-              <tbody>
-                {perDapur.map((d, i) => (
-                  <tr key={i}>
-                    <td><strong>{d.nama}</strong></td>
-                    <td style={{ textAlign: "right" }}>{d.total_po}</td>
-                    <td style={{ textAlign: "right" }} className="rupiah">{formatRupiah(d.total_nilai)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

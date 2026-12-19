@@ -45,11 +45,11 @@ class BelanjaMonthFilterTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            [row["nomor_transaksi"] for row in current_month],
+            [row["nomor_transaksi"] for row in current_month["items"]],
             ["BLJ-MONTH-CURRENT"],
         )
         self.assertEqual(
-            [row["nomor_transaksi"] for row in selected_past_month],
+            [row["nomor_transaksi"] for row in selected_past_month["items"]],
             ["BLJ-MONTH-OLD"],
         )
         self.assertEqual(len(current_month_summary), 1)
@@ -76,7 +76,9 @@ class BelanjaMonthFilterTests(unittest.TestCase):
 
         rows = list_belanja(db=self.db, _=None)
         summary = belanja_summary_harian(db=self.db, _=None)
-        estimate_row = next(row for row in rows if row["nomor_transaksi"] == "BLJ-ESTIMATE")
+        estimate_row = next(
+            row for row in rows["items"] if row["nomor_transaksi"] == "BLJ-ESTIMATE"
+        )
 
         self.assertTrue(estimate_row["is_estimasi"])
         self.assertEqual(estimate_row["auto_po_id"], po.id)

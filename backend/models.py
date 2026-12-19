@@ -849,11 +849,11 @@ class TransaksiBelanja(Base):
 
     id                  = Column(Integer, primary_key=True, index=True)
     nomor_transaksi     = Column(String(50), unique=True, nullable=False, index=True)
-    tanggal_belanja     = Column(Date, nullable=False)
-    supplier_id         = Column(Integer, ForeignKey("supplier.id"), nullable=True)
+    tanggal_belanja     = Column(Date, nullable=False, index=True)
+    supplier_id         = Column(Integer, ForeignKey("supplier.id"), nullable=True, index=True)
     supplier_nama       = Column(String(150), nullable=True)  # jika tidak ada di master
     total               = Column(Numeric(15, 2), default=0)
-    status              = Column(SAEnum(BelanjaStatus), default=BelanjaStatus.draft)
+    status              = Column(SAEnum(BelanjaStatus), default=BelanjaStatus.draft, index=True)
     catatan             = Column(Text, nullable=True)
     hutang_id           = Column(Integer, ForeignKey("hutang_supplier.id"), nullable=True)
     auto_po_id          = Column(Integer, ForeignKey("purchase_order.id"), nullable=True, index=True)
@@ -997,6 +997,21 @@ class MutasiKasAuditLog(Base):
     actor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     jumlah = Column(Numeric(15, 2), nullable=True)
     details = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), index=True)
+    actor = relationship("User")
+
+
+class LaporanKeuanganAuditLog(Base):
+    __tablename__ = "laporan_keuangan_audit_log"
+
+    id = Column(Integer, primary_key=True, index=True)
+    action = Column(String(40), nullable=False)
+    entity_type = Column(String(40), nullable=False)
+    entity_id = Column(Integer, nullable=False, index=True)
+    actor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    before_values = Column(JSON, nullable=False)
+    after_values = Column(JSON, nullable=False)
+    details = Column(JSON, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), index=True)
     actor = relationship("User")
 

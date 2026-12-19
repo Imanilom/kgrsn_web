@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 from sqlalchemy import create_engine, inspect, select, text, update, event
+from sqlalchemy.schema import CreateIndex
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError, DisconnectionError
@@ -467,6 +468,28 @@ def migrate_invoice_detail_supplier_id(connection):
         ))
 
 
+def migrate_transaksi_belanja_indexes(connection):
+    """Add missing list-filter indexes without altering existing table data."""
+    if not inspect(connection).has_table("transaksi_belanja"):
+        return
+    table = Base.metadata.tables.get("transaksi_belanja")
+    if table is None:
+        return
+    existing = {
+        index["name"]
+        for index in inspect(connection).get_indexes("transaksi_belanja")
+    }
+    required_index_names = {
+        "ix_transaksi_belanja_tanggal_belanja",
+        "ix_transaksi_belanja_supplier_id",
+        "ix_transaksi_belanja_status",
+        "ix_transaksi_belanja_auto_po_id",
+    }
+    for index in table.indexes:
+        if index.name in required_index_names and index.name not in existing:
+            connection.execute(CreateIndex(index))
+
+
 def migrate_po_supplier_debt_dates(connection):
     """Align PO-linked debt dates and unconfirmed estimate dates with their PO."""
     tables = set(inspect(connection).get_table_names())
@@ -628,6 +651,7 @@ def init_db():
                 migrate_po_detail_supplier_id(conn)
                 migrate_invoice_detail_supplier_id(conn)
                 migrate_po_supplier_debt_dates(conn)
+                migrate_transaksi_belanja_indexes(conn)
             try:
                 with engine.connect() as conn:
                     conn.execute(text("ALTER TABLE master_harga MODIFY COLUMN margin_persen DECIMAL(10, 2) DEFAULT 0.00;"))

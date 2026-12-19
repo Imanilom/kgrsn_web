@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 import schemas
 from database import Base
-from routers.belanja import update_belanja_estimate
+from routers.belanja import sync_po_and_invoice_from_belanja, update_belanja_estimate
 
 
 class BelanjaEstimateEditTests(unittest.TestCase):
@@ -122,6 +122,22 @@ class BelanjaEstimateEditTests(unittest.TestCase):
         self.assertEqual(self.debt.jumlah, Decimal("2000000.00"))
         self.assertEqual(self.debt.sisa, Decimal("2000000.00"))
         self.assertIsNone(self.transaction.receipt_confirmed_at)
+
+    def test_po_price_sync_ignores_unconfirmed_estimate_allocations(self):
+        self.po_detail.harga_satuan = Decimal("25000")
+        self.po_detail.harga_jual = Decimal("40000")
+        self.allocation.harga_satuan = Decimal("10000")
+        self.allocation.subtotal = Decimal("50000000")
+        self.db.commit()
+
+        sync_po_and_invoice_from_belanja(
+            self.db,
+            [self.po.id],
+            current_user_id=None,
+        )
+
+        self.assertEqual(self.po_detail.harga_satuan, Decimal("25000"))
+        self.assertEqual(self.po_detail.harga_jual, Decimal("40000"))
 
     def test_rejects_estimate_below_amount_already_paid(self):
         self.debt.jumlah_terbayar = Decimal("3000000")

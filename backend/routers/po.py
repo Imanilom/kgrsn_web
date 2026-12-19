@@ -16,6 +16,7 @@ import math
 import models, schemas, auth
 from database import get_db
 from services.price_service import hitung_harga_jual
+from services.laporan_keuangan import actual_purchase_filter
 from services.po_recommender import cap_recommendations, convert_quantity, predict_item_quantity
 from services.po_supplier_debt import (
     _po_detail_received_qty,
@@ -801,13 +802,7 @@ def recommend_po_quantities(
 
     history_by_item = {}
     if selected_ids:
-        actual_transaction = or_(
-            models.TransaksiBelanja.auto_po_id.is_(None),
-            and_(
-                models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
-                models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-            ),
-        )
+        actual_transaction = actual_purchase_filter()
         allocated_rows = db.query(
             models.PurchaseOrder.tanggal_po,
             models.PurchaseOrder.jumlah_pm_kecil,

@@ -44,6 +44,7 @@ from routers.rekonsiliasi_kas import (
     list_mutasi,
     list_unmatched_transactions,
 )
+from services.rekonsiliasi_engine import suggest_reconciliation
 from reconcile_mutasi_duplicates import find_duplicate_groups
 from tests.test_mutasi_kas import _workbook_bytes
 
@@ -1120,6 +1121,166 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             _exact_amount_combinations(candidates, Decimal("100.00")),
             [[11, 12]],
         )
+
+    def test_paid_transactions_can_be_suggested_and_matched_to_unlinked_mutation(self):
+        supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
+        self.db.add(supplier)
+        self.db.flush()
+        first = self._transaction(
+            "BLJ/2026/12/2313",
+            "Fandi Sumantri",
+            8220000,
+            date(2026, 12, 10),
+        )
+        second = self._transaction(
+            "BLJ/2026/12/2300",
+            "Fandi Sumantri",
+            1452000,
+            date(2026, 12, 10),
+        )
+        first.status = models.BelanjaStatus.lunas
+        second.status = models.BelanjaStatus.lunas
+        first.supplier_id = supplier.id
+        second.supplier_id = supplier.id
+        self.db.flush()
+        first_debt = models.HutangSupplier(
+            nomor_hutang="HT-PAID-1",
+            supplier_id=supplier.id,
+            tanggal=date(2026, 12, 10),
+            jumlah=Decimal("8220000"),
+            jumlah_terbayar=Decimal("8220000"),
+            sisa=Decimal("0"),
+            status=models.HutangStatus.lunas,
+        )
+        second_debt = models.HutangSupplier(
+            nomor_hutang="HT-PAID-2",
+            supplier_id=supplier.id,
+            tanggal=date(2026, 12, 10),
+            jumlah=Decimal("1452000"),
+            jumlah_terbayar=Decimal("1452000"),
+            sisa=Decimal("0"),
+            status=models.HutangStatus.lunas,
+        )
+        self.db.add_all([first_debt, second_debt])
+        self.db.flush()
+        first.hutang_id = first_debt.id
+        second.hutang_id = second_debt.id
+        mutasi = self._mutasi(9672000)
+        mutasi.tanggal = date(2026, 12, 12)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO FANDY SUMANTRI"
+        self.db.commit()
+
+        listed = list_mutasi(
+            date(2026, 12, 6),
+            date(2026, 12, 13),
+            None,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        suggestion = next(item for item in listed if item["id"] == mutasi.id)
+
+        self.assertEqual(
+            suggestion["kombinasi_nominal_pas"],
+            [[first.id, second.id]],
+        )
+        candidates = {item["id"]: item for item in suggestion["kandidat"]}
+        self.assertTrue(candidates[first.id]["sudah_lunas"])
+        self.assertEqual(candidates[first.id]["nominal_rekonsiliasi"], 8220000)
+        self.assertTrue(candidates[second.id]["sudah_lunas"])
+        self.assertEqual(candidates[second.id]["nominal_rekonsiliasi"], 1452000)
+
+        self._match(
+            mutasi,
+            [first.id, second.id],
+            {first.id: 8220000, second.id: 1452000},
+        )
+        links = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id
+        ).all()
+        self.assertEqual(len(links), 2)
+        self.assertEqual(
+            sum(link.jumlah_dialokasikan for link in links),
+            Decimal("9672000"),
+        )
+
+    def test_audit_suggestion_finds_paid_supplier_transaction_combination(self):
+        supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
+        self.db.add(supplier)
+        self.db.flush()
+        first = self._transaction(
+            "BLJ/2026/12/2313",
+            "Fandi Sumantri",
+            8220000,
+            date(2026, 12, 10),
+        )
+        second = self._transaction(
+            "BLJ/2026/12/2300",
+            "Fandi Sumantri",
+            1452000,
+            date(2026, 12, 10),
+        )
+        first.supplier_id = supplier.id
+        second.supplier_id = supplier.id
+        first.status = models.BelanjaStatus.lunas
+        second.status = models.BelanjaStatus.lunas
+        mutasi = self._mutasi(9672000)
+        mutasi.tanggal = date(2026, 12, 12)
+        mutasi.deskripsi = (
+            "TR TO REMITT OCTOmobile TO FANDY SUMANTRI "
+            "TRF000173613 BRINIDJA bbrotikejubangoduab210"
+        )
+        self.db.commit()
+
+        suggestion = suggest_reconciliation(self.db, mutasi)
+
+        self.assertEqual(suggestion["status"], "COCOK_BLJ_GABUNGAN")
+        self.assertEqual(
+            suggestion["kandidat"][0]["transaksi_ids"],
+            [first.id, second.id],
+        )
+
+    def test_supplier_search_returns_paid_transactions_for_manual_selection(self):
+        supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
+        self.db.add(supplier)
+        self.db.flush()
+        first = self._transaction(
+            "BLJ/2026/12/2313",
+            "Fandi Sumantri",
+            8220000,
+            date(2026, 12, 10),
+        )
+        second = self._transaction(
+            "BLJ/2026/12/2300",
+            "Fandi Sumantri",
+            1452000,
+            date(2026, 12, 10),
+        )
+        first.supplier_id = supplier.id
+        second.supplier_id = supplier.id
+        first.status = models.BelanjaStatus.lunas
+        second.status = models.BelanjaStatus.lunas
+        mutasi = self._mutasi(9672000)
+        mutasi.tanggal = date(2026, 12, 12)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO FANDY SUMANTRI"
+        self.db.commit()
+
+        candidates = cari_kandidat_transaksi(
+            mutasi.id,
+            "Fandi Sumantri",
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.assertEqual(
+            {item["id"] for item in candidates},
+            {first.id, second.id},
+        )
+        for candidate in candidates:
+            self.assertTrue(candidate["sudah_lunas"])
+            self.assertEqual(
+                candidate["nominal_rekonsiliasi"],
+                candidate["total"],
+            )
 
     def test_exact_amount_combinations_prune_states_without_losing_them(self):
         candidates = [

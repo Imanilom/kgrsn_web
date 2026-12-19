@@ -79,7 +79,7 @@ Repository juga berisi script bantu di root dan backend, sejumlah file scratch/e
 - Menyajikan file statis upload pada `/uploads` dan hasil generate pada `/generated`.
 - Menginisialisasi database saat startup.
 - Membuat akun `super_admin` bootstrap jika belum ada. Kredensial bootstrap harus segera diganti dan tidak boleh dipakai untuk deployment publik.
-- Menjalankan sinkronisasi status hutang tertentu pada startup.
+- Tidak menyinkronkan atau membuat pembayaran hutang pada startup; sinkronisasi hanya lewat aksi API yang eksplisit.
 - Mengubah error koneksi SQLAlchemy menjadi respons HTTP 503 yang informatif.
 - Mengatur CORS untuk origin aplikasi yang ditentukan di source.
 
@@ -136,7 +136,7 @@ Semua router di bawah didaftarkan oleh `backend/main.py`. Prefix endpoint dituli
 | `/api/invoice-kendaraan` | `routers/invoice_kendaraan.py` | Invoice kendaraan beserta detail, status pembayaran, dan PDF. |
 | `/api/surat-jalan` | `routers/other.py` (`sj_router`) | Pembuatan surat jalan dari PO, informasi penerimaan, dan unduhan. |
 | `/api/rab` | `routers/other.py` (`rab_router`) | Pengelolaan RAB (Rencana Anggaran Biaya). |
-| `/api/dashboard` | `routers/other.py` (`dashboard_router`) | Ringkasan dashboard, PO per dapur, dan tren bulanan. |
+| `/api/dashboard` | `routers/other.py` (`dashboard_router`) | KPI/tren keuangan bersama (`financial-summary`) dengan filter tanggal/dapur, serta endpoint legacy PO. |
 | `/api/jadwal-pm` | `routers/jadwal_pm.py` | Jadwal PM, input tunggal/bulk, pemeriksaan pagu dan ringkasan mingguan. |
 | `/api/rekap` | `routers/rekap.py` | Rekap mingguan, preview, generate/download invoice, dan penghapusan rekap. |
 | `/api/supplier` | `routers/supplier.py` | Data supplier, impor Excel, dan ringkasan hutang supplier. |
@@ -144,7 +144,7 @@ Semua router di bawah didaftarkan oleh `backend/main.py`. Prefix endpoint dituli
 | `/api/piutang` | `routers/hutang_piutang.py` (`piutang_router`) | Piutang dapur, ringkasan, dan pencatatan pembayaran. |
 | `/api/operasional` | `routers/hutang_piutang.py` (`operasional_router`) | Biaya operasional/overhead: baca, tambah, ubah, dan hapus. |
 | `/api/rekap-pembelanjaan` | `routers/rekap_pembelanjaan.py` | Rekap belanja otomatis/manual, detail, pencatatan hutang, PDF. |
-| `/api/laporan` | `routers/laporan.py` | Laporan pembelanjaan, per grup, margin, operasional, hutang-piutang, laba-rugi, ringkasan, dan RAB mingguan akuntan. |
+| `/api/laporan` | `routers/laporan.py` | Laporan pembelanjaan, margin, operasional, hutang-piutang, laba-rugi, ringkasan, RAB mingguan akuntan, dan rekonsiliasi total. Laba-rugi/margin/ringkasan mendukung `dapur_ids`, `group_by`, dan `custom_groups`. |
 | `/api/tren-harga` | `routers/tren_harga.py` | Riwayat dan dashboard harga, HET, impor Excel, forecast, serta harga item tunggal/batch. |
 | `/api/config` | `routers/config.py` | Baca dan ubah konfigurasi sistem yang tersimpan di database. |
 | `/api/belanja` | `routers/belanja.py` | Transaksi pembelian, pencocokan item ke PO, alokasi ke PO, pembayaran, ringkasan harian, dan konsolidasi hutang. |
@@ -290,14 +290,24 @@ Invoice draft dapat dibuat sebelum semua nota masuk hanya setelah pengguna menye
 - `POST /api/belanja/{id}/bayar` menandai transaksi lunas dan, jika terkait hutang, mencatat pelunasan sisa hutang ke `PembayaranHutang`.
 - Mengedit belanja menghitung ulang detail/total/alokasi dan menyelaraskan hutang: perubahan status ke lunas melunasi sisa hutang; tetap belum lunas memperbarui jumlah dan sisa, selama total baru tidak lebih kecil daripada jumlah yang sudah dibayar.
 - Menghapus belanja juga menghapus catatan hutang dan pembayaran turunannya bila ada, menghapus alokasi, lalu menyelaraskan ulang PO/invoice terkait. Karena penghapusan bersifat korektif dan berdampak ke rekonsiliasi serta laporan, gunakan dengan hati-hati.
-- Sinkronisasi startup menyelaraskan hutang yang terkait transaksi belanja sudah lunas.
-- `/api/belanja/konsolidasi-hutang` menyediakan operasi konsolidasi hutang supplier.
+- Sinkronisasi status hutang-belanja tidak berjalan saat startup dan tidak membuat riwayat pembayaran. Aksi sinkronisasi hanya memperbaiki status/sisa yang terbukti dari total BLJ tertaut dan ledger pembayaran; kasus lain perlu pemeriksaan manual.
+- `/api/belanja/konsolidasi-hutang` menggabungkan BLJ belum lunas ke satu hutang; BLJ lunas ditolak agar tidak menjadi hutang baru dengan status transaksi yang menyesatkan.
+- `GET /api/laporan/rekonsiliasi-total?bulan=YYYY-MM&dapur_id=` menyajikan pendapatan, modal invoice, belanja aktual, hutang, selisih per PO, penyebab, dan status yang aman diperbaiki. Default laporan memasukkan invoice paid/unpaid non-draft, mengecualikan cancelled/draft, memakai tanggal invoice untuk invoice dan tanggal nota untuk belanja.
+- `POST /api/laporan/rekonsiliasi-total/perbaiki-aman` hanya menyelaraskan status serta sisa hutang pada kelompok yang total transaksi dan pembayaran ledger-nya cocok. Setiap perubahan dicatat di `laporan_keuangan_audit_log`; jumlah hutang dan riwayat pembayaran tidak diubah atau dibuat otomatis.
+
+**Definisi laba rugi**
+
+- `GET /api/laporan/laba-rugi?start_date=&end_date=&include_draft=false` menghitung pendapatan dari `InvoiceDetail.qty × harga_jual` untuk invoice paid dan unpaid yang tidak cancelled. Draft/penawaran dikecualikan secara default; `include_draft=true` memasukkan draft yang statusnya bukan cancelled.
+- Modal bahan baku adalah `InvoiceDetail.qty × harga_beli` dari invoice PO bahan baku (atau invoice tanpa PO). `qty_realisasi` tidak menggantikan qty invoice. Invoice PO jenis ops tidak masuk modal bahan baku.
+- Perbandingan pembelian menampilkan seluruh nilai beli invoice terhadap `TransaksiBelanja.total` aktual. Estimasi auto-PO yang belum memiliki `receipt_confirmed_at` dikecualikan dari belanja aktual, tetapi disajikan terpisah sebagai estimasi. Nilai selisih per periode memakai tanggal invoice untuk invoice dan tanggal nota untuk belanja; periode lebih dari 31 hari dibucket bulanan, sedangkan rentang pendek dibucket mingguan.
+- Biaya operasional adalah `OperasionalCost` berdasarkan tanggal ditambah harga beli invoice PO ops. Overhead konfigurasi dapur (persen laba kotor positif) ditambahkan dalam mode laporan terpisah. Model `OperasionalCost` tidak memiliki dapur, dan tidak ada relasi untuk mendeteksi apabila PO ops yang sama juga dicatat manual sebagai biaya operasional; potensi duplikasi tersebut harus ditinjau manual.
+- Rumusnya `laba kotor = pendapatan - modal bahan baku`, `laba bersih = laba kotor - biaya operasional`, dengan margin terhadap pendapatan. Penyebab selisih dalam tabel dapat tumpang tindih; nominal penyebab bukan komponen aditif. UI laporan menampilkan asumsi, waktu data dibuat, dan tautan PO/transaksi yang tersedia.
 
 **Endpoint belanja**
 
 | Method dan path | Fungsi |
 |---|---|
-| `GET /api/belanja/` | Daftar transaksi dengan parameter filter/paging yang disediakan router. |
+| `GET /api/belanja/` | Daftar transaksi dengan filter tanggal, supplier, dapur/PO, status, aktual/estimasi, pencarian, sort, dan pagination server-side. Respons berisi `items`, `total`, `page`, `page_size`, `total_pages`, serta `summary` dari filter yang sama. |
 | `GET /api/belanja/{transaksi_id}` | Detail transaksi termasuk baris dan informasi alokasi. |
 | `POST /api/belanja/` | Buat transaksi; dapat memecah satu payload ke beberapa transaksi berdasarkan supplier. |
 | `PUT /api/belanja/{transaksi_id}` | Ganti detail/alokasi dan hitung ulang total, harga terkait, serta hutang. |
@@ -309,11 +319,17 @@ Invoice draft dapat dibuat sebelum semua nota masuk hanya setelah pengguna menye
 | `GET /api/belanja/available-pos` | Daftar PO non-cancelled untuk dipilih saat belanja. |
 | `GET /api/belanja/invoice-items` | Ambil item invoice non-draft/non-cancelled dari PO aktif untuk fitur impor item dari invoice. |
 | `POST /api/belanja/konsolidasi-hutang` | Konsolidasi hutang supplier. |
+| `POST /api/belanja/sync-po-hutang` | Sinkronkan estimasi/receipt PO dan terapkan hanya perbaikan status hutang-belanja yang aman. |
+| `GET /api/laporan/rekonsiliasi-total` | Rekonsiliasi invoice, nota aktual, hutang, alokasi PO, dan penyebab untuk satu bulan/dapur. |
+| `POST /api/laporan/rekonsiliasi-total/perbaiki-aman` | Terapkan sinkronisasi status/sisa hutang yang aman dan catat audit log. |
+
+`GET /api/belanja/` menerima `tanggal_mulai`, `tanggal_selesai`, `supplier_id`, `dapur_id`, `po_id` atau `po_search`, `status` (`draft`, `sebagian`, `lunas`), `jenis` (`aktual` atau `estimasi`), `search`, `sort_by`, `sort_order`, `page`, dan `page_size` (maksimum 100). Jika tanggal tidak diberikan, endpoint memakai bulan berjalan. Filter estimasi mencakup transaksi auto-PO yang belum dikonfirmasi; filter aktual mengecualikannya. `summary` mencakup jumlah/nilai transaksi, nilai aktual, nilai estimasi, dan estimasi sisa hutang dari hutang unik yang tertaut pada hasil filter. Bila suatu hutang terkonsolidasi hanya sebagian transaksinya masuk filter, sisa hutang dihitung penuh satu kali.
 
 Endpoint pencarian/match dan CRUD belanja menggunakan dependency admin pada router (yang mencakup role yang diizinkan helper tersebut); batas role tambahan juga dipengaruhi middleware/dependency autentikasi backend.
 
 **Frontend belanja dan keterkaitan kas**
 
+- Halaman `/belanja` menyimpan filter, sort, dan pagination di query URL; pencarian ditunda 350 ms, request lama dibatalkan saat filter berubah, dan detail/alokasi baru dimuat saat baris dibuka. Ringkasan bersumber dari hasil seluruh filter, bukan hanya halaman aktif.
 - `/belanja/create` adalah jalur sekunder untuk transaksi gabungan lintas PO. Banner mengarahkan pembelian satu PO ke halaman PO; mode **Pilih PO dulu** mem-prefill baris, supplier, qty tersisa, dan alokasi untuk PO draft. Form gabungan tetap mendukung pencarian PO berdasarkan item/nama dan import item invoice.
 - `/belanja/[id]` menampilkan detail/alokasi transaksi dan aksi pembayaran sesuai status/role.
 - `/belanja/edit/[id]` memungkinkan koreksi baris dan pembagian qty ke PO.
@@ -415,6 +431,7 @@ Status dan kategori seperti status PO/invoice, jenis PO, status hutang/piutang, 
 | `services/tren_harga_service.py` | Pengolahan tren dan analitik harga. |
 | `services/po_recommender.py` | Logika rekomendasi item/kuantitas PO. |
 | `services/po_supplier_debt.py` | Logika terkait hutang supplier yang berhubungan dengan PO. |
+| `services/laporan_keuangan.py` | Definisi finansial bersama, filter invoice/estimasi, rekonsiliasi bulanan, dan seleksi perbaikan hutang aman. |
 | `services/pdf_extractor.py` | Ekstraksi informasi dari dokumen PDF. |
 
 ### 3.7 Script, data, dan test Python
@@ -551,7 +568,7 @@ Dockerfile:
 2. Item dapat dicocokkan terhadap PO dan dialokasikan; transaksi dapat memperbarui status pembelian PO/invoice melalui helper sinkronisasi.
 3. Nota supplier memakai satuan yang sama dengan PO; qty dan harga aktual dicatat langsung tanpa konversi. Jika satuan pada nota berbeda, koreksi satuan/qty PO terlebih dahulu sebelum mencatat penerimaan.
 4. Pembayaran belanja dan konsolidasi hutang mencatat penyelesaian kewajiban supplier.
-5. Status hutang belanja tertentu disinkronkan saat startup aplikasi.
+5. Status hutang-belanja tidak diubah saat startup; perbaikan eksplisit hanya dilakukan jika nilai BLJ dan ledger pembayaran konsisten serta dicatat di audit log.
 
 ### Kas dan pelaporan
 
@@ -641,3 +658,13 @@ Untuk memeriksa kontrak API yang sedang berjalan, gunakan FastAPI `/docs`. Backe
 - Pastikan field ORM, schema Pydantic, payload frontend, dan model Go yang memetakan tabel tetap konsisten.
 - Jangan menjalankan script `fix_*`, `clean_db.py`, `migrate_*.py`, atau `scratch_*` pada database produksi tanpa meninjau isi, target koneksi, dan efeknya.
 - Direktori `backend/venv`, `frontend/node_modules`, `frontend/.next`, dan file hasil generate adalah dependency/build/output lokal, bukan source yang perlu didokumentasikan satu per satu.
+
+## 11. Rekonsiliasi transfer dan laporan multi-dapur
+
+- `GET /api/rekonsiliasi-kas/transfers-without-note?bulan=YYYY-MM` memakai definisi bersama di `services/laporan_keuangan.py`: debit yang tidak diklasifikasikan non-pembelian, bukan duplikat, dan belum tertaut ke nota BLJ aktual. Estimasi PO belum dikonfirmasi tidak dianggap nota aktual.
+- Membuat nota dari transfer yang belum tertaut memakai tanggal nota yang dapat dikoreksi, supplier terdaftar, alokasi penuh qty ke PO, pembayaran hutang, tautan mutasi, dan audit dalam satu proses transaksi. Selisih nominal transfer dan nota tetap ditampilkan untuk review; tidak dibuat pembayaran melebihi sisa hutang.
+- Periode hanya ditandai “pernah dilaporkan” secara eksplisit; penanda audit ini tidak mengunci data dan harus diperiksa bila ada nota yang diinput terlambat. Peringatan keterlambatan UI menggunakan ambang 7 hari.
+- Laporan laba rugi, margin, dan ringkasan tahunan menerima `dapur_ids`, `group_by=dapur|gabungan|kustom`, dan `custom_groups` berupa JSON kelompok bernama yang memuat `dapur_ids`. Kelompok kustom harus mencakup setiap dapur terpilih tepat satu kali.
+- `OperasionalCost` tidak mempunyai `dapur_id`; laporan kelompok tidak membagi biaya ini secara asumtif. Biaya ditampilkan sebagai biaya bersama dan dikurangkan satu kali pada total konsolidasi. PO operasional tetap dihitung pada biaya operasional, bukan modal bahan baku.
+- `GET /api/dashboard/financial-summary` memakai service laporan yang sama untuk KPI dan tren. Nilai hutang berjalan berarti sisa hutang supplier saat ini; nota tertunda berarti estimasi PO yang belum dikonfirmasi.
+- Belum ada migrasi skema untuk dukungan fitur ini; penandaan periode disimpan pada tabel audit yang telah tersedia. Tes unit menghitung nilai dari database uji SQLite; tidak ada perubahan data produksi.

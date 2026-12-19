@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
-import { belanjaApi, supplierApi, hargaApi, dapurApi, poApi } from "@/lib/api";
+import { belanjaApi, supplierApi, hargaApi, dapurApi, poApi, laporanApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 
 function formatDate(d) {
@@ -21,13 +21,18 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
   // Fetch matching POs when item_id is set
   useEffect(() => {
     if (!item.item_id) return;
-    setSearching(true);
-    belanjaApi.matchPO(item.item_id, tanggal || undefined, dapurId || undefined, jenisPo || undefined)
-      .then(r => {
-        setMatchResult(r.data);
-      })
-      .catch(() => setMatchResult([]))
-      .finally(() => setSearching(false));
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) setSearching(true);
+      return belanjaApi.matchPO(item.item_id, tanggal || undefined, dapurId || undefined, jenisPo || undefined);
+    }).then(r => {
+      if (active) setMatchResult(r.data);
+    }).catch(() => {
+      if (active) setMatchResult([]);
+    }).finally(() => {
+      if (active) setSearching(false);
+    });
+    return () => { active = false; };
   }, [item.item_id, tanggal, dapurId, jenisPo]);
 
   // Search item by name
@@ -50,7 +55,7 @@ function ItemRow({ idx, item, onUpdate, onRemove, tanggal, dapurId, jenisPo, sup
       setShowSug(true);
     } catch { setSuggestions([]); setMatchResult([]); }
     finally { setSearching(false); }
-  }, [idx, tanggal, dapurId, jenisPo]);
+  }, [idx, tanggal, dapurId, jenisPo, onUpdate]);
 
   const selectItem = (s) => {
     setSearchText(s.nama_item);
@@ -388,6 +393,20 @@ export default function BelanjaCreate() {
   const [singlePOId, setSinglePOId] = useState("");
   const [loadingSinglePO, setLoadingSinglePO] = useState(false);
   const singlePORequestRef = useRef(0);
+  const [reportedPeriod, setReportedPeriod] = useState(null);
+  const queryValue = (key) => {
+    const value = router.query[key];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const transferMutasiId = router.isReady ? queryValue("mutasi_id") : "";
+  const transferDate = router.isReady ? queryValue("tanggal_belanja") || "" : "";
+  const transferSupplierId = router.isReady ? queryValue("supplier_id") || "" : "";
+  const transferAmount = router.isReady ? Number(queryValue("jumlah_transfer")) || 0 : 0;
+  const transferContext = transferMutasiId ? {
+    mutasi_id: Number(transferMutasiId),
+    tanggal: transferDate,
+    jumlah: transferAmount,
+  } : null;
   const [form, setForm] = useState({
     tanggal_belanja: new Date().toISOString().slice(0, 10),
     supplier_id: "",
@@ -473,18 +492,52 @@ export default function BelanjaCreate() {
   useEffect(() => {
     supplierApi.list({ is_active: true }).then(r => setSupplierList(r.data)).catch(() => {});
     dapurApi.list({ is_active: true }).then(r => setDapurList(r.data)).catch(() => {});
-    
+    if (!router.isReady) return;
+    if (transferMutasiId) {
+      let active = true;
+      Promise.resolve().then(() => {
+        if (!active) return;
+        setForm(previous => ({
+          ...previous,
+          tanggal_belanja: transferDate || previous.tanggal_belanja,
+          supplier_id: transferSupplierId,
+          is_lunas: false,
+          catatan: `Nota dibuat dari mutasi kas #${transferMutasiId}`,
+        }));
+        setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
+      });
+      return () => { active = false; };
+    }
+
+    let active = true;
     try {
       const draft = localStorage.getItem("belanja_draft");
       if (draft) {
         const parsed = JSON.parse(draft);
-        if (parsed.form) setForm(parsed.form);
-        if (parsed.items) setItems(parsed.items);
+        Promise.resolve().then(() => {
+          if (!active) return;
+          if (parsed.form) setForm(parsed.form);
+          if (parsed.items) setItems(parsed.items);
+        });
       }
     } catch (e) {
       console.error("Gagal load draft", e);
     }
-  }, []);
+    return () => { active = false; };
+  }, [router.isReady, transferMutasiId, transferDate, transferSupplierId]);
+
+  useEffect(() => {
+    if (!transferContext?.tanggal) return undefined;
+    let active = true;
+    laporanApi.periodStatus(transferContext.tanggal.slice(0, 7))
+      .then(response => {
+        if (active) setReportedPeriod(response.data);
+      })
+      .catch(requestError => {
+        if (active) setError(requestError.response?.data?.detail || "Gagal memeriksa status laporan periode.");
+      });
+    return () => { active = false; };
+  }, [transferContext?.tanggal]);
 
   useEffect(() => {
     belanjaApi.availablePOs({
@@ -582,6 +635,15 @@ export default function BelanjaCreate() {
     const allocated = (it.alokasi || []).reduce((sum, allocation) => sum + (parseFloat(allocation.qty_alokasi) || 0), 0);
     return allocated > 0 && Math.round(qty * 1000) !== Math.round(allocated * 1000);
   });
+  const hasTransferAllocationMismatch = Boolean(transferContext) && items.some(it => {
+    if (!it.nama_item) return false;
+    const qty = parseFloat(it.qty_beli) || 0;
+    const allocated = (it.alokasi || []).reduce(
+      (sum, allocation) => sum + (parseFloat(allocation.qty_alokasi) || 0),
+      0,
+    );
+    return qty <= 0 || Math.round(qty * 1000) !== Math.round(allocated * 1000);
+  });
 
   const handleSave = async () => {
     setError("");
@@ -590,6 +652,20 @@ export default function BelanjaCreate() {
     const details = items.filter(it => it.nama_item && parseFloat(it.qty_beli) > 0);
     if (!details.length) { setError("Tambahkan minimal 1 item"); return; }
     if (hasAllocationMismatch) { setError("Alokasikan seluruh qty setiap item ke PO sebelum menyimpan."); return; }
+    if (transferContext && !form.supplier_id) {
+      setError("Pilih supplier terdaftar sebelum membuat nota dari transfer.");
+      return;
+    }
+    if (transferContext && hasTransferAllocationMismatch) {
+      setError("Setiap item dari transfer wajib dialokasikan penuh ke PO.");
+      return;
+    }
+    if (transferContext && details.some(
+      item => item.supplier_id && String(item.supplier_id) !== String(form.supplier_id),
+    )) {
+      setError("Supplier item harus sama dengan supplier transfer.");
+      return;
+    }
 
     setSaving(true);
     try {
@@ -603,7 +679,8 @@ export default function BelanjaCreate() {
         supplier_nama: !form.supplier_id ? form.supplier_nama : null,
         nama_bank_manual: !form.supplier_id ? form.nama_bank_manual : null,
         rekening_manual: !form.supplier_id ? form.rekening_manual : null,
-        is_lunas: form.is_lunas,
+        is_lunas: transferContext ? false : form.is_lunas,
+        ...(transferContext ? { mutasi_id: transferContext.mutasi_id } : {}),
         catatan: finalCatatan,
         details: details.map(it => ({
           item_id: it.item_id,
@@ -671,28 +748,40 @@ export default function BelanjaCreate() {
 
       {error && <div className="alert alert-error" style={{ marginBottom: 16 }}>{error}</div>}
 
-      <div className="alert alert-info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 16 }}>
-        <span>
-          Untuk belanja dari satu PO, gunakan halaman <Link href="/po">PO</Link> dan konfirmasi nota di detail PO.
-          Form ini terutama untuk pembelian gabungan lintas PO.
-        </span>
-        <button className="btn btn-ghost btn-sm" onClick={() => {
-          if (singlePOMode) {
+      {transferContext ? (
+        <div className="alert alert-info" style={{ marginBottom: 16 }}>
+          Nota dibuat dari mutasi #{transferContext.mutasi_id} sebesar {formatRupiah(transferContext.jumlah)}. Tanggal nota diprefill dari tanggal transfer; koreksi jika tanggal pada nota sebenarnya berbeda.
+          Setiap item wajib dialokasikan penuh ke PO. Pembayaran transfer dicatat dan ditautkan saat nota disimpan.
+          {reportedPeriod?.dilaporkan && (
+            <div style={{ color: "#b91c1c", fontWeight: 700, marginTop: 6 }}>
+              Peringatan: {reportedPeriod.bulan} sudah ditandai pernah dilaporkan/ditutup. Periksa dampak koreksi periode sebelum menyimpan.
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="alert alert-info" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 16 }}>
+          <span>
+            Untuk belanja dari satu PO, gunakan halaman <Link href="/po">PO</Link> dan konfirmasi nota di detail PO.
+            Form ini terutama untuk pembelian gabungan lintas PO.
+          </span>
+          <button className="btn btn-ghost btn-sm" onClick={() => {
+            if (singlePOMode) {
+              singlePORequestRef.current += 1;
+              setLoadingSinglePO(false);
+              setSinglePOMode(false);
+              setSinglePOId("");
+              return;
+            }
+            if (items.some(item => item.nama_item) && !confirm("Ganti daftar item saat ini dengan item dari PO draft?")) return;
+            setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
             singlePORequestRef.current += 1;
-            setLoadingSinglePO(false);
-            setSinglePOMode(false);
+            setSinglePOMode(true);
             setSinglePOId("");
-            return;
-          }
-          if (items.some(item => item.nama_item) && !confirm("Ganti daftar item saat ini dengan item dari PO draft?")) return;
-          setItems([{ nama_item: "", item_id: null, satuan: "", qty_beli: "", harga_satuan: "", alokasi: [] }]);
-          singlePORequestRef.current += 1;
-          setSinglePOMode(true);
-          setSinglePOId("");
-        }}>
-          {singlePOMode ? "Kembali ke transaksi gabungan" : "Pilih PO dulu"}
-        </button>
-      </div>
+          }}>
+            {singlePOMode ? "Kembali ke transaksi gabungan" : "Pilih PO dulu"}
+          </button>
+        </div>
+      )}
 
       {/* Modal Import dari Invoice */}
       {showImportModal && (
@@ -881,11 +970,11 @@ export default function BelanjaCreate() {
               </div>
               <div className="form-group" style={{ display: "flex", alignItems: "center", marginTop: 8 }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 700, fontSize: 13 }}>
-                  <input type="checkbox" checked={form.is_lunas} style={{ width: 18, height: 18 }}
+                  <input type="checkbox" checked={transferContext ? false : form.is_lunas} disabled={Boolean(transferContext)} style={{ width: 18, height: 18 }}
                     onChange={e => setForm(p => ({ ...p, is_lunas: e.target.checked }))} />
-                  <span>💵 Belanja Langsung Lunas (Cash/COD)</span>
+                  <span>{transferContext ? "Pembayaran dicatat dari mutasi transfer" : "💵 Belanja Langsung Lunas (Cash/COD)"}</span>
                 </label>
-                {!form.is_lunas && (
+                {!form.is_lunas && !transferContext && (
                   <div style={{ fontSize: 11, color: "#f59e0b", marginLeft: 12, fontWeight: 600 }}>
                     ⚠️ Unchecked = Otomatis dicatat sebagai Hutang Supplier
                   </div>

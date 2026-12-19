@@ -3,15 +3,20 @@ Transaksi Belanja router.
 Mencatat pembelian aktual bahan baku, mencocokkan ke PO yang ada,
 dan mengalokasikan qty ke masing-masing PO detail.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload, selectinload
-from sqlalchemy import func, and_, or_
+from sqlalchemy import case, func, and_, or_
 from typing import Optional, List
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+import json
 import models, schemas, auth
 from database import get_db
 from services.excel_importer import normalize_nama
+from services.laporan_keuangan import (
+    LATE_NOTE_WARNING_DAYS,
+    actual_purchase_filter,
+)
 from services.supplier_service import get_or_create_supplier
 
 router = APIRouter()
@@ -240,6 +245,7 @@ def sync_po_and_invoice_from_belanja(
     db: Session,
     po_ids: Optional[List[int]] = None,
     current_user_id: Optional[int] = None,
+    include_estimates: bool = False,
 ):
     """
     Sinkronisasi harga beli aktual dan harga jual dari BelanjaPOAlokasi ke:
@@ -275,7 +281,7 @@ def sync_po_and_invoice_from_belanja(
     if not pos:
         return 0
 
-    all_aloks = db.query(models.BelanjaPOAlokasi).join(
+    allocation_query = db.query(models.BelanjaPOAlokasi).join(
         models.TransaksiBelanjDetail,
         models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
     ).join(
@@ -284,12 +290,20 @@ def sync_po_and_invoice_from_belanja(
     ).filter(
         models.BelanjaPOAlokasi.po_id.in_(po_ids),
         models.BelanjaPOAlokasi.status != "superseded",
-        or_(
-            models.TransaksiBelanja.auto_po_id.is_(None),
-            models.TransaksiBelanja.auto_po_id == models.BelanjaPOAlokasi.po_id,
-            models.TransaksiBelanja.receipt_confirmed_at.isnot(None),
-        ),
-    ).all()
+    )
+    if include_estimates:
+        allocation_query = allocation_query.filter(
+            or_(
+                actual_purchase_filter(),
+                and_(
+                    models.TransaksiBelanja.auto_po_id.in_(po_ids),
+                    models.TransaksiBelanja.receipt_confirmed_at.is_(None),
+                ),
+            )
+        )
+    else:
+        allocation_query = allocation_query.filter(actual_purchase_filter())
+    all_aloks = allocation_query.all()
     aloks_by_po_detail = {}
     for a in all_aloks:
         aloks_by_po_detail.setdefault(a.po_detail_id, []).append(a)
@@ -1117,45 +1131,295 @@ def _sync_affected_po_estimates(db: Session, affected_po_ids: set[int], user_id:
         refresh_po_supplier_receipt_statuses(db, po)
 
 
-@router.get("/", response_model=list)
+@router.get("/")
 def list_belanja(
     tanggal_mulai: Optional[date] = None,
     tanggal_selesai: Optional[date] = None,
     supplier_id: Optional[int] = None,
-    status: Optional[str] = None,
+    dapur_id: Optional[int] = None,
+    po_id: Optional[int] = None,
+    po_search: Optional[str] = None,
+    status: Optional[models.BelanjaStatus] = None,
+    jenis: Optional[str] = None,
+    search: Optional[str] = None,
+    sort_by: str = "tanggal_belanja",
+    sort_order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
     db: Session = Depends(get_db),
     _: models.User = Depends(auth.require_admin),
 ):
     if not tanggal_mulai and not tanggal_selesai:
         tanggal_mulai, tanggal_selesai = _current_month_date_range()
-    q = (
-        db.query(models.TransaksiBelanja)
-        .options(
-            joinedload(models.TransaksiBelanja.supplier),
-            joinedload(models.TransaksiBelanja.hutang),
-            joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
-            selectinload(models.TransaksiBelanja.details)
-            .selectinload(models.TransaksiBelanjDetail.alokasi)
-            .joinedload(models.BelanjaPOAlokasi.po)
-            .joinedload(models.PurchaseOrder.dapur),
-            selectinload(models.TransaksiBelanja.details)
-            .selectinload(models.TransaksiBelanjDetail.alokasi_tambahan)
-            .joinedload(models.BelanjaPOTambahan.po)
-            .joinedload(models.PurchaseOrder.dapur),
-            selectinload(models.TransaksiBelanja.details)
-            .joinedload(models.TransaksiBelanjDetail.item),
-        )
-    )
+    if tanggal_mulai and tanggal_selesai and tanggal_mulai > tanggal_selesai:
+        raise HTTPException(status_code=422, detail="Tanggal mulai tidak boleh melewati tanggal sampai.")
+    if jenis not in (None, "aktual", "estimasi"):
+        raise HTTPException(status_code=422, detail="Jenis transaksi harus aktual atau estimasi.")
+    if sort_by not in ("tanggal_belanja", "nomor_transaksi", "total", "status", "created_at"):
+        raise HTTPException(status_code=422, detail="Kolom pengurutan tidak valid.")
+    if sort_order not in ("asc", "desc"):
+        raise HTTPException(status_code=422, detail="Urutan harus asc atau desc.")
+    if page < 1:
+        raise HTTPException(status_code=422, detail="Halaman harus minimal 1.")
+    if not 1 <= page_size <= 100:
+        raise HTTPException(status_code=422, detail="Ukuran halaman harus antara 1 dan 100.")
+
+    q = db.query(models.TransaksiBelanja)
     if tanggal_mulai:
         q = q.filter(models.TransaksiBelanja.tanggal_belanja >= tanggal_mulai)
     if tanggal_selesai:
         q = q.filter(models.TransaksiBelanja.tanggal_belanja <= tanggal_selesai)
-    if supplier_id:
+    if supplier_id is not None:
         q = q.filter(models.TransaksiBelanja.supplier_id == supplier_id)
-    if status:
+    if status is not None:
         q = q.filter(models.TransaksiBelanja.status == status)
-    transaksis = q.order_by(models.TransaksiBelanja.created_at.desc()).all()
-    tx_ids = [t.id for t in transaksis]
+
+    estimate_filter = and_(
+        models.TransaksiBelanja.auto_po_id.isnot(None),
+        models.TransaksiBelanja.receipt_confirmed_at.is_(None),
+    )
+    if jenis == "aktual":
+        q = q.filter(actual_purchase_filter())
+    elif jenis == "estimasi":
+        q = q.filter(estimate_filter)
+
+    if dapur_id is not None:
+        auto_po_in_kitchen = db.query(models.PurchaseOrder.id).filter(
+            models.PurchaseOrder.id == models.TransaksiBelanja.auto_po_id,
+            models.PurchaseOrder.dapur_id == dapur_id,
+        ).exists()
+        allocation_in_kitchen = db.query(models.BelanjaPOAlokasi.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+            models.PurchaseOrder.dapur_id == dapur_id,
+        ).exists()
+        extra_in_kitchen = db.query(models.BelanjaPOTambahan.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOTambahan.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.PurchaseOrder.dapur_id == dapur_id,
+        ).exists()
+        q = q.filter(or_(auto_po_in_kitchen, allocation_in_kitchen, extra_in_kitchen))
+
+    if po_id is not None:
+        allocation_for_po = db.query(models.BelanjaPOAlokasi.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.BelanjaPOAlokasi.po_id == po_id,
+            models.BelanjaPOAlokasi.status != "superseded",
+        ).exists()
+        extra_for_po = db.query(models.BelanjaPOTambahan.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOTambahan.detail_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.BelanjaPOTambahan.po_id == po_id,
+        ).exists()
+        q = q.filter(or_(
+            models.TransaksiBelanja.auto_po_id == po_id,
+            allocation_for_po,
+            extra_for_po,
+        ))
+
+    if po_search and po_search.strip():
+        po_term = f"%{po_search.strip()}%"
+        auto_po_number_match = db.query(models.PurchaseOrder.id).filter(
+            models.PurchaseOrder.id == models.TransaksiBelanja.auto_po_id,
+            models.PurchaseOrder.nomor_po.ilike(po_term),
+        ).exists()
+        allocated_po_number_match = db.query(models.BelanjaPOAlokasi.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+            models.PurchaseOrder.nomor_po.ilike(po_term),
+        ).exists()
+        extra_po_number_match = db.query(models.BelanjaPOTambahan.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOTambahan.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.PurchaseOrder.nomor_po.ilike(po_term),
+        ).exists()
+        q = q.filter(or_(
+            auto_po_number_match,
+            allocated_po_number_match,
+            extra_po_number_match,
+        ))
+
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        item_match = db.query(models.TransaksiBelanjDetail.id).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.TransaksiBelanjDetail.nama_item.ilike(term),
+        ).exists()
+        auto_po_match = db.query(models.PurchaseOrder.id).filter(
+            models.PurchaseOrder.id == models.TransaksiBelanja.auto_po_id,
+            models.PurchaseOrder.nomor_po.ilike(term),
+        ).exists()
+        allocated_po_match = db.query(models.BelanjaPOAlokasi.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOAlokasi.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.BelanjaPOAlokasi.status != "superseded",
+            models.PurchaseOrder.nomor_po.ilike(term),
+        ).exists()
+        extra_po_match = db.query(models.BelanjaPOTambahan.id).join(
+            models.TransaksiBelanjDetail,
+            models.TransaksiBelanjDetail.id == models.BelanjaPOTambahan.detail_id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id == models.TransaksiBelanja.id,
+            models.PurchaseOrder.nomor_po.ilike(term),
+        ).exists()
+        supplier_match = db.query(models.Supplier.id).filter(
+            models.Supplier.id == models.TransaksiBelanja.supplier_id,
+            models.Supplier.nama.ilike(term),
+        ).exists()
+        q = q.filter(or_(
+            models.TransaksiBelanja.nomor_transaksi.ilike(term),
+            models.TransaksiBelanja.nomor_nota_supplier.ilike(term),
+            models.TransaksiBelanja.supplier_nama.ilike(term),
+            supplier_match,
+            item_match,
+            auto_po_match,
+            allocated_po_match,
+            extra_po_match,
+        ))
+
+    total = q.count()
+    summary_values = q.with_entities(
+        func.coalesce(func.sum(models.TransaksiBelanja.total), 0),
+        func.coalesce(func.sum(case(
+            (actual_purchase_filter(), models.TransaksiBelanja.total),
+            else_=0,
+        )), 0),
+        func.coalesce(func.sum(case(
+            (estimate_filter, models.TransaksiBelanja.total),
+            else_=0,
+        )), 0),
+        func.coalesce(func.sum(case((actual_purchase_filter(), 1), else_=0)), 0),
+        func.coalesce(func.sum(case((estimate_filter, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((
+            and_(
+                actual_purchase_filter(),
+                models.TransaksiBelanja.status == models.BelanjaStatus.draft,
+            ),
+            1,
+        ), else_=0)), 0),
+    ).one()
+    debt_ids = q.with_entities(models.TransaksiBelanja.hutang_id).filter(
+        models.TransaksiBelanja.hutang_id.isnot(None)
+    ).distinct().subquery()
+    total_sisa_hutang = db.query(
+        func.coalesce(func.sum(models.HutangSupplier.sisa), 0)
+    ).filter(
+        models.HutangSupplier.id.in_(db.query(debt_ids.c.hutang_id))
+    ).scalar()
+
+    sort_column = getattr(models.TransaksiBelanja, sort_by)
+    sort_expression = sort_column.asc() if sort_order == "asc" else sort_column.desc()
+    transaksis = (
+        q.options(
+            joinedload(models.TransaksiBelanja.supplier),
+            joinedload(models.TransaksiBelanja.hutang),
+            joinedload(models.TransaksiBelanja.auto_po).joinedload(models.PurchaseOrder.dapur),
+        )
+        .order_by(sort_expression, models.TransaksiBelanja.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    tx_ids = [transaction.id for transaction in transaksis]
+    item_counts = {}
+    po_refs_by_tx = {}
+    dapur_refs_by_tx = {}
+    if tx_ids:
+        for transaction_id, item_count in db.query(
+            models.TransaksiBelanjDetail.transaksi_id,
+            func.count(models.TransaksiBelanjDetail.id),
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id.in_(tx_ids)
+        ).group_by(models.TransaksiBelanjDetail.transaksi_id).all():
+            item_counts[transaction_id] = item_count
+
+        allocation_rows = db.query(
+            models.TransaksiBelanjDetail.transaksi_id,
+            models.PurchaseOrder.id,
+            models.PurchaseOrder.nomor_po,
+            models.PurchaseOrder.tanggal_po,
+            models.Dapur.id,
+            models.Dapur.nama,
+        ).join(
+            models.BelanjaPOAlokasi,
+            models.BelanjaPOAlokasi.detail_id == models.TransaksiBelanjDetail.id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOAlokasi.po_id,
+        ).outerjoin(
+            models.Dapur,
+            models.Dapur.id == models.PurchaseOrder.dapur_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id.in_(tx_ids),
+            models.BelanjaPOAlokasi.status != "superseded",
+        ).all()
+        extra_rows = db.query(
+            models.TransaksiBelanjDetail.transaksi_id,
+            models.PurchaseOrder.id,
+            models.PurchaseOrder.nomor_po,
+            models.PurchaseOrder.tanggal_po,
+            models.Dapur.id,
+            models.Dapur.nama,
+        ).join(
+            models.BelanjaPOTambahan,
+            models.BelanjaPOTambahan.detail_id == models.TransaksiBelanjDetail.id,
+        ).join(
+            models.PurchaseOrder,
+            models.PurchaseOrder.id == models.BelanjaPOTambahan.po_id,
+        ).outerjoin(
+            models.Dapur,
+            models.Dapur.id == models.PurchaseOrder.dapur_id,
+        ).filter(
+            models.TransaksiBelanjDetail.transaksi_id.in_(tx_ids)
+        ).all()
+        for row in allocation_rows + extra_rows:
+            transaction_id, po_ref_id, po_number, po_date, kitchen_id, kitchen_name = row
+            po_refs_by_tx.setdefault(transaction_id, {})[po_ref_id] = {
+                "po_id": po_ref_id,
+                "nomor_po": po_number,
+                "tanggal_po": str(po_date) if po_date else None,
+            }
+            if kitchen_id is not None:
+                dapur_refs_by_tx.setdefault(transaction_id, {})[kitchen_id] = {
+                    "id": kitchen_id,
+                    "nama": kitchen_name,
+                }
+
     receipts_by_tx = {}
     if tx_ids:
         for receipt in (
@@ -1165,7 +1429,46 @@ def list_belanja(
             .all()
         ):
             receipts_by_tx.setdefault(receipt.transaksi_id, []).append(receipt)
-    return [_serialize_transaksi(t, receipts=receipts_by_tx.get(t.id, [])) for t in transaksis]
+    items = []
+    for transaction in transaksis:
+        po_refs = po_refs_by_tx.setdefault(transaction.id, {})
+        dapur_refs = dapur_refs_by_tx.setdefault(transaction.id, {})
+        if transaction.auto_po is not None:
+            po_refs[transaction.auto_po.id] = {
+                "po_id": transaction.auto_po.id,
+                "nomor_po": transaction.auto_po.nomor_po,
+                "tanggal_po": str(transaction.auto_po.tanggal_po) if transaction.auto_po.tanggal_po else None,
+            }
+            dapur_refs[transaction.auto_po.dapur_id] = {
+                "id": transaction.auto_po.dapur_id,
+                "nama": transaction.auto_po.dapur.nama if transaction.auto_po.dapur else "Dapur tidak diketahui",
+            }
+        item = _serialize_transaksi(
+            transaction,
+            receipts=receipts_by_tx.get(transaction.id, []),
+        )
+        item["jumlah_item"] = item_counts.get(transaction.id, 0)
+        item["po_refs"] = list(po_refs.values())
+        item["dapur_refs"] = list(dapur_refs.values())
+        items.append(item)
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+        "summary": {
+            "jumlah_transaksi": total,
+            "total_nilai": float(summary_values[0] or 0),
+            "total_nilai_aktual": float(summary_values[1] or 0),
+            "total_estimasi": float(summary_values[2] or 0),
+            "total_sisa_hutang": float(total_sisa_hutang or 0),
+            "jumlah_transaksi_aktual": int(summary_values[3] or 0),
+            "jumlah_estimasi": int(summary_values[4] or 0),
+            "jumlah_transaksi_draft": int(summary_values[5] or 0),
+        },
+    }
 
 
 @router.get("/{transaksi_id}")
@@ -1750,7 +2053,15 @@ def adjust_po_transaction(
                     from routers.invoice import _generate_and_save_pdf
                     _generate_and_save_pdf(inv, db)
 
-    sync_po_and_invoice_from_belanja(db, list(linked_po_ids), current_user.id)
+    sync_po_and_invoice_from_belanja(
+        db,
+        list(linked_po_ids),
+        current_user.id,
+        include_estimates=(
+            transaction.auto_po_id is not None
+            and transaction.receipt_confirmed_at is None
+        ),
+    )
     from services.po_supplier_debt import refresh_po_supplier_receipt_statuses
     for target_po in (
         db.query(models.PurchaseOrder)
@@ -1798,6 +2109,40 @@ def create_belanja(
     """
     tanggal = date.fromisoformat(payload["tanggal_belanja"])
     is_lunas = payload.get("is_lunas", True)
+    mutasi_id = payload.get("mutasi_id")
+    transfer_mutasi = None
+    if mutasi_id is not None:
+        try:
+            mutasi_id = int(mutasi_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="ID transfer tidak valid.") from None
+        transfer_mutasi = db.query(models.MutasiKas).filter(
+            models.MutasiKas.id == mutasi_id,
+            models.MutasiKas.duplicate_of_id.is_(None),
+        ).with_for_update().first()
+        if not transfer_mutasi:
+            raise HTTPException(status_code=404, detail="Transfer tidak ditemukan.")
+        if transfer_mutasi.jenis != "debit" or transfer_mutasi.non_pembelian_kategori:
+            raise HTTPException(
+                status_code=409,
+                detail="Hanya transfer pembelian yang belum diklasifikasikan yang dapat dipakai.",
+            )
+        has_existing_transaction_link = db.query(
+            models.MutasiKasTransaksi.mutasi_kas_id
+        ).filter(
+            models.MutasiKasTransaksi.mutasi_kas_id == transfer_mutasi.id
+        ).first()
+        if transfer_mutasi.transaksi_belanja_id or has_existing_transaction_link:
+            raise HTTPException(
+                status_code=409,
+                detail="Transfer sudah ditautkan ke transaksi belanja.",
+            )
+        if not payload.get("supplier_id") and not payload.get("supplier_nama"):
+            raise HTTPException(
+                status_code=422,
+                detail="Pilih supplier sebelum membuat nota dari transfer.",
+            )
+        is_lunas = False
     supplier_id = _supplier_id(payload.get("supplier_id"))
     supplier_nama = payload.get("supplier_nama")
 
@@ -1835,6 +2180,45 @@ def create_belanja(
     for detail in details:
         effective_supplier_id = _supplier_id(detail.get("supplier_id")) or supplier_id
         details_by_supplier.setdefault(effective_supplier_id, []).append(detail)
+
+    transfer_po_pairs = set()
+    if transfer_mutasi is not None:
+        if len(details_by_supplier) != 1 or None in details_by_supplier:
+            raise HTTPException(
+                status_code=422,
+                detail="Nota dari satu transfer harus memakai satu supplier terdaftar.",
+            )
+        if len(details_by_supplier) != 1 or next(iter(details_by_supplier)) != supplier_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Supplier setiap item harus sama dengan supplier pada nota transfer.",
+            )
+        for detail in details:
+            qty = Decimal(str(detail["qty_beli"]))
+            allocated_qty = sum(
+                (Decimal(str(allocation.get("qty_alokasi") or 0))
+                 for allocation in detail.get("alokasi", [])),
+                Decimal(0),
+            )
+            if qty <= 0 or allocated_qty != qty:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Setiap item nota dari transfer wajib dialokasikan penuh ke PO.",
+                )
+            for allocation in detail.get("alokasi", []):
+                transfer_po_pairs.add((int(allocation["po_id"]), supplier_id))
+
+        linked_po_pairs = set(db.query(
+            models.MutasiKasPO.po_id,
+            models.MutasiKasPO.supplier_id,
+        ).filter(
+            models.MutasiKasPO.mutasi_kas_id == transfer_mutasi.id
+        ).all())
+        if linked_po_pairs and not transfer_po_pairs.issubset(linked_po_pairs):
+            raise HTTPException(
+                status_code=409,
+                detail="Alokasi nota harus mengikuti PO yang sudah ditautkan pada transfer.",
+            )
 
     transactions = []
     affected_po_ids = set()
@@ -1905,6 +2289,83 @@ def create_belanja(
     if affected_po_ids:
         sync_po_and_invoice_from_belanja(db, list(affected_po_ids), current_user.id)
         _sync_affected_po_estimates(db, affected_po_ids, current_user.id)
+
+    if transfer_mutasi is not None:
+        if len(transactions) != 1:
+            raise HTTPException(
+                status_code=422,
+                detail="Satu transfer harus menghasilkan tepat satu transaksi belanja.",
+            )
+        transaction = transactions[0]
+        debt = db.query(models.HutangSupplier).filter(
+            models.HutangSupplier.id == transaction.hutang_id
+        ).with_for_update().first()
+        if not debt:
+            raise HTTPException(
+                status_code=409,
+                detail="Tidak dapat mencatat pembayaran transfer tanpa hutang supplier.",
+            )
+        transfer_amount = Decimal(str(transfer_mutasi.jumlah)).quantize(Decimal("0.01"))
+        outstanding = max(Decimal(str(debt.sisa or 0)), Decimal(0))
+        payment_amount = min(transfer_amount, outstanding)
+        if payment_amount <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail="Nominal transfer tidak memiliki nilai yang dapat dialokasikan ke nota.",
+            )
+        debt.jumlah_terbayar = Decimal(str(debt.jumlah_terbayar or 0)) + payment_amount
+        debt.sisa = max(Decimal(str(debt.jumlah or 0)) - debt.jumlah_terbayar, Decimal(0))
+        debt.status = (
+            models.HutangStatus.lunas if debt.sisa == 0
+            else models.HutangStatus.sebagian
+        )
+        transaction.status = (
+            models.BelanjaStatus.lunas if debt.sisa == 0
+            else models.BelanjaStatus.sebagian
+        )
+        db.add(models.PembayaranHutang(
+            hutang_id=debt.id,
+            tanggal_bayar=transfer_mutasi.tanggal,
+            jumlah_bayar=payment_amount,
+            metode="transfer",
+            referensi=f"Mutasi kas #{transfer_mutasi.id}",
+            catatan="Pembayaran dicatat bersama nota yang dibuat dari transfer.",
+            created_by=current_user.id,
+        ))
+        difference = transfer_amount - payment_amount
+        db.add(models.MutasiKasTransaksi(
+            mutasi_kas_id=transfer_mutasi.id,
+            transaksi_belanja_id=transaction.id,
+            jumlah_dialokasikan=payment_amount,
+            catatan_selisih=(
+                f"Selisih Rp {abs(difference):.2f}; transfer dan nilai nota berbeda."
+                if difference else None
+            ),
+        ))
+        db.add_all([
+            models.MutasiKasPO(
+                mutasi_kas_id=transfer_mutasi.id,
+                po_id=po_id,
+                supplier_id=linked_supplier_id,
+            )
+            for po_id, linked_supplier_id in transfer_po_pairs
+            if (po_id, linked_supplier_id) not in linked_po_pairs
+        ])
+        db.add(models.MutasiKasAuditLog(
+            mutasi_kas_id=transfer_mutasi.id,
+            mutasi_fingerprint=transfer_mutasi.fingerprint,
+            action="create_note_from_transfer",
+            source="manual",
+            actor_id=current_user.id,
+            jumlah=transfer_mutasi.jumlah,
+            details=json.dumps({
+                "transaksi_id": transaction.id,
+                "tanggal_nota": tanggal.isoformat(),
+                "jumlah_dibayar": str(payment_amount),
+                "jumlah_nota": str(transaction.total),
+                "po_ids": sorted(po_id for po_id, _ in transfer_po_pairs),
+            }),
+        ))
 
     db.commit()
     for transaksi in transactions:
@@ -2290,55 +2751,14 @@ def bayar_belanja(
     return {"message": "Transaksi ditandai lunas", "total": float(t.total)}
 
 
-def sync_hutang_belanja_lunas(db: Session):
-    """
-    Menyinkronkan status hutang supplier dengan transaksi belanja secara dua arah
-    (lunas maupun sebagian).
-    """
-    linked_transactions = (
-        db.query(models.TransaksiBelanja)
-        .filter(models.TransaksiBelanja.hutang_id.isnot(None))
-        .all()
-    )
-    hutang_ids = {t.hutang_id for t in linked_transactions if t.hutang_id}
-    hutangs = {
-        h.id: h
-        for h in db.query(models.HutangSupplier).filter(models.HutangSupplier.id.in_(hutang_ids)).all()
-    } if hutang_ids else {}
-    synced_count = 0
-    for t in linked_transactions:
-        hutang = hutangs.get(t.hutang_id)
-        if not hutang:
-            continue
-        if t.status == models.BelanjaStatus.lunas and hutang.status != models.HutangStatus.lunas:
-            sisa_bayar = Decimal(str(hutang.sisa or 0))
-            if sisa_bayar > 0:
-                pembayaran = models.PembayaranHutang(
-                    hutang_id=hutang.id,
-                    tanggal_bayar=t.tanggal_belanja or date.today(),
-                    jumlah_bayar=sisa_bayar,
-                    metode="transfer",
-                    catatan=f"Pelunasan otomatis (sinkronisasi transaksi belanja #{t.nomor_transaksi})",
-                    created_by=t.created_by,
-                )
-                db.add(pembayaran)
-            hutang.jumlah_terbayar = Decimal(str(hutang.jumlah or 0))
-            hutang.sisa = Decimal(0)
-            hutang.status = models.HutangStatus.lunas
-            synced_count += 1
-        elif hutang.status == models.HutangStatus.lunas and Decimal(str(hutang.sisa or 0)) <= 0 and Decimal(str(hutang.jumlah or 0)) > 0:
-            if t.status != models.BelanjaStatus.lunas:
-                t.status = models.BelanjaStatus.lunas
-                synced_count += 1
-        elif hutang.status == models.HutangStatus.sebagian and Decimal(str(hutang.jumlah_terbayar or 0)) > 0:
-            if t.status != models.BelanjaStatus.sebagian:
-                t.status = models.BelanjaStatus.sebagian
-                synced_count += 1
+def sync_hutang_belanja_lunas(db: Session, actor_id=None):
+    """Apply only debt/status repairs proven by matching linked totals and payments."""
+    from services.laporan_keuangan import apply_safe_debt_status_repairs
 
-    if synced_count > 0:
-        db.commit()
-        print(f"✅ Auto-synced {synced_count} hutang/transaksi belanja")
-    return synced_count
+    synced = apply_safe_debt_status_repairs(db, actor_id=actor_id)
+    if synced:
+        print(f"✅ Auto-synced {len(synced)} safe hutang/transaksi groups")
+    return len(synced)
 
 
 @router.post("/sync-po-hutang")
@@ -2347,13 +2767,11 @@ def sync_po_belanja_hutang(
     current_user: models.User = Depends(auth.require_admin),
 ):
     """Sinkronkan tanggal nota rekonsiliasi, estimasi PO, dan status hutang-belanja."""
-    from database import migrate_po_supplier_debt_dates
     from services.po_supplier_debt import (
         create_provisional_supplier_purchases,
         refresh_po_supplier_receipt_statuses,
     )
 
-    migrate_po_supplier_debt_dates(db.connection())
     po_ids = [
         row[0]
         for row in db.query(models.TransaksiBelanja.auto_po_id)
@@ -2381,7 +2799,7 @@ def sync_po_belanja_hutang(
             refresh_po_supplier_receipt_statuses(db, po)
             synced_pos += 1
     db.flush()
-    synced_debts = sync_hutang_belanja_lunas(db)
+    synced_debts = sync_hutang_belanja_lunas(db, current_user.id)
     db.commit()
     return {
         "message": f"Sinkronisasi selesai ({synced_pos} PO diperiksa, {synced_debts} status hutang/belanja diselaraskan).",
@@ -2407,14 +2825,25 @@ def konsolidasi_hutang_supplier(
     if not transaksi_ids:
         raise HTTPException(status_code=400, detail="Pilih minimal satu transaksi")
 
+    requested_ids = set(transaksi_ids)
     transaksis = db.query(models.TransaksiBelanja).filter(
         models.TransaksiBelanja.id.in_(transaksi_ids),
         models.TransaksiBelanja.supplier_id == supplier_id,
         models.TransaksiBelanja.hutang_id == None,
     ).all()
 
+    if len(transaksis) != len(requested_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Semua transaksi harus milik supplier tersebut dan belum tertaut hutang",
+        )
     if not transaksis:
         raise HTTPException(status_code=400, detail="Tidak ada transaksi yang bisa dikonsolidasi")
+    if any(t.status == models.BelanjaStatus.lunas for t in transaksis):
+        raise HTTPException(
+            status_code=400,
+            detail="Transaksi lunas tidak dapat dikonsolidasi menjadi hutang baru",
+        )
 
     total_hutang = sum(t.total for t in transaksis)
     nomor = _nomor_hutang(db)
@@ -2437,7 +2866,7 @@ def konsolidasi_hutang_supplier(
     # Link transaksi ke hutang
     for t in transaksis:
         t.hutang_id = hutang.id
-        t.status = models.BelanjaStatus.lunas
+        t.status = models.BelanjaStatus.draft
 
     db.commit()
     db.refresh(hutang)
@@ -2462,6 +2891,10 @@ def _serialize_transaksi(
             receipt_numbers.append(receipt.nomor_nota)
     auto_po = getattr(t, "auto_po", None)
     hutang = getattr(t, "hutang", None)
+    hari_terlambat = (
+        max((t.created_at.date() - t.tanggal_belanja).days, 0)
+        if t.created_at and t.tanggal_belanja else 0
+    )
     result = {
         "id": t.id,
         "nomor_transaksi": t.nomor_transaksi,
@@ -2487,9 +2920,12 @@ def _serialize_transaksi(
         "hutang_jumlah": float(hutang.jumlah or 0) if hutang else None,
         "hutang_sisa": float(hutang.sisa or 0) if hutang else None,
         "created_at": str(t.created_at) if t.created_at else None,
+        "hari_terlambat_input": hari_terlambat,
+        "diinput_terlambat": hari_terlambat > LATE_NOTE_WARNING_DAYS,
+        "ambang_input_terlambat_hari": LATE_NOTE_WARNING_DAYS,
         "details": [],
     }
-    for d in (t.details or []):
+    for d in (t.details if detail else ()):
         detail_data = {
             "id": d.id,
             "item_id": d.item_id,

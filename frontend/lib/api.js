@@ -170,7 +170,7 @@ export const configApi = {
 
 // ─── Transaksi Belanja ─────────────────────────────────────────────────────────
 export const belanjaApi = {
-  list: (params) => api.get("/belanja/", { params }),
+  list: (params, config = {}) => api.get("/belanja/", { params, ...config }),
   get: (id) => api.get(`/belanja/${id}`),
   create: (data) => api.post("/belanja/", data),
   update: (id, data) => api.put(`/belanja/${id}`, data),
@@ -193,6 +193,7 @@ export const rekonsiliasiKasApi = {
   list: (params) => api.get("/rekonsiliasi-kas/", { params }),
   dailySummary: (params) => api.get("/rekonsiliasi-kas/arus-kas", { params }),
   unmatchedTransactions: (params) => api.get("/rekonsiliasi-kas/unmatched-transactions", { params }),
+  transfersWithoutNote: (params) => api.get("/rekonsiliasi-kas/transfers-without-note", { params }),
   supplierAliases: () => api.get("/rekonsiliasi-kas/supplier-aliases"),
   createSupplierAlias: (data) => api.post("/rekonsiliasi-kas/supplier-aliases", data),
   updateSupplierAlias: (id, data) => api.put(`/rekonsiliasi-kas/supplier-aliases/${id}`, data),
@@ -278,6 +279,7 @@ export const rabApi = {
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 export const dashboardApi = {
+  financialSummary: (params, config = {}) => api.get("/dashboard/financial-summary", { params, ...config }),
   summary: () => api.get("/dashboard/summary"),
   poPerDapur: () => api.get("/dashboard/po-per-dapur"),
   monthlyTrend: (tahun) => api.get("/dashboard/monthly-trend", { params: { tahun } }),
@@ -392,18 +394,22 @@ export const laporanApi = {
     api.get("/laporan/pembelanjaan", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId } }),
   pembelianPerGrup: (startDate, endDate) =>
     api.get("/laporan/pembelanjaan/per-grup", { params: { start_date: startDate, end_date: endDate } }),
-  margin: (startDate, endDate, dapurId) =>
-    api.get("/laporan/margin", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId } }),
+  margin: (startDate, endDate, dapurId, options = {}) =>
+    api.get("/laporan/margin", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId, ...options } }),
+  periodStatus: (month) => api.get("/laporan/periode/status", { params: { bulan: month } }),
+  markPeriodReported: (month) => api.post("/laporan/periode/tandai-dilaporkan", { bulan: month }),
   operasional: (startDate, endDate, dapurId) =>
     api.get("/laporan/operasional", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId } }),
   hutangPiutang: (startDate, endDate, dapurId) =>
     api.get("/laporan/hutang-piutang", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId } }),
-  labaRugi: (startDate, endDate, dapurId, jenisInvoice) =>
-    api.get("/laporan/laba-rugi", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId, jenis_invoice: jenisInvoice } }),
+  labaRugi: (startDate, endDate, dapurId, jenisInvoice, includeDraft = false, options = {}) =>
+    api.get("/laporan/laba-rugi", { params: { start_date: startDate, end_date: endDate, dapur_id: dapurId, jenis_invoice: jenisInvoice, include_draft: includeDraft, ...options } }),
   labaRugiPerGrup: (startDate, endDate) =>
     api.get("/laporan/laba-rugi/per-grup", { params: { start_date: startDate, end_date: endDate } }),
-  ringkasan: (tahun, dapurId) =>
-    api.get("/laporan/ringkasan", { params: { tahun, dapur_id: dapurId } }),
+  ringkasan: (tahun, dapurId, options = {}) =>
+    api.get("/laporan/ringkasan", { params: { tahun, dapur_id: dapurId, ...options } }),
+  rekonsiliasiTotal: (params) => api.get("/laporan/rekonsiliasi-total", { params }),
+  perbaikiRekonsiliasiAman: (data) => api.post("/laporan/rekonsiliasi-total/perbaiki-aman", data),
   rabMingguanAkuntan: (dapurId, tanggal) => 
     api.get("/laporan/akuntan/rab-mingguan", { params: { dapur_id: dapurId, tanggal } }),
 };

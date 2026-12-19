@@ -1172,7 +1172,9 @@ class BelanjaPOAdjustmentTests(unittest.TestCase):
             db=self.db,
             _=None,
         )
-        matched_tx = next(row for row in listed_belanja if row["id"] == actual_tx.id)
+        matched_tx = next(
+            row for row in listed_belanja["items"] if row["id"] == actual_tx.id
+        )
         self.assertEqual(matched_tx["hutang_nomor"], actual_debt.nomor_hutang)
         self.assertEqual(matched_tx["hutang_sisa"], 30000.0)
 

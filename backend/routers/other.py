@@ -7,10 +7,12 @@ from typing import Optional
 from datetime import date
 from decimal import Decimal
 import os
+import json
 import models, schemas, auth
 from database import get_db
 from services.sj_generator import generate_surat_jalan_pdf
 from services.price_service import hitung_harga_jual
+from services.laporan_keuangan import calculate_dashboard_financials
 
 # ─── Surat Jalan Router ───────────────────────────────────────────────────────
 sj_router = APIRouter()
@@ -264,6 +266,43 @@ def get_rab(
 
 # ─── Dashboard Router ─────────────────────────────────────────────────────────
 dashboard_router = APIRouter()
+
+
+@dashboard_router.get("/financial-summary")
+def dashboard_financial_summary(
+    start_date: date,
+    end_date: date,
+    dapur_ids: Optional[str] = None,
+    group_by: str = "gabungan",
+    custom_groups: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    if start_date > end_date:
+        raise HTTPException(status_code=422, detail="Tanggal mulai tidak boleh melewati tanggal akhir.")
+    selected_ids = []
+    if dapur_ids:
+        try:
+            selected_ids = list(dict.fromkeys(int(item) for item in dapur_ids.split(",") if item.strip()))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="dapur_ids harus berupa daftar ID dipisahkan koma.") from None
+    if current_user.role in (models.UserRole.akuntan, models.UserRole.operator):
+        if not current_user.dapur_id:
+            raise HTTPException(status_code=403, detail="Akun belum ditautkan ke dapur")
+        if selected_ids and selected_ids != [current_user.dapur_id]:
+            raise HTTPException(status_code=403, detail="Akses dapur ditolak")
+        selected_ids = [current_user.dapur_id]
+    try:
+        return calculate_dashboard_financials(
+            db,
+            start_date,
+            end_date,
+            dapur_ids=selected_ids or None,
+            group_by=group_by,
+            custom_groups=json.loads(custom_groups) if custom_groups else None,
+        )
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @dashboard_router.get("/summary", response_model=schemas.DashboardSummary)

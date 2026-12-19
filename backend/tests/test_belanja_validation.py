@@ -145,6 +145,81 @@ class BelanjaAllocationValidationTests(unittest.TestCase):
         self.assertTrue(health["transactions"][0]["details"][0]["tambahan_di_luar_rencana"])
         self.assertEqual(health["nilai_belanja_tambahan"], 3000)
 
+    def test_creates_note_payment_and_links_transfer_atomically(self):
+        supplier = models.Supplier(kode="SUP-TRANSFER", nama="Supplier Transfer")
+        self.db.add(supplier)
+        self.db.flush()
+        mutasi = models.MutasiKas(
+            tanggal=date(2026, 11, 10),
+            deskripsi="Transfer supplier",
+            jumlah=Decimal("1500"),
+            fingerprint="transfer-note-atomic",
+        )
+        self.db.add(mutasi)
+        self.db.commit()
+
+        result = create_belanja({
+            "tanggal_belanja": "2026-11-10",
+            "supplier_id": supplier.id,
+            "mutasi_id": mutasi.id,
+            "details": [self._detail("2", "2")],
+        }, self.db, SimpleNamespace(id=None))
+        transaction = self.db.query(models.TransaksiBelanja).filter_by(
+            id=result["id"]
+        ).one()
+        debt = self.db.query(models.HutangSupplier).filter_by(
+            id=transaction.hutang_id
+        ).one()
+        payment = self.db.query(models.PembayaranHutang).filter_by(
+            hutang_id=debt.id
+        ).one()
+        transfer_link = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction.id,
+        ).one()
+
+        self.assertEqual(transaction.total, Decimal("2000.00"))
+        self.assertEqual(debt.jumlah_terbayar, Decimal("1500.00"))
+        self.assertEqual(debt.sisa, Decimal("500.00"))
+        self.assertEqual(debt.status, models.HutangStatus.sebagian)
+        self.assertEqual(transaction.status, models.BelanjaStatus.sebagian)
+        self.assertEqual(payment.jumlah_bayar, Decimal("1500.00"))
+        self.assertEqual(payment.tanggal_bayar, mutasi.tanggal)
+        self.assertEqual(transfer_link.jumlah_dialokasikan, Decimal("1500.00"))
+        self.assertEqual(
+            self.db.query(models.MutasiKasPO).filter_by(
+                mutasi_kas_id=mutasi.id,
+                po_id=self.po_id,
+                supplier_id=supplier.id,
+            ).count(),
+            1,
+        )
+
+    def test_transfer_note_rejects_partial_po_allocation_before_creating_records(self):
+        supplier = models.Supplier(kode="SUP-TRANSFER-INVALID", nama="Supplier Invalid")
+        self.db.add(supplier)
+        mutasi = models.MutasiKas(
+            tanggal=date(2026, 11, 10),
+            deskripsi="Transfer supplier",
+            jumlah=Decimal("1500"),
+            fingerprint="transfer-note-invalid",
+        )
+        self.db.add(mutasi)
+        self.db.commit()
+
+        detail = self._detail("2", "1")
+        with self.assertRaises(HTTPException) as error:
+            create_belanja({
+                "tanggal_belanja": "2026-11-10",
+                "supplier_id": supplier.id,
+                "mutasi_id": mutasi.id,
+                "details": [detail],
+            }, self.db, SimpleNamespace(id=None))
+
+        self.assertIn("Seluruh qty belanja", error.exception.detail)
+        self.assertEqual(self.db.query(models.TransaksiBelanja).count(), 0)
+        self.assertEqual(self.db.query(models.HutangSupplier).count(), 0)
+
     def test_weekly_summary_compares_actual_belanja_and_invoice_modal(self):
         detail = self._detail("2", "2")
         detail["satuan"] = "Kg"
