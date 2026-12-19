@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import Layout from "@/components/Layout";
-import { laporanApi, dapurApi } from "@/lib/api";
+import { laporanApi, dapurApi, dashboardApi } from "@/lib/api";
 import Link from "next/link";
+import KitchenFilter from "@/components/KitchenFilter";
 
 const formatRupiah = (v) => `Rp ${parseFloat(v || 0).toLocaleString("id-ID")}`;
 const formatDateInput = value => (
@@ -80,7 +81,10 @@ export default function LaporanPage() {
   const [dapurs, setDapurs] = useState([]);
   const [selectedDapurIds, setSelectedDapurIds] = useState([]);
   const [groupBy, setGroupBy] = useState("gabungan");
-  const [customGroupText, setCustomGroupText] = useState("");
+  const [customGroups, setCustomGroups] = useState([
+    { label: "Kelompok 1", dapur_ids: [] },
+    { label: "Kelompok 2", dapur_ids: [] },
+  ]);
 
   // Data per-grup L/R (gabungan + terpisah)
   const [grups, setGrups] = useState([]);
@@ -91,6 +95,7 @@ export default function LaporanPage() {
   const [hutangPiutang, setHutangPiutang] = useState(null);
   const [belanjaAktual, setBelanjaAktual] = useState(null);
   const [ringkasan, setRingkasan] = useState(null);
+  const [financialDashboard, setFinancialDashboard] = useState(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -103,21 +108,22 @@ export default function LaporanPage() {
     setLoading(true);
     try {
       const tahunForTrend = parseInt(startDate.split("-")[0]) || new Date().getFullYear();
-      const customGroups = customGroupText.split(";").map((group, index) => {
-        const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
-        return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
-      }).filter(Boolean);
       const groupParams = {
         dapur_ids: selectedDapurIds.join(","),
         group_by: groupBy,
         ...(groupBy === "kustom" ? { custom_groups: JSON.stringify(customGroups) } : {}),
       };
-      const [perGrupRes, belanjaPerGrupRes, belanjaRes, hp, rs] = await Promise.all([
+      const [perGrupRes, belanjaPerGrupRes, belanjaRes, hp, rs, financialRes] = await Promise.all([
         laporanApi.labaRugi(startDate, endDate, undefined, undefined, false, groupParams),
         laporanApi.pembelianPerGrup(startDate, endDate),
         laporanApi.pembelanjaan(startDate, endDate),
         laporanApi.hutangPiutang(startDate, endDate),
         laporanApi.ringkasan(tahunForTrend, undefined, groupParams),
+        dashboardApi.financialSummary({
+          start_date: startDate,
+          end_date: endDate,
+          ...groupParams,
+        }),
       ]);
       const newGrups = perGrupRes.data.groups || perGrupRes.data.grups || [];
       setGrups(newGrups);
@@ -126,9 +132,10 @@ export default function LaporanPage() {
       setBelanjaAktual(belanjaRes.data);
       setHutangPiutang(hp.data);
       setRingkasan(rs.data);
+      setFinancialDashboard(financialRes.data);
     } catch (e) { console.error(e); }
     finally { setLoading(false); }
-  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText]);
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroups]);
 
   useEffect(() => {
     let active = true;
@@ -166,28 +173,15 @@ export default function LaporanPage() {
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {/* Dropdown Grup Laporan */}
-          <select
-            multiple
-            aria-label="Pilih dapur laporan"
-            value={selectedDapurIds}
-            onChange={event => setSelectedDapurIds(Array.from(event.target.selectedOptions, option => option.value))}
-            style={{ minHeight: 40 }}
-          >
-            {dapurs.map(kitchen => <option key={kitchen.id} value={String(kitchen.id)}>{kitchen.nama}</option>)}
-          </select>
-          <select aria-label="Mode pengelompokan dapur" value={groupBy} onChange={event => setGroupBy(event.target.value)}>
-            <option value="dapur">Per dapur</option>
-            <option value="gabungan">Gabungan</option>
-            <option value="kustom">Kelompok kustom</option>
-          </select>
-          {groupBy === "kustom" && (
-            <input
-              aria-label="Kelompok dapur kustom"
-              placeholder="Contoh ID: 1,2;3"
-              value={customGroupText}
-              onChange={event => setCustomGroupText(event.target.value)}
-            />
-          )}
+          <KitchenFilter
+            dapurs={dapurs}
+            selectedIds={selectedDapurIds}
+            onSelectedIdsChange={setSelectedDapurIds}
+            groupBy={groupBy}
+            onGroupByChange={setGroupBy}
+            customGroups={customGroups}
+            onCustomGroupsChange={setCustomGroups}
+          />
           {grups.length > 1 && (
             <select
               style={{
@@ -251,7 +245,7 @@ export default function LaporanPage() {
                   background: "rgba(245,158,11,0.1)", color: "#b45309",
                   border: "1px solid rgba(245,158,11,0.25)",
                 }}>
-                  ⚙️ Rule: Margin &le; 12% ? {labaRugi.overhead_persen_config || labaRugi.overhead_persen}% Pendapatan : 1/3 Laba Kotor
+                  ⚙️ Overhead: {(labaRugi.overhead_persen_config || labaRugi.overhead_persen || 0)}% × laba kotor positif
                 </span>
               )}
               {labaRugi.overhead_mode === "aktual" && (
@@ -271,23 +265,23 @@ export default function LaporanPage() {
             <KPICard icon="💰" label="Pendapatan" accent="#10b981" color="#059669"
               href="/invoice?status=paid"
               value={formatRupiah(labaRugi.pendapatan?.invoice_semua)}
-              sub={`Invoice terbayar — klik untuk lihat`} />
+              sub="Invoice paid + unpaid non-cancelled · klik untuk lihat" />
             <KPICard icon="🛒" label="Belanja Aktual" accent="#ef4444" color="#dc2626"
               href="/belanja"
-              value={formatRupiah(belanjaAktual?.total_nilai_pembelanjaan)}
-              sub={`${belanjaAktual?.total_transaksi || 0} transaksi BLJ pada periode`} />
+              value={formatRupiah(labaRugi.harga_pokok_pembelian?.total_belanja_aktual)}
+              sub="BLJ aktual menurut tanggal nota · estimasi dikecualikan" />
             <KPICard icon="📦" label="HPP Invoice" accent="#f97316" color="#c2410c"
               href="/laporan/laba-rugi"
               value={formatRupiah(labaRugi.harga_pokok_pembelian?.total)}
-              sub="Qty realisasi × harga beli pada invoice terbayar" />
+              sub="Invoice PO bahan baku · qty × harga beli" />
             <KPICard icon="🔴" label="Sisa Hutang Supplier" accent="#dc2626" color="#b91c1c"
               href="/hutang"
-              value={formatRupiah(hutangPiutang?.hutang?.sisa)}
-              sub="Sisa hutang bertanggal dalam periode terpilih" />
+              value={formatRupiah(financialDashboard?.kpi?.hutang_berjalan)}
+              sub="Sisa hutang supplier berjalan · sesuai filter dapur" />
             <KPICard icon="⚙️" label="Biaya Operasional" accent="#f59e0b" color="#b45309"
               href="/operasional"
               value={formatRupiah(labaRugi.biaya_operasional?.total)}
-              sub="Klik untuk kelola biaya" />
+              sub="OperasionalCost + invoice PO ops + overhead" />
             <KPICard
               icon={labaRugi.laba_bersih >= 0 ? "📈" : "📉"}
               label="Laba Bersih"
@@ -314,7 +308,7 @@ export default function LaporanPage() {
                   { label: "= LABA KOTOR (Bruto)", value: labaRugi.laba_kotor, color: "#3b82f6", bold: true, border: true, show: true },
                   { label: "Biaya Operasional", value: labaRugi.biaya_operasional?.total, color: "#b45309", sign: "−", indent: false, show: true },
                   { label: labaRugi.overhead_mode === "persen" ? "= LABA BERSIH DAPUR" : "= LABA BERSIH", value: labaRugi.laba_bersih, color: labaRugi.laba_bersih >= 0 ? "#059669" : "#dc2626", bold: true, big: true, border: true, show: true },
-                  { label: "= LABA BERSIH KOPERASI", value: labaRugi.sisa_margin_pusat, color: "#8b5cf6", sign: "", bold: true, big: true, border: false, show: labaRugi.overhead_mode === "persen" },
+                  { label: "Overhead terkonfigurasi", value: labaRugi.sisa_margin_pusat, color: "#8b5cf6", sign: "", bold: true, big: true, border: false, show: labaRugi.overhead_mode === "persen" },
                 ].filter(r => r.show).map((row, i) => (
                   <div key={i} style={{
                     display: "flex", justifyContent: "space-between", alignItems: "center",

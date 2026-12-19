@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import Layout from "@/components/Layout";
 import { laporanApi, dapurApi } from "@/lib/api";
+import KitchenFilter from "@/components/KitchenFilter";
 
 const formatRupiah = (v) => `Rp ${parseFloat(v || 0).toLocaleString("id-ID")}`;
 const BULAN_FULL = ["", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -40,7 +41,10 @@ export default function MarginPage() {
   const [dapurs, setDapurs] = useState([]);
   const [selectedDapurIds, setSelectedDapurIds] = useState([]);
   const [groupBy, setGroupBy] = useState("gabungan");
-  const [customGroupText, setCustomGroupText] = useState("");
+  const [customGroups, setCustomGroups] = useState([
+    { label: "Kelompok 1", dapur_ids: [] },
+    { label: "Kelompok 2", dapur_ids: [] },
+  ]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
@@ -57,10 +61,6 @@ export default function MarginPage() {
   const load = async () => {
     setLoading(true); setError("");
     try {
-      const customGroups = customGroupText.split(";").map((group, index) => {
-        const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
-        return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
-      }).filter(Boolean);
       const res = await laporanApi.margin(startDate, endDate, undefined, {
         dapur_ids: selectedDapurIds.join(","),
         group_by: groupBy,
@@ -77,10 +77,6 @@ export default function MarginPage() {
 
   useEffect(() => {
     let active = true;
-    const customGroups = customGroupText.split(";").map((group, index) => {
-      const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
-      return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
-    }).filter(Boolean);
     Promise.resolve().then(() => laporanApi.margin(startDate, endDate, undefined, {
       dapur_ids: selectedDapurIds.join(","),
       group_by: groupBy,
@@ -100,7 +96,7 @@ export default function MarginPage() {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText]);
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroups]);
 
   const sortedItems = data?.per_item
     ? [...data.per_item]
@@ -126,32 +122,15 @@ export default function MarginPage() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <select
-            multiple
-            aria-label="Pilih dapur"
-            style={{
-              padding: "8px 12px", border: "1.5px solid var(--color-border)", borderRadius: 8,
-              fontFamily: "inherit", fontSize: 13.5, background: "white", cursor: "pointer", outline: "none",
-              minWidth: 130, minHeight: 42,
-            }}
-            value={selectedDapurIds}
-            onChange={e => { setLoading(true); setSelectedDapurIds(Array.from(e.target.selectedOptions, option => option.value)); }}
-          >
-            {dapurs.map(d => <option key={d.id} value={d.id}>{d.nama}</option>)}
-          </select>
-          <select aria-label="Mode pengelompokan dapur" value={groupBy} onChange={e => { setLoading(true); setGroupBy(e.target.value); }}>
-            <option value="dapur">Per dapur</option>
-            <option value="gabungan">Gabungan</option>
-            <option value="kustom">Kelompok kustom</option>
-          </select>
-          {groupBy === "kustom" && (
-            <input
-              aria-label="Kelompok dapur kustom"
-              placeholder="Contoh ID: 1,2;3"
-              value={customGroupText}
-              onChange={e => { setLoading(true); setCustomGroupText(e.target.value); }}
-            />
-          )}
+          <KitchenFilter
+            dapurs={dapurs}
+            selectedIds={selectedDapurIds}
+            onSelectedIdsChange={ids => { setLoading(true); setSelectedDapurIds(ids); }}
+            groupBy={groupBy}
+            onGroupByChange={value => { setLoading(true); setGroupBy(value); }}
+            customGroups={customGroups}
+            onCustomGroupsChange={setCustomGroups}
+          />
           <div style={{ display: "flex", gap: 8, alignItems: "center", borderLeft: "1px solid var(--color-border)", paddingLeft: 8 }}>
             <input style={{
               padding: "8px 12px", border: "1.5px solid var(--color-border)", borderRadius: 8,

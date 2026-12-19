@@ -1225,6 +1225,9 @@ def calculate_profit_loss_groups(
                 "laba_kotor": report["laba_kotor"],
                 "biaya_operasional": report["biaya_operasional"]["total"],
                 "laba_bersih": report["laba_bersih"],
+                "overhead": report["biaya_operasional"]["overhead_persen"],
+                "belanja_aktual": report["harga_pokok_pembelian"]["total_belanja_aktual"],
+                "saldo_invoice_unpaid": report["saldo_tertahan"]["total"],
             },
         }
 
@@ -1276,6 +1279,18 @@ def calculate_profit_loss_groups(
     gross = sum((decimal_value(item["laba_kotor"]) for item in reports), ZERO)
     group_operating = sum((decimal_value(item["biaya_operasional"]["total"]) for item in reports), ZERO)
     operating = group_operating + shared_operating_cost
+    overhead = sum(
+        (decimal_value(item["sisa_margin_pusat"]) for item in reports),
+        ZERO,
+    )
+    actual_purchase = sum(
+        (decimal_value(item["harga_pokok_pembelian"]["total_belanja_aktual"]) for item in reports),
+        ZERO,
+    )
+    unpaid_invoice = sum(
+        (decimal_value(item["saldo_tertahan"]["total"]) for item in reports),
+        ZERO,
+    )
     return {
         "group_by": group_by,
         "groups": reports,
@@ -1286,6 +1301,10 @@ def calculate_profit_loss_groups(
             "laba_kotor": money_value(gross),
             "biaya_operasional": money_value(operating),
             "laba_bersih": money_value(gross - operating),
+            "biaya_operasional": money_value(operating),
+            "overhead": money_value(overhead),
+            "belanja_aktual": money_value(actual_purchase),
+            "saldo_invoice_unpaid": money_value(unpaid_invoice),
         },
         "definisi_biaya_global": (
             "OperasionalCost tidak memiliki dapur_id; tidak dibagi ke kelompok dan "
@@ -1513,6 +1532,11 @@ def calculate_dashboard_financials(
             "pendapatan": grouped["totals"]["pendapatan"],
             "modal": grouped["totals"]["modal"],
             "laba_kotor": grouped["totals"]["laba_kotor"],
+            "laba_bersih": grouped["totals"]["laba_bersih"],
+            "biaya_operasional": grouped["totals"]["biaya_operasional"],
+            "overhead": grouped["totals"].get("overhead", 0),
+            "belanja_aktual": grouped["totals"].get("belanja_aktual", 0),
+            "saldo_invoice_unpaid": grouped["totals"].get("saldo_invoice_unpaid", 0),
             "hutang_berjalan": money_value(debt_total),
             "nota_tertunda": {
                 "jumlah": sum(item["nota_tertunda"]["jumlah"] for item in reports),
@@ -1551,6 +1575,9 @@ def calculate_dashboard_financials(
                 "pendapatan": item["pendapatan"]["invoice_semua"],
                 "modal": item["harga_pokok_pembelian"]["total"],
                 "laba_kotor": item["laba_kotor"],
+                "laba_bersih": item["laba_bersih"],
+                "biaya_operasional": item["biaya_operasional"]["total"],
+                "belanja_aktual": item["harga_pokok_pembelian"]["total_belanja_aktual"],
             }
             for item in reports
         ],

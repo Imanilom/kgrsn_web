@@ -3,6 +3,7 @@ import Link from "next/link";
 import { dashboardApi, dapurApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
 import { useCurrentUser } from "@/lib/useCurrentUser";
+import KitchenFilter from "@/components/KitchenFilter";
 import {
   LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Legend,
@@ -20,7 +21,10 @@ export default function Dashboard() {
   const [endDate, setEndDate] = useState(now.toISOString().slice(0, 10));
   const [selectedDapurIds, setSelectedDapurIds] = useState([]);
   const [groupBy, setGroupBy] = useState("gabungan");
-  const [customGroupText, setCustomGroupText] = useState("");
+  const [customGroups, setCustomGroups] = useState([
+    { label: "Kelompok 1", dapur_ids: [] },
+    { label: "Kelompok 2", dapur_ids: [] },
+  ]);
   const [dapurs, setDapurs] = useState([]);
   const [financialData, setFinancialData] = useState(null);
   const [financialError, setFinancialError] = useState("");
@@ -48,10 +52,6 @@ export default function Dashboard() {
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
-    const customGroups = customGroupText.split(";").map((group, index) => {
-      const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
-      return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
-    }).filter(Boolean);
     dashboardApi.financialSummary({
       start_date: startDate,
       end_date: endDate,
@@ -67,7 +67,7 @@ export default function Dashboard() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText]);
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroups]);
 
   useEffect(() => {
     if (!userRole || !receiptRoles.includes(userRole)) return;
@@ -94,8 +94,13 @@ export default function Dashboard() {
   const kpi = financialData?.kpi;
   const stats = kpi ? [
     { label: "Pendapatan", value: formatRupiah(kpi.pendapatan), source: "Invoice paid + unpaid non-cancelled", icon: "💰" },
-    { label: "Modal", value: formatRupiah(kpi.modal), source: "Invoice bahan baku · qty × harga beli", icon: "🛒" },
+    { label: "Modal bahan baku", value: formatRupiah(kpi.modal), source: "Invoice PO bahan baku · qty × harga beli", icon: "🛒" },
+    { label: "Belanja aktual", value: formatRupiah(kpi.belanja_aktual), source: "BLJ aktual · tanggal nota", icon: "📦" },
     { label: "Laba kotor", value: formatRupiah(kpi.laba_kotor), source: "Pendapatan − modal", icon: "📈" },
+    { label: "Biaya operasional", value: formatRupiah(kpi.biaya_operasional), source: "OperasionalCost + invoice PO ops + overhead", icon: "⚙️" },
+    { label: "Overhead terkonfigurasi", value: formatRupiah(kpi.overhead), source: "Persentase × laba kotor pada dapur terpisah", icon: "🏷️" },
+    { label: "Laba bersih", value: formatRupiah(kpi.laba_bersih), source: "Laba kotor − biaya operasional", icon: "💹" },
+    { label: "Saldo invoice unpaid", value: formatRupiah(kpi.saldo_invoice_unpaid), source: "Invoice unpaid · belum menjadi kas diterima", icon: "🧾" },
     { label: "Hutang berjalan", value: formatRupiah(kpi.hutang_berjalan), source: "Sisa hutang supplier saat ini", icon: "🧾" },
     { label: "Nota tertunda", value: `${kpi.nota_tertunda.jumlah} · ${formatRupiah(kpi.nota_tertunda.total)}`, source: "Estimasi PO belum dikonfirmasi", icon: "⏳" },
     { label: "Transfer belum jadi nota", value: `${kpi.transfer_belum_jadi_nota.jumlah} · ${formatRupiah(kpi.transfer_belum_jadi_nota.total)}`, source: "Debit pembelian tanpa BLJ aktual", icon: "🏦" },
@@ -126,29 +131,16 @@ export default function Dashboard() {
           <p className="page-subtitle">Angka memakai definisi laporan keuangan yang sama</p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <select
-            multiple
-            aria-label="Filter dapur dashboard"
-            value={selectedDapurIds}
-            disabled={["akuntan", "operator"].includes(userRole)}
-            onChange={event => setSelectedDapurIds(Array.from(event.target.selectedOptions, option => option.value))}
-            style={{ minHeight: 40 }}
-          >
-            {dapurs.map(kitchen => <option key={kitchen.id} value={String(kitchen.id)}>{kitchen.nama}</option>)}
-          </select>
-          <select aria-label="Mode pengelompokan dashboard" value={groupBy} onChange={event => setGroupBy(event.target.value)}>
-            <option value="dapur">Per dapur</option>
-            <option value="gabungan">Gabungan</option>
-            <option value="kustom">Kelompok kustom</option>
-          </select>
-          {groupBy === "kustom" && (
-            <input
-              aria-label="Kelompok dapur dashboard"
-              placeholder="Contoh ID: 1,2;3"
-              value={customGroupText}
-              onChange={event => setCustomGroupText(event.target.value)}
-            />
-          )}
+          <KitchenFilter
+            dapurs={dapurs}
+            selectedIds={selectedDapurIds}
+            onSelectedIdsChange={setSelectedDapurIds}
+            groupBy={groupBy}
+            onGroupByChange={setGroupBy}
+            customGroups={customGroups}
+            onCustomGroupsChange={setCustomGroups}
+            restricted={["akuntan", "operator"].includes(userRole)}
+          />
           <input type="date" value={startDate} onChange={event => setStartDate(event.target.value)} />
           <input type="date" value={endDate} onChange={event => setEndDate(event.target.value)} />
         </div>

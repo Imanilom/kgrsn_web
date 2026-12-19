@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import Layout from "@/components/Layout";
 import { laporanApi, dapurApi } from "@/lib/api";
+import KitchenFilter from "@/components/KitchenFilter";
 
 const formatRupiah = (v) => `Rp ${parseFloat(v || 0).toLocaleString("id-ID")}`;
 const BULAN_FULL = ["", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -44,7 +45,10 @@ export default function LabaRugiPage() {
   const [dapurs, setDapurs] = useState([]);
   const [selectedDapurIds, setSelectedDapurIds] = useState([]);
   const [groupBy, setGroupBy] = useState("gabungan");
-  const [customGroupText, setCustomGroupText] = useState("");
+  const [customGroups, setCustomGroups] = useState([
+    { label: "Kelompok 1", dapur_ids: [] },
+    { label: "Kelompok 2", dapur_ids: [] },
+  ]);
   const [selectedJenisInvoice, setSelectedJenisInvoice] = useState("");
   const [includeDraft, setIncludeDraft] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -105,10 +109,6 @@ export default function LabaRugiPage() {
     }
   };
 
-  const customGroups = useMemo(() => customGroupText.split(";").map((group, index) => {
-    const ids = group.split(",").map(value => Number(value.trim())).filter(Number.isInteger);
-    return ids.length ? { label: `Kelompok ${index + 1}`, dapur_ids: ids } : null;
-  }).filter(Boolean), [customGroupText]);
 
   const load = async () => {
     setLoading(true); setError("");
@@ -165,7 +165,7 @@ export default function LabaRugiPage() {
     };
     fetchReport();
     return () => { active = false; };
-  }, [startDate, endDate, selectedDapurIds, groupBy, customGroupText, customGroups, selectedJenisInvoice, includeDraft]);
+  }, [startDate, endDate, selectedDapurIds, groupBy, customGroups, selectedJenisInvoice, includeDraft]);
 
   const isProfit = (data?.total_kelompok?.laba_bersih ?? data?.laba_bersih) >= 0;
   const selectedDapurName = selectedDapurIds.length
@@ -191,35 +191,15 @@ export default function LabaRugiPage() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <select
-            multiple
-            aria-label="Pilih dapur"
-            style={{
-              padding: "8px 12px", border: "1.5px solid var(--color-border)", borderRadius: 8,
-              fontFamily: "inherit", fontSize: 13.5, background: "white", cursor: "pointer", outline: "none",
-              minWidth: 130, minHeight: 42,
-            }}
-            value={selectedDapurIds}
-            onChange={e => {
-              setLoading(true);
-              setSelectedDapurIds(Array.from(e.target.selectedOptions, option => option.value));
-            }}
-          >
-            {dapurs.map(d => <option key={d.id} value={d.id}>{d.nama}</option>)}
-          </select>
-          <select aria-label="Mode pengelompokan dapur" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
-            <option value="dapur">Per dapur</option>
-            <option value="gabungan">Gabungan</option>
-            <option value="kustom">Kelompok kustom</option>
-          </select>
-          {groupBy === "kustom" && (
-            <input
-              aria-label="Kelompok dapur kustom"
-              placeholder="Contoh ID: 1,2;3"
-              value={customGroupText}
-              onChange={e => setCustomGroupText(e.target.value)}
-            />
-          )}
+          <KitchenFilter
+            dapurs={dapurs}
+            selectedIds={selectedDapurIds}
+            onSelectedIdsChange={ids => { setLoading(true); setSelectedDapurIds(ids); }}
+            groupBy={groupBy}
+            onGroupByChange={value => { setLoading(true); setGroupBy(value); }}
+            customGroups={customGroups}
+            onCustomGroupsChange={setCustomGroups}
+          />
           <select
             aria-label="Filter jenis invoice"
             style={{

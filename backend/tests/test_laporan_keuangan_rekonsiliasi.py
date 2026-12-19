@@ -455,4 +455,8 @@ class LaporanKeuanganRekonsiliasiTests(unittest.TestCase):
         self.assertEqual(margin["per_item"][0]["total_harga_jual"], 200)
         self.assertEqual(dashboard["kpi"]["pendapatan"], grouped["totals"]["pendapatan"])
         self.assertEqual(dashboard["kpi"]["modal"], grouped["totals"]["modal"])
+        self.assertIn("laba_bersih", dashboard["kpi"])
+        self.assertIn("biaya_operasional", dashboard["kpi"])
+        self.assertIn("belanja_aktual", dashboard["kpi"])
+        self.assertIn("saldo_invoice_unpaid", dashboard["kpi"])
         self.assertEqual(custom["totals"]["pendapatan"], grouped["totals"]["pendapatan"])
