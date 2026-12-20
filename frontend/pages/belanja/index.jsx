@@ -90,7 +90,7 @@ export default function BelanjaIndex() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([dapurApi.list(), supplierApi.list()])
+    Promise.all([dapurApi.list(), supplierApi.list({ is_active: true })])
       .then(([dapursResponse, suppliersResponse]) => {
         if (!active) return;
         setDapurOptions(dapursResponse.data);

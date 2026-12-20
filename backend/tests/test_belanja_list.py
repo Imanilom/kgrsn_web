@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 import models
 from database import Base, migrate_transaksi_belanja_indexes
 from routers.belanja import list_belanja
+from routers.supplier import list_supplier
 
 
 class BelanjaListTests(unittest.TestCase):
@@ -203,6 +204,22 @@ class BelanjaListTests(unittest.TestCase):
             "ix_transaksi_belanja_status",
             "ix_transaksi_belanja_auto_po_id",
         }.issubset(indexes))
+
+    def test_supplier_filter_options_can_exclude_merged_inactive_suppliers(self):
+        merged_supplier = models.Supplier(
+            kode="SUP-MERGED-LIST",
+            nama="Supplier Lama",
+            is_active=False,
+        )
+        self.db.add(merged_supplier)
+        self.db.commit()
+
+        suppliers = list_supplier(is_active=True, db=self.db, _=None)
+
+        self.assertEqual(
+            {supplier.id for supplier in suppliers},
+            {self.supplier_a.id, self.supplier_b.id},
+        )
 
 
 if __name__ == "__main__":
