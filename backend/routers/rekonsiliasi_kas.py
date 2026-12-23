@@ -597,7 +597,6 @@ def _transaction_in_payment_window(
     return (
         period_start <= transaksi.tanggal_belanja <= mutasi.tanggal
         and transaksi.tanggal_belanja <= period_end
-        and transaksi.tanggal_belanja < mutasi.tanggal
     )
 
 
@@ -641,6 +640,10 @@ def _candidate_signals(
     remaining_amount = transaction_balance["sisa_belum_dibayar"]
     if remaining_amount is None:
         remaining_amount = float(transaksi.total or 0)
+    remaining_decimal = Decimal(str(remaining_amount))
+    mutation_amount = Decimal(str(mutasi.jumlah))
+    amount_difference = remaining_decimal - mutation_amount
+    date_difference = (transaksi.tanggal_belanja - mutasi.tanggal).days
 
     reference = _match_tokens(transaksi.nomor_transaksi or "")
     description_tokens = description.split()
@@ -748,9 +751,9 @@ def _candidate_signals(
     return {
         **_serialize_transaksi(transaksi),
         **transaction_balance,
-        "selisih_nominal": float(
-            Decimal(str(remaining_amount)) - Decimal(str(mutasi.jumlah))
-        ),
+        "selisih_nominal": float(amount_difference),
+        "nominal_sama": amount_difference.quantize(Decimal("0.01")) == Decimal("0.00"),
+        "selisih_tanggal_hari": date_difference,
         "kemiripan_nama": name_similarity,
         "penerima_cocok": alias_record is not None,
         "alias_terkonfirmasi": bool(
@@ -814,6 +817,8 @@ def _rank_candidates(
             candidate["sudah_lunas"] = True
         ranked.append((candidate, item))
     ranked.sort(key=lambda pair: (
+        not pair[0]["nominal_sama"],
+        abs(pair[0]["selisih_tanggal_hari"]),
         not pair[0]["alias_terkonfirmasi"],
         not pair[0]["penerima_cocok"],
         not (pair[0]["nomor_referensi_cocok"] or pair[0]["nomor_po_cocok"]),
@@ -836,6 +841,7 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
         "kemiripan_nama",
         "kemiripan_item",
         "kemiripan_lokasi_po",
+        "nominal_sama",
     )
     for candidate in candidates:
         if not any(key in candidate for key in signal_keys):
@@ -847,6 +853,7 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
             or candidate.get("kemiripan_nama", 0) >= 65
             or candidate.get("kemiripan_item", 0) >= 70
             or candidate.get("kemiripan_lokasi_po", 0) >= 85
+            or candidate.get("nominal_sama")
         ):
             return True
     return False
@@ -878,6 +885,7 @@ def _exact_amount_combinations(
                 or candidate.get("kemiripan_nama", 0) >= 65
                 or candidate.get("kemiripan_item", 0) >= 70
                 or candidate.get("kemiripan_lokasi_po", 0) >= 85
+                or candidate.get("nominal_sama")
             )
         ):
             eligible.append(candidate)
@@ -1042,6 +1050,7 @@ def _serialize_mutasi(
                 or item.get("kemiripan_nama", 0) >= 65
                 or item.get("nomor_referensi_cocok")
                 or item.get("nomor_po_cocok")
+                or item.get("nominal_sama")
             )
         ]
         if any(item.get("alokasi_perlu_diperiksa") for item in candidates):
@@ -1841,7 +1850,7 @@ def list_mutasi(
             transaction_id
             for (transaction_id,) in db.query(models.TransaksiBelanja.id).filter(
                 models.TransaksiBelanja.tanggal_belanja >= candidate_start,
-                models.TransaksiBelanja.tanggal_belanja < candidate_end,
+                models.TransaksiBelanja.tanggal_belanja <= candidate_end,
                 or_(
                     models.TransaksiBelanja.auto_po_id.is_(None),
                     models.TransaksiBelanja.receipt_confirmed_at.isnot(None),

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from routers.rekonsiliasi_kas import (
     _auto_match_pairs,
     _candidate_signals,
+    _has_relevant_transaction_candidate,
     _rank_candidates,
     _serialize_mutasi,
     _transaction_in_payment_window,
@@ -183,6 +184,33 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         mutasi.deskripsi += " PO-AYAM-01"
         self.assertTrue(_candidate_signals(mutasi, ayam)["nomor_po_cocok"])
 
+    def test_exact_amount_and_closest_date_rank_before_text_similarity(self):
+        mutasi = _mutasi()
+        mutasi.deskripsi = "Transfer tanpa nama supplier"
+        same_day_same_amount = SimpleNamespace(
+            id=31,
+            nomor_transaksi="TRX-EXACT",
+            tanggal_belanja=mutasi.tanggal,
+            supplier_nama="Supplier Tidak Terkait",
+            supplier=None,
+            total=Decimal("10000"),
+        )
+        prior_day_different_amount = SimpleNamespace(
+            id=32,
+            nomor_transaksi="TRX-NAME",
+            tanggal_belanja=date(2026, 11, 8),
+            supplier_nama="Transfer tanpa nama supplier",
+            supplier=None,
+            total=Decimal("9000"),
+        )
+
+        result = _rank_candidates(mutasi, [prior_day_different_amount, same_day_same_amount])
+
+        self.assertEqual([item["id"] for item in result], [31, 32])
+        self.assertTrue(result[0]["nominal_sama"])
+        self.assertEqual(result[0]["selisih_tanggal_hari"], 0)
+        self.assertTrue(_has_relevant_transaction_candidate(result))
+
     def test_candidate_must_be_bought_within_nine_days_before_payment(self):
         mutasi = _mutasi()
         mutasi.tanggal = date(2026, 11, 11)
@@ -265,7 +293,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
 
         self.assertTrue(_transaction_in_payment_window(mutasi, boundary))
         self.assertFalse(_transaction_in_payment_window(mutasi, older))
-        self.assertFalse(_transaction_in_payment_window(mutasi, same_day))
+        self.assertTrue(_transaction_in_payment_window(mutasi, same_day))
         self.assertFalse(_transaction_in_payment_window(mutasi, future))
 
 

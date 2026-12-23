@@ -184,7 +184,9 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         latest = self._transaction(
             "TRX-LATEST", "Supplier A", 1000, date(2026, 11, 8)
         )
-        self._transaction("TRX-SAME_DAY", "Supplier A", 1000, date(2026, 11, 9))
+        same_day = self._transaction(
+            "TRX-SAME_DAY", "Supplier A", 1000, date(2026, 11, 9)
+        )
         self._transaction("TRX-FUTURE", "Supplier A", 1000, date(2026, 11, 10))
         mutasi = self._mutasi(1000)
 
@@ -197,7 +199,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         )
 
         candidate_ids = {item["id"] for item in result[0]["kandidat"]}
-        self.assertEqual(candidate_ids, {earliest.id, latest.id})
+        self.assertEqual(candidate_ids, {earliest.id, latest.id, same_day.id})
 
     def test_duplicate_tracking_migration_can_be_rolled_back(self):
         engine = create_engine("sqlite:///:memory:")
@@ -638,6 +640,27 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
 
         self.assertEqual([candidate["id"] for candidate in candidates], [matching.id])
         self.assertEqual(candidates[0]["selisih_nominal"], 250)
+
+    def test_listing_shows_same_day_exact_amount_transaction_as_match_candidate(self):
+        transaction = self._transaction(
+            "TRX-EXACT-SAME-DAY",
+            "Supplier Tanpa Referensi",
+            10000,
+            date(2026, 11, 9),
+        )
+        self._mutasi(10000)
+
+        results = list_mutasi(
+            date(2026, 11, 9),
+            date(2026, 11, 9),
+            "belum_cocok",
+            self.db,
+            object(),
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual([candidate["id"] for candidate in results[0]["kandidat"]], [transaction.id])
+        self.assertTrue(results[0]["kandidat"][0]["nominal_sama"])
 
     def test_candidate_search_honors_optional_date_bounds(self):
         in_window = self._transaction(

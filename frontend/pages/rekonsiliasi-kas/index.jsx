@@ -14,6 +14,37 @@ function formatDate(value) {
   });
 }
 
+function formatDateTime(value) {
+  if (!value) return "—";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString("id-ID", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+const auditActionLabels = {
+  match_blj: "Pencocokan BLJ",
+  match_po: "Pencocokan PO",
+  match_invoice: "Pencocokan invoice",
+  match_invoice_items: "Pencocokan item invoice",
+  unmatch: "Pembatalan pencocokan",
+  classify_non_purchase: "Klasifikasi non-pembelian",
+  clear_non_purchase: "Penghapusan klasifikasi",
+  mark_duplicate: "Penandaan mutasi duplikat",
+};
+
+const auditSourceLabels = {
+  manual: "Manual",
+  automatic: "Otomatis",
+  import: "Impor",
+};
+
 function formatSelisihTransfer(jumlahTransfer, totalTransaksi) {
   const difference = Math.round((Number(jumlahTransfer) - Number(totalTransaksi)) * 100) / 100;
   if (!difference) return "Nominal pas";
@@ -47,8 +78,13 @@ export default function RekonsiliasiKasPage() {
   const [selectedNonPurchase, setSelectedNonPurchase] = useState([]);
   const [bulkClassification, setBulkClassification] = useState({ kategori: "", catatan: "" });
   const [auditEntries, setAuditEntries] = useState({});
+  const [auditLoading, setAuditLoading] = useState({});
   const [visibleAudit, setVisibleAudit] = useState({});
   const [filter, setFilter] = useState({ status: "" });
+  const [searchText, setSearchText] = useState("");
+  const [flowFilter, setFlowFilter] = useState("");
+  const [amountFilter, setAmountFilter] = useState({ min: "", max: "" });
+  const [customPeriod, setCustomPeriod] = useState({ start: "", end: "" });
   const [weekDate, setWeekDate] = useState("");
   const [selected, setSelected] = useState({});
   const [selectedAllocations, setSelectedAllocations] = useState({});
@@ -59,7 +95,75 @@ export default function RekonsiliasiKasPage() {
   const [suggestions, setSuggestions] = useState({});
   const [suggestionLoading, setSuggestionLoading] = useState({});
   const [selectedInvoiceSuggestion, setSelectedInvoiceSuggestion] = useState({});
-  const period = useMemo(() => getSundaySaturdayRange(weekDate), [weekDate]);
+  const period = useMemo(() => {
+    const weekPeriod = getSundaySaturdayRange(weekDate);
+    if (!weekPeriod) return null;
+    return {
+      start: customPeriod.start || weekPeriod.start,
+      end: customPeriod.end || weekPeriod.end,
+    };
+  }, [weekDate, customPeriod]);
+  const invalidDateRange = Boolean(period && period.start > period.end);
+  const invalidAmountRange = Boolean(
+    amountFilter.min !== ""
+    && amountFilter.max !== ""
+    && Number(amountFilter.min) > Number(amountFilter.max)
+  );
+  const visibleMutasis = useMemo(() => {
+    const terms = searchText.trim().toLocaleLowerCase("id").split(/\s+/).filter(Boolean);
+    const minAmount = amountFilter.min === "" ? null : Number(amountFilter.min);
+    const maxAmount = amountFilter.max === "" ? null : Number(amountFilter.max);
+    if (invalidDateRange || invalidAmountRange) return [];
+    return mutasis.filter(mutasi => {
+      const amount = Number(mutasi.jumlah);
+      if (flowFilter && mutasi.jenis !== flowFilter) return false;
+      if (minAmount != null && amount < minAmount) return false;
+      if (maxAmount != null && amount > maxAmount) return false;
+      if (!terms.length) return true;
+      const transactions = mutasi.transaksi_belanja_list
+        || (mutasi.transaksi_belanja ? [mutasi.transaksi_belanja] : []);
+      const searchValues = [
+        mutasi.id,
+        mutasi.tanggal,
+        mutasi.deskripsi,
+        mutasi.sumber_sheet,
+        mutasi.status_final_label,
+        mutasi.jumlah,
+        formatRupiah(mutasi.jumlah),
+        ...transactions.flatMap(transaction => [
+          transaction.id,
+          transaction.nomor_transaksi,
+          transaction.tanggal_belanja,
+          transaction.supplier_nama,
+          transaction.total,
+          formatRupiah(transaction.total),
+        ]),
+        ...(mutasi.po_list || []).flatMap(po => [
+          po.nomor_po,
+          po.supplier_nama,
+          po.dapur,
+          po.total_estimasi,
+          formatRupiah(po.total_estimasi),
+        ]),
+        ...(mutasi.invoice_item_matches || []).flatMap(item => [
+          item.invoice,
+          item.nama_item,
+          item.supplier_sumber,
+        ]),
+      ];
+      const searchableText = searchValues.filter(value => value != null)
+        .join(" ")
+        .toLocaleLowerCase("id");
+      return terms.every(term => searchableText.includes(term));
+    });
+  }, [
+    amountFilter,
+    flowFilter,
+    invalidAmountRange,
+    invalidDateRange,
+    mutasis,
+    searchText,
+  ]);
   const weeklyTotals = useMemo(() => dailySummary.reduce((totals, day) => ({
     debit: totals.debit + Number(day.debit || 0),
     kredit: totals.kredit + Number(day.kredit || 0),
@@ -90,11 +194,42 @@ export default function RekonsiliasiKasPage() {
   );
   const handleWeekChange = (value) => {
     setLoading(true);
+    setCustomPeriod({ start: "", end: "" });
     setWeekDate(value);
+  };
+
+  const handleCustomPeriodChange = (key, value) => {
+    const nextPeriod = { ...customPeriod, [key]: value };
+    const weekPeriod = getSundaySaturdayRange(weekDate);
+    const start = nextPeriod.start || weekPeriod?.start;
+    const end = nextPeriod.end || weekPeriod?.end;
+    const isValid = !start || !end || start <= end;
+    setLoading(isValid);
+    setUnmatchedLoading(isValid);
+    setCustomPeriod(nextPeriod);
+  };
+
+  const handleStatusFilterChange = (status) => {
+    setLoading(true);
+    setUnmatchedLoading(true);
+    setFilter({ status });
+  };
+
+  const handleResetFilters = () => {
+    if (filter.status || customPeriod.start || customPeriod.end) {
+      setLoading(true);
+      setUnmatchedLoading(true);
+    }
+    setFilter({ status: "" });
+    setSearchText("");
+    setFlowFilter("");
+    setAmountFilter({ min: "", max: "" });
+    setCustomPeriod({ start: "", end: "" });
   };
 
   const load = useCallback(async () => {
     if (!period) return;
+    if (period.start > period.end) return;
     setLoading(true);
     try {
       const params = {};
@@ -153,6 +288,7 @@ export default function RekonsiliasiKasPage() {
 
   useEffect(() => {
     if (!period) return undefined;
+    if (period.start > period.end) return undefined;
     let active = true;
     const params = {};
     if (filter.status) params.status = filter.status;
@@ -372,6 +508,10 @@ export default function RekonsiliasiKasPage() {
   };
 
   const handleAutoMatch = async () => {
+    if (!confirm(
+      "Jalankan pencocokan otomatis untuk semua mutasi yang belum cocok? " +
+      "Pasangan yang memenuhi aturan sistem akan langsung dicatat dan masuk ke riwayat audit."
+    )) return;
     setError("");
     setMessage("");
     try {
@@ -524,12 +664,15 @@ export default function RekonsiliasiKasPage() {
     const open = !visibleAudit[mutasiId];
     setVisibleAudit(previous => ({ ...previous, [mutasiId]: open }));
     if (!open || auditEntries[mutasiId]) return;
+    setAuditLoading(previous => ({ ...previous, [mutasiId]: true }));
     try {
       const response = await rekonsiliasiKasApi.audit({ mutasi_id: mutasiId, limit: 50 });
       setAuditEntries(previous => ({ ...previous, [mutasiId]: response.data }));
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal memuat riwayat audit.");
       setVisibleAudit(previous => ({ ...previous, [mutasiId]: false }));
+    } finally {
+      setAuditLoading(previous => ({ ...previous, [mutasiId]: false }));
     }
   };
 
@@ -787,16 +930,26 @@ export default function RekonsiliasiKasPage() {
       <div className="page-header">
         <div>
           <h1 className="page-title">🏦 Cocokkan Mutasi Kas</h1>
-          <p className="page-subtitle">Pilih bukti yang sesuai berdasarkan item dan nilai beli; satu mutasi dapat mencakup beberapa item invoice.</p>
+          <p className="page-subtitle">Telusuri transaksi, cocokkan bukti, dan periksa riwayat tindakan untuk kebutuhan audit.</p>
         </div>
       </div>
+
+      <details className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <summary style={{ cursor: "pointer", fontWeight: 700 }}>Panduan singkat pencocokan dan audit</summary>
+        <ol style={{ margin: "10px 0 0", paddingLeft: 22, fontSize: 13, lineHeight: 1.7 }}>
+          <li>Pilih periode dan status, lalu cari berdasarkan uraian mutasi, nominal, supplier, nomor BLJ, PO, atau invoice.</li>
+          <li>Anggap kandidat sebagai saran. Pastikan tanggal, nominal, supplier, dan bukti transaksi benar sebelum mencocokkan.</li>
+          <li>Jika nominal berbeda, isi alasan selisih yang dapat ditelusuri; klasifikasi non-pembelian juga wajib memiliki alasan.</li>
+          <li>Buka “Riwayat audit” untuk melihat waktu, pengguna, sumber, dan rincian perubahan.</li>
+        </ol>
+      </details>
 
       <div className="card" style={{ marginBottom: 16, padding: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "end", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
           <div>
-            <h2 style={{ fontSize: 16, margin: "0 0 4px" }}>Ringkasan rekonsiliasi mingguan</h2>
+            <h2 style={{ fontSize: 16, margin: "0 0 4px" }}>Ringkasan periode rekonsiliasi</h2>
             <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
-              Kas keluar yang sudah dan belum dicocokkan pada periode terpilih.
+              Pilih minggu sebagai rentang awal, lalu sesuaikan tanggal mulai dan akhir di filter. Ringkasan ini mencakup seluruh transaksi dalam periode.
             </div>
           </div>
           <WeekRangePicker value={weekDate} onChange={handleWeekChange} />
@@ -1007,10 +1160,30 @@ export default function RekonsiliasiKasPage() {
       </div>
 
       <div className="card" style={{ marginBottom: 16, padding: 14 }}>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, alignItems: "end" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10, alignItems: "end" }}>
           <div>
-            <label className="form-label">Status pencocokan</label>
-            <select className="form-control" value={filter.status} onChange={e => setFilter(p => ({ ...p, status: e.target.value }))}>
+            <label className="form-label" htmlFor="reconciliation-start-date">Tanggal mulai</label>
+            <input
+              id="reconciliation-start-date"
+              type="date"
+              className="form-control"
+              value={period?.start || ""}
+              onChange={event => handleCustomPeriodChange("start", event.target.value)}
+            />
+          </div>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-end-date">Tanggal akhir</label>
+            <input
+              id="reconciliation-end-date"
+              type="date"
+              className="form-control"
+              value={period?.end || ""}
+              onChange={event => handleCustomPeriodChange("end", event.target.value)}
+            />
+          </div>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-status-filter">Status pencocokan</label>
+            <select id="reconciliation-status-filter" className="form-control" value={filter.status} onChange={event => handleStatusFilterChange(event.target.value)}>
               <option value="">Semua mutasi</option>
               <option value="arus_masuk">Arus kas masuk</option>
               <option value="perlu_tindak_lanjut">Perlu tindak lanjut</option>
@@ -1020,7 +1193,76 @@ export default function RekonsiliasiKasPage() {
               <option value="cocok">Sudah dicocokkan</option>
             </select>
           </div>
-          <button className="btn btn-ghost" onClick={() => setFilter({ status: "" })}>Reset status</button>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-flow-filter">Jenis mutasi</label>
+            <select
+              id="reconciliation-flow-filter"
+              className="form-control"
+              value={flowFilter}
+              onChange={event => setFlowFilter(event.target.value)}
+            >
+              <option value="">Semua jenis</option>
+              <option value="debit">Kas keluar</option>
+              <option value="kredit">Kas masuk</option>
+            </select>
+          </div>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-search">Cari dalam hasil periode</label>
+            <input
+              id="reconciliation-search"
+              type="search"
+              className="form-control"
+              value={searchText}
+              onChange={event => setSearchText(event.target.value)}
+              placeholder="Uraian, nominal, supplier, BLJ, PO, invoice..."
+            />
+          </div>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-min-amount">Nominal minimum</label>
+            <input
+              id="reconciliation-min-amount"
+              type="number"
+              min="0"
+              step="0.01"
+              className="form-control"
+              value={amountFilter.min}
+              onChange={event => setAmountFilter(previous => ({ ...previous, min: event.target.value }))}
+              placeholder="Tanpa batas minimum"
+            />
+          </div>
+          <div>
+            <label className="form-label" htmlFor="reconciliation-max-amount">Nominal maksimum</label>
+            <input
+              id="reconciliation-max-amount"
+              type="number"
+              min="0"
+              step="0.01"
+              className="form-control"
+              value={amountFilter.max}
+              onChange={event => setAmountFilter(previous => ({ ...previous, max: event.target.value }))}
+              placeholder="Tanpa batas maksimum"
+            />
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={handleResetFilters}
+          >
+            Reset semua filter
+          </button>
+        </div>
+        <div style={{ marginTop: 8, fontSize: 12, color: "var(--color-muted)" }} aria-live="polite">
+          Menampilkan {visibleMutasis.length} dari {mutasis.length} mutasi pada hasil periode ini.
+          {invalidDateRange && (
+            <span style={{ display: "block", color: "#b91c1c", marginTop: 4 }}>
+              Tanggal mulai harus sama dengan atau sebelum tanggal akhir.
+            </span>
+          )}
+          {invalidAmountRange && (
+            <span style={{ display: "block", color: "#b91c1c", marginTop: 4 }}>
+              Nominal minimum tidak boleh lebih besar daripada nominal maksimum.
+            </span>
+          )}
         </div>
       </div>
 
@@ -1194,13 +1436,25 @@ export default function RekonsiliasiKasPage() {
         <div className="card" style={{ textAlign: "center", padding: 40 }}>
           <div className="spinner" style={{ width: 32, height: 32, margin: "auto" }} />
         </div>
+      ) : invalidDateRange ? (
+        <div className="card" style={{ textAlign: "center", padding: 40, color: "#b91c1c" }}>
+          Rentang tanggal tidak valid. Perbaiki tanggal mulai atau tanggal akhir untuk memuat mutasi.
+        </div>
+      ) : invalidAmountRange ? (
+        <div className="card" style={{ textAlign: "center", padding: 40, color: "#b91c1c" }}>
+          Rentang nominal tidak valid. Nominal minimum harus sama dengan atau lebih kecil daripada nominal maksimum.
+        </div>
       ) : mutasis.length === 0 ? (
         <div className="card" style={{ textAlign: "center", padding: 40, color: "var(--color-muted)" }}>
           Belum ada mutasi pada filter ini. Unggah rekening koran XLSX atau PDF untuk mulai mencocokkan transaksi.
         </div>
+      ) : visibleMutasis.length === 0 ? (
+        <div className="card" style={{ textAlign: "center", padding: 40, color: "var(--color-muted)" }}>
+          Tidak ada mutasi yang cocok dengan pencarian. Coba kata kunci lain atau hapus pencarian.
+        </div>
       ) : (
         <div style={{ display: "grid", gap: 10 }}>
-          {mutasis.map(mutasi => {
+          {visibleMutasis.map(mutasi => {
             const matchedTransactions = mutasi.transaksi_belanja_list || (mutasi.transaksi_belanja ? [mutasi.transaksi_belanja] : []);
             const matchedPOs = mutasi.po_list || [];
             const matchedInvoiceItems = mutasi.invoice_item_matches || [];
@@ -1216,6 +1470,7 @@ export default function RekonsiliasiKasPage() {
               || item.kemiripan_nama >= 65
               || item.kemiripan_item >= 70
               || item.kemiripan_lokasi_po >= 85
+              || item.nominal_sama
             );
             const selectedIds = selected[mutasi.id] || [];
             const selectedPOIds = selectedPOs[mutasi.id] || [];
@@ -1232,6 +1487,7 @@ export default function RekonsiliasiKasPage() {
                     || item.kemiripan_nama >= 65
                     || item.kemiripan_item >= 70
                     || item.kemiripan_lokasi_po >= 85
+                    || item.nominal_sama
               ));
             const visiblePOCandidates = search && searchResult?.query === search
               ? (searchResult.poItems || [])
@@ -1554,6 +1810,9 @@ export default function RekonsiliasiKasPage() {
                             />
                             <span>
                               <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(kandidat.total)}
+                              {kandidat.nominal_sama && <> • <strong style={{ color: "#047857" }}>Nominal sama</strong></>}
+                              {kandidat.selisih_tanggal_hari === 0 && <> • <strong style={{ color: "#047857" }}>Tanggal sama</strong></>}
+                              {kandidat.selisih_tanggal_hari !== 0 && kandidat.selisih_tanggal_hari != null && <> • Selisih tanggal {Math.abs(kandidat.selisih_tanggal_hari)} hari</>}
                               {kandidat.sudah_lunas && <> • Sudah lunas; nominal rekonsiliasi {formatRupiah(kandidat.nominal_rekonsiliasi)}</>}
                               {!kandidat.sudah_lunas && kandidat.sisa_belum_dibayar != null && <> • Sisa {formatRupiah(kandidat.sisa_belum_dibayar)}</>}
                               {kandidat.alokasi_perlu_diperiksa && (
@@ -1830,19 +2089,39 @@ export default function RekonsiliasiKasPage() {
                   </div>
                 )}
                 <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--color-border)" }}>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleToggleAudit(mutasi.id)}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    aria-expanded={Boolean(visibleAudit[mutasi.id])}
+                    aria-controls={`audit-${mutasi.id}`}
+                    onClick={() => handleToggleAudit(mutasi.id)}
+                  >
                     {visibleAudit[mutasi.id] ? "Tutup riwayat audit" : "Lihat riwayat audit"}
                   </button>
                   {visibleAudit[mutasi.id] && (
-                    <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
-                      {(auditEntries[mutasi.id] || []).length === 0 ? (
+                    <div id={`audit-${mutasi.id}`} style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                      {auditLoading[mutasi.id] ? (
+                        <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Memuat riwayat audit...</div>
+                      ) : (auditEntries[mutasi.id] || []).length === 0 ? (
                         <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Belum ada tindakan audit untuk mutasi ini.</div>
                       ) : auditEntries[mutasi.id].map(entry => (
                         <div key={entry.id} style={{ padding: 8, borderRadius: 6, background: "var(--color-background)", fontSize: 12 }}>
-                          <strong>{entry.action}</strong> • {entry.source} • {entry.actor_name || "Sistem"} • {entry.created_at ? formatDate(entry.created_at.slice(0, 10)) : ""}
+                          <strong>{auditActionLabels[entry.action] || entry.action}</strong>
+                          {" "}• {auditSourceLabels[entry.source] || entry.source}
+                          {" "}• {entry.actor_name || (entry.actor_id ? `Pengguna tidak tersedia (#${entry.actor_id})` : "Sistem")}
+                          {" "}• {formatDateTime(entry.created_at)}
+                          {entry.jumlah != null && <div>Nominal mutasi: {formatRupiah(entry.jumlah)}</div>}
                           {entry.details?.catatan_selisih && <div>Catatan selisih: {entry.details.catatan_selisih}</div>}
                           {entry.details?.kategori && <div>Kategori: {entry.details.kategori} • {entry.details.catatan}</div>}
                           {entry.details?.transaksi_ids?.length > 0 && <div>BLJ: {entry.details.transaksi_ids.join(", ")}</div>}
+                          {Object.keys(entry.details || {}).length > 0 && (
+                            <details style={{ marginTop: 5 }}>
+                              <summary style={{ cursor: "pointer" }}>Rincian lengkap tindakan</summary>
+                              <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 11 }}>
+                                {JSON.stringify(entry.details, null, 2)}
+                              </pre>
+                            </details>
+                          )}
                         </div>
                       ))}
                     </div>
