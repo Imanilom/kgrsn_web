@@ -47,6 +47,13 @@ const auditSourceLabels = {
   import: "Impor",
 };
 
+const supplierMemoryKindLabels = {
+  recipient: "Penerima",
+  item: "Barang",
+  location: "Lokasi",
+  po_day: "Tanggal/nomor PO",
+};
+
 function toCents(value) {
   return Math.round(Number(value) * 100);
 }
@@ -85,7 +92,23 @@ export default function RekonsiliasiKasPage() {
   const [showAliasManager, setShowAliasManager] = useState(false);
   const [supplierAliases, setSupplierAliases] = useState([]);
   const [activeSuppliers, setActiveSuppliers] = useState([]);
-  const [aliasForm, setAliasForm] = useState({ alias: "", supplier_id: "" });
+  const [aliasForm, setAliasForm] = useState({
+    alias: "",
+    supplier_id: "",
+    bank_key: "",
+    memory_kind: "recipient",
+    meaning: "",
+  });
+  const [aliasHistoryPreview, setAliasHistoryPreview] = useState(null);
+  const [selectedAliasHistoryKeys, setSelectedAliasHistoryKeys] = useState([]);
+  const [contextHistoryPreview, setContextHistoryPreview] = useState(null);
+  const [selectedContextMemories, setSelectedContextMemories] = useState({});
+  const [recipientParsePreview, setRecipientParsePreview] = useState(null);
+  const [selectedRecipientParseIds, setSelectedRecipientParseIds] = useState([]);
+  const [recipientParseAuditIds, setRecipientParseAuditIds] = useState([]);
+  const [aliasAuditEntries, setAliasAuditEntries] = useState({});
+  const [editingAliasId, setEditingAliasId] = useState(null);
+  const [aliasEditForm, setAliasEditForm] = useState({});
   const [showClassificationRules, setShowClassificationRules] = useState(false);
   const [classificationCategories, setClassificationCategories] = useState([]);
   const [classificationRules, setClassificationRules] = useState([]);
@@ -740,12 +763,39 @@ export default function RekonsiliasiKasPage() {
       await rekonsiliasiKasApi.createSupplierAlias({
         alias: aliasForm.alias,
         supplier_id: Number(aliasForm.supplier_id),
+        bank_key: aliasForm.bank_key,
+        memory_kind: aliasForm.memory_kind,
+        meaning: aliasForm.meaning,
       });
       const response = await rekonsiliasiKasApi.supplierAliases();
       setSupplierAliases(response.data);
-      setAliasForm({ alias: "", supplier_id: "" });
+      setAliasForm({
+        alias: "",
+        supplier_id: "",
+        bank_key: "",
+        memory_kind: "recipient",
+        meaning: "",
+      });
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal menyimpan alias supplier.");
+    }
+  };
+
+  const handleSaveAliasEdit = async (aliasId) => {
+    setError("");
+    try {
+      await rekonsiliasiKasApi.updateSupplierAlias(aliasId, {
+        alias: aliasEditForm.alias,
+        supplier_id: Number(aliasEditForm.supplier_id),
+        bank_key: aliasEditForm.bank_key,
+        memory_kind: aliasEditForm.memory_kind,
+        meaning: aliasEditForm.meaning,
+      });
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+      setEditingAliasId(null);
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mengubah memori supplier.");
     }
   };
 
@@ -759,6 +809,134 @@ export default function RekonsiliasiKasPage() {
       setSupplierAliases(response.data);
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal memperbarui alias supplier.");
+    }
+  };
+
+  const handleToggleAliasActive = async (alias) => {
+    setError("");
+    try {
+      await rekonsiliasiKasApi.updateSupplierAlias(alias.id, {
+        is_active: !alias.is_active,
+      });
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mengubah status memori.");
+    }
+  };
+
+  const handleLoadAliasAudit = async (aliasId) => {
+    try {
+      const response = await rekonsiliasiKasApi.supplierAliasAudit(aliasId);
+      setAliasAuditEntries(previous => ({ ...previous, [aliasId]: response.data }));
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal memuat riwayat memori.");
+    }
+  };
+
+  const handlePreviewAliasHistory = async () => {
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.supplierAliasHistoryPreview();
+      setAliasHistoryPreview(response.data);
+      setSelectedAliasHistoryKeys(
+        response.data.items.filter(item => !item.already_active).map(item => item.key),
+      );
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal meninjau memori dari riwayat.");
+    }
+  };
+
+  const handleActivateAliasHistory = async () => {
+    if (!selectedAliasHistoryKeys.length) return;
+    if (!confirm(`Aktifkan ${selectedAliasHistoryKeys.length} memori penerima terpilih dari riwayat pencocokan?`)) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.activateSupplierAliasHistory(selectedAliasHistoryKeys);
+      setAliasHistoryPreview(null);
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+      setMessage("Memori dari riwayat yang dipilih sudah diaktifkan.");
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mengaktifkan memori riwayat.");
+    }
+  };
+
+  const handlePreviewContextHistory = async () => {
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.supplierContextHistoryPreview();
+      setContextHistoryPreview(response.data);
+      setSelectedContextMemories({});
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal meninjau kata konteks dari riwayat.");
+    }
+  };
+
+  const handleActivateContextHistory = async () => {
+    const memories = Object.entries(selectedContextMemories)
+      .filter(([, value]) => value.selected && value.memory_kind !== "unclassified")
+      .map(([key, value]) => ({
+        key,
+        memory_kind: value.memory_kind,
+        meaning: value.meaning,
+      }));
+    if (!memories.length) return;
+    if (!confirm(`Aktifkan ${memories.length} memori kata/konteks terpilih?`)) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.activateSupplierContextHistory(memories);
+      setContextHistoryPreview(null);
+      const response = await rekonsiliasiKasApi.supplierAliases();
+      setSupplierAliases(response.data);
+      setMessage("Memori konteks yang dipilih sudah diaktifkan.");
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mengaktifkan memori konteks.");
+    }
+  };
+
+  const handlePreviewRecipientParse = async () => {
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.recipientParsePreview({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+      });
+      setRecipientParsePreview(response.data);
+      setSelectedRecipientParseIds(
+        response.data.items.filter(item => item.berubah).map(item => item.mutasi_id),
+      );
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal meninjau pembacaan nama penerima lama.");
+    }
+  };
+
+  const handleApplyRecipientParse = async () => {
+    if (!selectedRecipientParseIds.length) return;
+    if (!confirm(`Simpan pembacaan penerima baru untuk ${selectedRecipientParseIds.length} mutasi belum cocok? Perubahan tercatat di audit.`)) return;
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.applyRecipientParse(selectedRecipientParseIds);
+      setRecipientParseAuditIds(response.data.audit_ids || []);
+      setRecipientParsePreview(null);
+      setMessage(`${response.data.updated} nama penerima diperbarui.`);
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menerapkan pembacaan penerima.");
+    }
+  };
+
+  const handleUndoRecipientParse = async () => {
+    if (!recipientParseAuditIds.length) return;
+    if (!confirm("Batalkan pembaruan pembacaan penerima terakhir?")) return;
+    setError("");
+    try {
+      await rekonsiliasiKasApi.undoRecipientParse(recipientParseAuditIds);
+      setRecipientParseAuditIds([]);
+      setMessage("Pembaruan pembacaan penerima dibatalkan.");
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal membatalkan pembacaan penerima.");
     }
   };
 
@@ -999,11 +1177,12 @@ export default function RekonsiliasiKasPage() {
       }
     }
     const aliasSupplierIds = [...new Set(selectedCandidates.map(item => item.supplier_id).filter(Boolean))];
+    const aliasSupplierName = selectedCandidates.find(item => item.supplier_id === aliasSupplierIds[0])?.supplier_nama;
     const simpanAlias = Boolean(
       mutasi.penerima_bank
       && aliasSupplierIds.length === 1
       && window.confirm(
-        `Simpan “${mutasi.penerima_bank}” sebagai alias penerima untuk supplier terpilih?`
+        `Ingat ${mutasi.penerima_bank} sebagai ${aliasSupplierName || "supplier terpilih"}${mutasi.bank_tujuan_key ? ` (${mutasi.bank_tujuan_key})` : ""}?`
       )
     );
     setError("");
@@ -1103,9 +1282,12 @@ export default function RekonsiliasiKasPage() {
     if (!confirm(
       "Persetujuan ini akan mengubah transaksi estimasi PO menjadi transaksi aktual menggunakan qty dan harga PO, lalu mencatat pembayaran sebesar mutasi. Jika nominal transfer kurang, sisa hutang tetap terbuka."
     )) return;
+    const aliasSupplierName = candidates.find(item =>
+      selectedIds.includes(`${item.po_id}:${item.supplier_id}`)
+    )?.supplier_nama;
     const simpanAlias = Boolean(
       mutasi?.penerima_bank
-      && window.confirm(`Simpan “${mutasi.penerima_bank}” sebagai alias penerima supplier terpilih?`)
+      && window.confirm(`Ingat ${mutasi.penerima_bank} sebagai ${aliasSupplierName || "supplier terpilih"}${mutasi.bank_tujuan_key ? ` (${mutasi.bank_tujuan_key})` : ""}?`)
     );
     setError("");
     setMessage("");
@@ -1139,9 +1321,12 @@ export default function RekonsiliasiKasPage() {
     if (!confirm(
       "Cocokkan mutasi ini dengan invoice terpilih? Pembayaran akan dicatat ke hutang supplier terkait."
     )) return;
+    const aliasSupplierName = invoices.find(item =>
+      selectedIds.includes(`${item.invoice_id}:${item.supplier_id}`)
+    )?.supplier_nama;
     const simpanAlias = Boolean(
       mutasi?.penerima_bank
-      && window.confirm(`Simpan “${mutasi.penerima_bank}” sebagai alias penerima supplier terpilih?`)
+      && window.confirm(`Ingat ${mutasi.penerima_bank} sebagai ${aliasSupplierName || "supplier terpilih"}${mutasi.bank_tujuan_key ? ` (${mutasi.bank_tujuan_key})` : ""}?`)
     );
     setError("");
     setMessage("");
@@ -1513,6 +1698,16 @@ export default function RekonsiliasiKasPage() {
                   required
                 />
               </div>
+              <div style={{ flex: "1 1 150px" }}>
+                <label className="form-label" htmlFor="supplier-alias-bank">Bank tujuan / BIC</label>
+                <input
+                  id="supplier-alias-bank"
+                  className="form-control"
+                  value={aliasForm.bank_key}
+                  onChange={event => setAliasForm(previous => ({ ...previous, bank_key: event.target.value }))}
+                  placeholder="BCA / BNINIDJA"
+                />
+              </div>
               <div style={{ flex: "1 1 240px" }}>
                 <label className="form-label" htmlFor="supplier-alias-supplier">Supplier tujuan</label>
                 <select
@@ -1528,40 +1723,248 @@ export default function RekonsiliasiKasPage() {
                   ))}
                 </select>
               </div>
+              <div style={{ flex: "1 1 160px" }}>
+                <label className="form-label" htmlFor="supplier-alias-kind">Arti memori</label>
+                <select
+                  id="supplier-alias-kind"
+                  className="form-control"
+                  value={aliasForm.memory_kind}
+                  onChange={event => setAliasForm(previous => ({ ...previous, memory_kind: event.target.value }))}
+                >
+                  {Object.entries(supplierMemoryKindLabels).map(([value, label]) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ flex: "1 1 180px" }}>
+                <label className="form-label" htmlFor="supplier-alias-meaning">Keterangan arti</label>
+                <input
+                  id="supplier-alias-meaning"
+                  className="form-control"
+                  value={aliasForm.meaning}
+                  onChange={event => setAliasForm(previous => ({ ...previous, meaning: event.target.value }))}
+                  placeholder="Mis. barang / lokasi Bangodua"
+                />
+              </div>
               <button type="submit" className="btn btn-primary">Simpan alias manual</button>
             </form>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              <button type="button" className="btn btn-ghost" onClick={handlePreviewAliasHistory}>
+                Tinjau memori dari pencocokan lama
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={handlePreviewContextHistory}>
+                Tinjau kata barang/lokasi/kode
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={handlePreviewRecipientParse} disabled={!period.start || !period.end}>
+                Pratinjau nama mutasi lama
+              </button>
+              {recipientParseAuditIds.length > 0 && (
+                <button type="button" className="btn btn-ghost" onClick={handleUndoRecipientParse}>
+                  Batalkan pembaruan nama
+                </button>
+              )}
+            </div>
+            {aliasHistoryPreview && (
+              <div style={{ padding: 10, border: "1px solid var(--color-border)", borderRadius: 8, marginBottom: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <strong>Pratinjau penerima dari pencocokan terkonfirmasi · {aliasHistoryPreview.jumlah} relasi</strong>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={!selectedAliasHistoryKeys.length} onClick={handleActivateAliasHistory}>
+                    Aktifkan yang dipilih ({selectedAliasHistoryKeys.length})
+                  </button>
+                </div>
+                <div style={{ maxHeight: 220, overflow: "auto", marginTop: 8 }}>
+                  {aliasHistoryPreview.items.map(item => (
+                    <label key={item.key} style={{ display: "flex", gap: 8, padding: "7px 0", borderTop: "1px solid var(--color-border)", fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedAliasHistoryKeys.includes(item.key)}
+                        onChange={event => setSelectedAliasHistoryKeys(previous => event.target.checked
+                          ? [...previous, item.key]
+                          : previous.filter(key => key !== item.key))}
+                      />
+                      <span>
+                        <strong>{item.alias}</strong> ({item.bank}) → <strong>{item.supplier_nama}</strong>
+                        {" "}· {item.confirmation_count} konfirmasi
+                        {item.already_exists && (item.already_active ? " · sudah aktif" : " · sudah ada, nonaktif")}
+                        {item.examples?.[0] && <span style={{ display: "block", color: "var(--color-muted)" }}>
+                          Contoh: {formatDate(item.examples[0].tanggal)} · {formatRupiah(item.examples[0].jumlah)} · mutasi #{item.examples[0].mutasi_id}
+                        </span>}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+            {contextHistoryPreview && (
+              <div style={{ padding: 10, border: "1px solid var(--color-border)", borderRadius: 8, marginBottom: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <strong>Pratinjau kata dari riwayat · {contextHistoryPreview.jumlah} kandidat</strong>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!Object.values(selectedContextMemories).some(value => value.selected && value.memory_kind !== "unclassified")}
+                    onClick={handleActivateContextHistory}
+                  >
+                    Aktifkan arti terpilih
+                  </button>
+                </div>
+                <div style={{ maxHeight: 260, overflow: "auto", marginTop: 8 }}>
+                  {contextHistoryPreview.items.map(item => {
+                    const selectedMemory = selectedContextMemories[item.key] || {
+                      selected: false,
+                      memory_kind: item.suggested_kind,
+                      meaning: item.suggested_meaning,
+                    };
+                    return (
+                      <div key={item.key} style={{ display: "grid", gridTemplateColumns: "auto minmax(100px, 1fr) minmax(140px, 1fr) minmax(150px, 1.5fr)", gap: 8, alignItems: "center", padding: "7px 0", borderTop: "1px solid var(--color-border)", fontSize: 12 }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih kata ${item.alias}`}
+                          checked={selectedMemory.selected}
+                          onChange={event => setSelectedContextMemories(previous => ({
+                            ...previous,
+                            [item.key]: { ...selectedMemory, selected: event.target.checked },
+                          }))}
+                        />
+                        <span><strong>{item.alias}</strong> → {item.supplier_nama} · {item.frequency}x</span>
+                        <select
+                          className="form-control"
+                          value={selectedMemory.memory_kind}
+                          onChange={event => setSelectedContextMemories(previous => ({
+                            ...previous,
+                            [item.key]: { ...selectedMemory, memory_kind: event.target.value },
+                          }))}
+                        >
+                          <option value="unclassified">Belum diklasifikasikan</option>
+                          <option value="item">Barang</option>
+                          <option value="location">Lokasi</option>
+                          <option value="po_day">Tanggal/nomor PO</option>
+                        </select>
+                        <input
+                          className="form-control"
+                          value={selectedMemory.meaning}
+                          onChange={event => setSelectedContextMemories(previous => ({
+                            ...previous,
+                            [item.key]: { ...selectedMemory, meaning: event.target.value },
+                          }))}
+                          aria-label={`Arti kata ${item.alias}`}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {recipientParsePreview && (
+              <div style={{ padding: 10, border: "1px solid var(--color-border)", borderRadius: 8, marginBottom: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <strong>Pratinjau nama mutasi belum cocok · {recipientParsePreview.jumlah} baris</strong>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={!selectedRecipientParseIds.length} onClick={handleApplyRecipientParse}>
+                    Simpan koreksi terpilih ({selectedRecipientParseIds.length})
+                  </button>
+                </div>
+                <div style={{ maxHeight: 220, overflow: "auto", marginTop: 8 }}>
+                  {recipientParsePreview.items.filter(item => item.berubah).map(item => (
+                    <label key={item.mutasi_id} style={{ display: "flex", gap: 8, padding: "7px 0", borderTop: "1px solid var(--color-border)", fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedRecipientParseIds.includes(item.mutasi_id)}
+                        onChange={event => setSelectedRecipientParseIds(previous => event.target.checked
+                          ? [...previous, item.mutasi_id]
+                          : previous.filter(id => id !== item.mutasi_id))}
+                      />
+                      <span>
+                        #{item.mutasi_id} · {formatDate(item.tanggal)} · {formatRupiah(item.jumlah)}:
+                        {" "}<s>{item.penerima_lama || "—"}</s> → <strong>{item.penerima_baru || "Tidak terbaca"}</strong>
+                        {" "}({item.bank_key || "bank tidak terbaca"})
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
             {supplierAliases.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--color-muted)" }}>Belum ada alias penerima.</div>
             ) : (
               <div style={{ display: "grid", gap: 8 }}>
-                {supplierAliases.map(alias => (
-                  <div
-                    key={alias.id}
-                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", borderTop: "1px solid var(--color-border)", paddingTop: 8 }}
-                  >
-                    <span style={{ fontSize: 13 }}>
-                      <strong>{alias.alias}</strong> → {alias.supplier_nama}
-                      {" "}• {alias.source === "manual" ? "manual" : `dipelajari ${alias.confirmation_count}x`}
-                      {" "}• {alias.is_confirmed ? "terkonfirmasi" : "saran"}
-                    </span>
-                    <span style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handleToggleAliasLock(alias)}
-                      >
-                        {alias.is_locked ? "Lepas kunci" : "Kunci alias"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handleDeleteAlias(alias.id)}
-                      >
-                        Hapus
-                      </button>
-                    </span>
-                  </div>
-                ))}
+                {supplierAliases.map(alias => {
+                  const isEditing = editingAliasId === alias.id;
+                  return (
+                    <div
+                      key={alias.id}
+                      style={{ borderTop: "1px solid var(--color-border)", paddingTop: 8 }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 13, opacity: alias.is_active ? 1 : 0.62 }}>
+                          <strong>{alias.alias}</strong>
+                          {" "}({supplierMemoryKindLabels[alias.memory_kind] || alias.memory_kind})
+                          {alias.meaning && ` · ${alias.meaning}`}
+                          {" "}→ {alias.supplier_nama}
+                          {" "}• {alias.bank || "Semua bank"}
+                          {" "}• {alias.source === "manual" ? "manual" : `dipelajari ${alias.confirmation_count}x`}
+                          {" "}• {alias.is_confirmed ? "terkonfirmasi" : "saran"}
+                          {" "}• {alias.is_active ? "aktif" : "nonaktif"}
+                          <span style={{ display: "block", color: "var(--color-muted)", fontSize: 11, marginTop: 2 }}>
+                            Dibuat {alias.created_by_name || "pengguna tidak tersedia"} · {formatDateTime(alias.created_at)}
+                            {alias.updated_at && <> · Diubah {alias.updated_by_name || "pengguna tidak tersedia"} · {formatDateTime(alias.updated_at)}</>}
+                          </span>
+                        </span>
+                        <span style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setEditingAliasId(isEditing ? null : alias.id);
+                              setAliasEditForm({
+                                alias: alias.alias,
+                                supplier_id: String(alias.supplier_id),
+                                bank_key: alias.bank_key || "",
+                                memory_kind: alias.memory_kind || "recipient",
+                                meaning: alias.meaning || "",
+                              });
+                            }}
+                          >
+                            {isEditing ? "Tutup edit" : "Ubah"}
+                          </button>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleToggleAliasActive(alias)}>
+                            {alias.is_active ? "Nonaktifkan" : "Aktifkan"}
+                          </button>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleToggleAliasLock(alias)}>
+                            {alias.is_locked ? "Lepas kunci" : "Kunci"}
+                          </button>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleDeleteAlias(alias.id)}>
+                            Hapus
+                          </button>
+                        </span>
+                      </div>
+                      {isEditing && (
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8, marginTop: 8 }}>
+                          <input className="form-control" value={aliasEditForm.alias} aria-label="Nama memori" onChange={event => setAliasEditForm(previous => ({ ...previous, alias: event.target.value }))} />
+                          <select className="form-control" value={aliasEditForm.supplier_id} aria-label="Supplier memori" onChange={event => setAliasEditForm(previous => ({ ...previous, supplier_id: event.target.value }))}>
+                            {activeSuppliers.map(supplier => <option key={supplier.id} value={supplier.id}>{supplier.nama}</option>)}
+                          </select>
+                          <input className="form-control" value={aliasEditForm.bank_key} aria-label="Bank memori" placeholder="BIC / bank" onChange={event => setAliasEditForm(previous => ({ ...previous, bank_key: event.target.value }))} />
+                          <select className="form-control" value={aliasEditForm.memory_kind} aria-label="Jenis memori" onChange={event => setAliasEditForm(previous => ({ ...previous, memory_kind: event.target.value }))}>
+                            {Object.entries(supplierMemoryKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                          </select>
+                          <input className="form-control" value={aliasEditForm.meaning} aria-label="Arti memori" placeholder="Arti/keterangan" onChange={event => setAliasEditForm(previous => ({ ...previous, meaning: event.target.value }))} />
+                          <button type="button" className="btn btn-primary btn-sm" onClick={() => handleSaveAliasEdit(alias.id)}>Simpan perubahan</button>
+                        </div>
+                      )}
+                      <details style={{ marginTop: 6, fontSize: 12 }} onToggle={event => {
+                        if (event.currentTarget.open && !aliasAuditEntries[alias.id]) handleLoadAliasAudit(alias.id);
+                      }}>
+                        <summary style={{ cursor: "pointer" }}>Riwayat perubahan</summary>
+                        {(aliasAuditEntries[alias.id] || []).map(entry => (
+                          <div key={entry.id} style={{ borderTop: "1px solid var(--color-border)", padding: "5px 0" }}>
+                            {entry.action} · {entry.actor_name || "pengguna tidak tersedia"} · {formatDateTime(entry.created_at)}
+                            <details><summary>Rincian</summary><pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(entry.details, null, 2)}</pre></details>
+                          </div>
+                        ))}
+                      </details>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1903,6 +2306,7 @@ export default function RekonsiliasiKasPage() {
                   <tbody>
                     {visibleMutasis.map((mutasi, index) => {
                       const recipient = mutasi.penerima_bank || mutasi.deskripsi || "Penerima tidak terbaca";
+                      const memorySuggestions = mutasi.supplier_saran_memori || [];
                       const hasSuggestion = (mutasi.kandidat || []).some(candidate => (
                         candidate.sisa_belum_dibayar > 0
                         && !candidate.alokasi_perlu_diperiksa
@@ -1946,7 +2350,41 @@ export default function RekonsiliasiKasPage() {
                           )}
                           <tr style={{ borderTop: "1px solid var(--color-border)" }}>
                             <td style={{ padding: 10, whiteSpace: "nowrap" }}>{formatDate(mutasi.tanggal)}</td>
-                            <td style={{ padding: 10, fontWeight: 600, maxWidth: 220 }}>{recipient}</td>
+                            <td style={{ padding: 10, fontWeight: 600, maxWidth: 260 }}>
+                              <div>{recipient}</div>
+                              {memorySuggestions.map(suggestion => {
+                                const hasSupplierCandidate = [
+                                  ...(mutasi.kandidat || []),
+                                  ...(mutasi.po_kandidat || []),
+                                ].some(candidate => candidate.supplier_id === suggestion.supplier_id);
+                                const createNoteParams = new URLSearchParams({
+                                  mutasi_id: String(mutasi.id),
+                                  tanggal_belanja: mutasi.tanggal,
+                                  supplier_id: String(suggestion.supplier_id),
+                                  jumlah_transfer: String(mutasi.jumlah),
+                                });
+                                return (
+                                  <div key={suggestion.supplier_id} style={{ marginTop: 5, fontSize: 11, fontWeight: 400 }}>
+                                    <strong style={{ color: "#047857" }}>Saran supplier: {suggestion.supplier_nama}</strong>
+                                    {suggestion.memori_penerima && (
+                                      <div style={{ color: "var(--color-muted)" }}>
+                                        {suggestion.penerima} ({suggestion.bank}) · memori dikonfirmasi {suggestion.confirmation_count}x
+                                      </div>
+                                    )}
+                                    {suggestion.konteks?.map(context => (
+                                      <div key={`${context.jenis}:${context.kata}`} style={{ color: "var(--color-muted)" }}>
+                                        {context.kata} = {context.arti || supplierMemoryKindLabels[context.jenis] || context.jenis}
+                                      </div>
+                                    ))}
+                                    {!hasSupplierCandidate && (
+                                      <Link href={`/belanja/create?${createNoteParams.toString()}`} className="btn btn-ghost btn-sm" style={{ marginTop: 3 }}>
+                                        Buat nota
+                                      </Link>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </td>
                             <td style={{ padding: 10, maxWidth: 320, color: "var(--color-muted)" }}>
                               <span style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
                                 {mutasi.deskripsi || "—"}
@@ -2447,6 +2885,11 @@ export default function RekonsiliasiKasPage() {
                                   {kandidat.alias_terkonfirmasi ? " (terkonfirmasi)" : " (saran)"}
                                 </span>
                               )}
+                              {kandidat.memori_konteks?.map(context => (
+                                <span key={`${context.jenis}:${context.kata}`} style={{ display: "block", color: "#047857", marginTop: 3 }}>
+                                  Memori {supplierMemoryKindLabels[context.jenis] || context.jenis}: {context.kata} = {context.arti || "terkait supplier"}
+                                </span>
+                              ))}
                             </span>
                           </label>
                           );
@@ -2577,6 +3020,11 @@ export default function RekonsiliasiKasPage() {
                                         Alias penerima cocok: {po.alias_penerima}{po.alias_terkonfirmasi ? " (terkonfirmasi)" : " (saran)"}
                                       </div>
                                     )}
+                                    {po.memori_konteks?.map(context => (
+                                      <div key={`${context.jenis}:${context.kata}`} style={{ color: "#047857", marginTop: 2 }}>
+                                        Memori {supplierMemoryKindLabels[context.jenis] || context.jenis}: {context.kata} = {context.arti || "terkait supplier"}
+                                      </div>
+                                    ))}
                                     <div style={{ color: "var(--color-muted)", marginTop: 2 }}>
                                       {po.items.map(item => `${item.nama_item}: ${item.qty} ${item.satuan || ""}`).join("; ")}
                                     </div>
@@ -2801,6 +3249,12 @@ export default function RekonsiliasiKasPage() {
                         jumlah_transfer: String(transfer.jumlah),
                         bulan_sudah_dilaporkan: String(transfer.bulan_sudah_dilaporkan),
                       }).toString()}`;
+                      const noteSupplierSuggestions = transfer.supplier_saran_memori?.length
+                        ? transfer.supplier_saran_memori
+                        : [{
+                          supplier_id: transfer.supplier_id,
+                          supplier_nama: transfer.supplier_nama,
+                        }].filter(item => item.supplier_id);
                       return (
                         <tr key={transfer.id} style={{ borderTop: "1px solid var(--color-border)" }}>
                           <td style={{ padding: 8 }}>{formatDate(transfer.tanggal)}</td>
@@ -2813,7 +3267,25 @@ export default function RekonsiliasiKasPage() {
                             {transfer.bulan_sudah_dilaporkan && <div style={{ color: "#b91c1c", marginBottom: 6 }}>Peringatan: bulan transaksi ini sudah ditandai dilaporkan/ditutup.</div>}
                             {poLinks.length ? poLinks.map(po => (
                               <Link key={po.po_id} href={`/po/${po.po_id}#supplier-receipts`} className="btn btn-primary btn-sm">Catat nota · {po.nomor_po}</Link>
-                            )) : (
+                            )                            ) : noteSupplierSuggestions.length ? noteSupplierSuggestions.map(suggestion => {
+                              const params = new URLSearchParams({
+                                mutasi_id: String(transfer.id),
+                                tanggal_belanja: transfer.tanggal,
+                                supplier_id: String(suggestion.supplier_id),
+                                jumlah_transfer: String(transfer.jumlah),
+                                bulan_sudah_dilaporkan: String(transfer.bulan_sudah_dilaporkan),
+                              });
+                              return (
+                                <Link
+                                  key={suggestion.supplier_id}
+                                  href={`/belanja/create?${params.toString()}`}
+                                  className="btn btn-primary btn-sm"
+                                  style={{ marginRight: 4, marginBottom: 4 }}
+                                >
+                                  Buat nota · {suggestion.supplier_nama}
+                                </Link>
+                              );
+                            }) : (
                               <Link href={createNoteHref} className="btn btn-primary btn-sm">Buat nota dari transfer</Link>
                             )}
                           </td>

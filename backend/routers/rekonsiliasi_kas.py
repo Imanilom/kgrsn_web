@@ -249,6 +249,7 @@ async def _read_import_upload(file: UploadFile) -> tuple[str, bytes]:
 def _normalize_supplier_alias(value: str) -> str:
     normalized = normalize_mutasi_description(value or "")
     normalized = re.sub(r"\bTO\b", " ", normalized)
+    normalized = re.sub(r"\bTRF[A-Z0-9]{6,}\b.*$", "", normalized)
     normalized = re.sub(r"\s+\d{5,}.*$", "", normalized)
     normalized = re.sub(
         r"\s+(?:CENAIDJA|BMRIIDJA|BNINIDJA|BRINIDJA|BCAIDJA|"
@@ -259,23 +260,208 @@ def _normalize_supplier_alias(value: str) -> str:
     return " ".join(normalized.split()).strip(" -")
 
 
+_BANK_LABELS = {
+    "BBBAIDJA": "Permata",
+    "BMRIIDJA": "Mandiri",
+    "BNINIDJA": "BNI",
+    "BRINIDJA": "BRI",
+    "BTANIDJA": "BTN",
+    "CENAIDJA": "BCA",
+    "CITIIDJX": "Citi",
+}
+_BANK_KEYS_BY_LABEL = {
+    label.upper(): key for key, label in _BANK_LABELS.items()
+}
+
+
+def _normalize_bank_key(bank_key: str) -> str:
+    normalized = str(bank_key or "").strip().upper()
+    return _BANK_KEYS_BY_LABEL.get(normalized, normalized)
+
+
+def _extract_bank_key(description: str) -> str:
+    matches = re.findall(r"\b[A-Z]{4}ID[A-Z0-9]{2,3}\b", description or "", re.IGNORECASE)
+    if matches:
+        return matches[-1].upper()
+    tokens = set(_match_tokens(description))
+    for label, key in _BANK_KEYS_BY_LABEL.items():
+        if label.casefold() in tokens:
+            return key
+    return ""
+
+
+def _bank_label(bank_key: str) -> str:
+    normalized = (bank_key or "").upper()
+    return _BANK_LABELS.get(normalized, normalized or "Bank tidak diketahui")
+
+
+def _alias_matches_bank(
+    alias: models.MutasiKasSupplierAlias,
+    bank_key: str,
+) -> bool:
+    return not alias.bank_key or bool(bank_key and alias.bank_key == bank_key)
+
+
 def _extract_recipient_alias(description: str) -> str:
+    matches = list(re.finditer(r"\bTO\s+", description or "", re.IGNORECASE))
+    recipient = (
+        description[matches[-1].end():]
+        if matches
+        else re.sub(
+            r"^\s*(?:(?:TR\s+TO\s+REMITT|TRANSFER)\s+)?(?:OCTOMOBILE\s+)?",
+            "",
+            description or "",
+            flags=re.IGNORECASE,
+        )
+    )
+    recipient = re.split(
+        r"\s+(?:TRF[A-Z0-9]{6,}|\d{5,}|[A-Z]{4}ID[A-Z0-9]{2,3})\b",
+        recipient,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return _normalize_supplier_alias(recipient)
+
+
+def _extract_legacy_recipient_alias(description: str) -> str:
     matches = list(re.finditer(r"\bTO\s+", description or "", re.IGNORECASE))
     if not matches:
         return ""
     recipient = description[matches[-1].end():]
     recipient = re.split(r"\s+\d{5,}\b", recipient, maxsplit=1)[0]
-    return _normalize_supplier_alias(recipient)
+    normalized = normalize_mutasi_description(recipient)
+    normalized = re.sub(r"\bTO\b", " ", normalized)
+    normalized = re.sub(
+        r"\s+(?:CENAIDJA|BMRIIDJA|BNINIDJA|BRINIDJA|BCAIDJA|"
+        r"MANDIRIIDJA|PERMATAIDJA|CITIIDJX)$",
+        "",
+        normalized,
+    )
+    return " ".join(normalized.split()).strip(" -")
 
 
 def _supplier_aliases_by_name(db: Session) -> dict[str, list[models.MutasiKasSupplierAlias]]:
     aliases = db.query(models.MutasiKasSupplierAlias).options(
-        joinedload(models.MutasiKasSupplierAlias.supplier)
+        joinedload(models.MutasiKasSupplierAlias.supplier),
+        joinedload(models.MutasiKasSupplierAlias.created_by_user),
+        joinedload(models.MutasiKasSupplierAlias.updated_by_user),
+    ).filter(
+        models.MutasiKasSupplierAlias.is_active.is_(True),
     ).all()
     result = {}
     for alias in aliases:
         result.setdefault(alias.alias_normalized, []).append(alias)
     return result
+
+
+def _memory_matches_tokens(memory, tokens: set[str]) -> bool:
+    memory_tokens = set(_match_tokens(memory.alias))
+    return bool(memory_tokens) and all(
+        memory_token in tokens
+        or (
+            memory.memory_kind in {"item", "location"}
+            and len(memory_token) >= 4
+            and any(memory_token in token for token in tokens)
+        )
+        or (
+            memory.memory_kind == "po_day"
+            and any(token.endswith(memory_token) for token in tokens)
+        )
+        for memory_token in memory_tokens
+    )
+
+
+def _matching_context_memories(
+    description: str,
+    supplier_id: int,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None,
+) -> list[models.MutasiKasSupplierAlias]:
+    tokens = set(_match_tokens(description))
+    return [
+        memory
+        for entries in (supplier_aliases or {}).values()
+        for memory in entries
+        if (
+            memory.supplier_id == supplier_id
+            and memory.memory_kind != "recipient"
+            and memory.is_active
+            and _memory_matches_tokens(memory, tokens)
+        )
+    ]
+
+
+def _supplier_memory_suggestions(
+    description: str,
+    supplier_aliases: dict[str, list[models.MutasiKasSupplierAlias]] | None,
+) -> list[dict]:
+    recipient = _extract_recipient_alias(description)
+    bank_key = _extract_bank_key(description)
+    by_supplier = {}
+    tokens = set(_match_tokens(description))
+    all_memories = [
+        memory
+        for entries in (supplier_aliases or {}).values()
+        for memory in entries
+        if memory.is_active and memory.supplier is not None
+    ]
+    for memory in all_memories:
+        if (
+            memory.memory_kind == "recipient"
+            or not _memory_matches_tokens(memory, tokens)
+        ):
+            continue
+        entry = by_supplier.setdefault(memory.supplier_id, {
+            "supplier_id": memory.supplier_id,
+            "supplier_nama": memory.supplier.nama,
+            "penerima": recipient,
+            "bank_key": bank_key,
+            "bank": _bank_label(bank_key),
+            "confirmation_count": 0,
+            "memori_penerima": False,
+            "konteks": [],
+            "source": memory.source,
+            "is_locked": False,
+        })
+        entry["konteks"].append({
+            "kata": memory.alias,
+            "jenis": memory.memory_kind,
+            "arti": memory.meaning,
+            "frekuensi": memory.confirmation_count,
+        })
+    for memory in all_memories:
+        if (
+            memory.memory_kind != "recipient"
+            or memory.alias_normalized != recipient
+            or not _alias_matches_bank(memory, bank_key)
+        ):
+            continue
+        entry = by_supplier.setdefault(memory.supplier_id, {
+            "supplier_id": memory.supplier_id,
+            "supplier_nama": memory.supplier.nama,
+            "penerima": recipient,
+            "bank_key": bank_key,
+            "bank": _bank_label(bank_key),
+            "confirmation_count": 0,
+            "memori_penerima": False,
+            "konteks": [],
+            "source": memory.source,
+            "is_locked": False,
+        })
+        entry["confirmation_count"] = max(
+            entry["confirmation_count"], memory.confirmation_count
+        )
+        entry["memori_penerima"] = True
+        entry["is_locked"] = entry["is_locked"] or memory.is_locked
+        entry["source"] = memory.source
+    return sorted(
+        by_supplier.values(),
+        key=lambda item: (
+            not item["is_locked"],
+            -item["confirmation_count"],
+            -len(item["konteks"]),
+            item["supplier_nama"].casefold(),
+        ),
+    )
 
 
 def _learn_supplier_alias(
@@ -294,20 +480,32 @@ def _learn_supplier_alias(
     alias = db.query(models.MutasiKasSupplierAlias).filter(
         models.MutasiKasSupplierAlias.alias_normalized == alias_normalized,
         models.MutasiKasSupplierAlias.supplier_id == supplier_id,
+        models.MutasiKasSupplierAlias.memory_kind == "recipient",
     ).first()
     if alias:
         if alias.source == "learned":
             alias.confirmation_count += 1
             alias.alias = alias_text
+            bank_key = _extract_bank_key(description)
+            if bank_key and alias.bank_key and alias.bank_key != bank_key:
+                alias.bank_key = ""
+            elif bank_key and not alias.bank_key:
+                alias.bank_key = bank_key
+            alias.updated_by = created_by
+            alias.is_active = True
         return
     db.add(models.MutasiKasSupplierAlias(
         alias=alias_text,
         alias_normalized=alias_normalized,
         supplier_id=supplier_id,
+        bank_key=_extract_bank_key(description),
+        memory_kind="recipient",
         source="learned",
         confirmation_count=1,
         is_locked=False,
+        is_active=True,
         created_by=created_by,
+        updated_by=created_by,
     ))
 
 
@@ -355,11 +553,59 @@ def _serialize_supplier_alias(alias: models.MutasiKasSupplierAlias) -> dict:
         "alias": alias.alias,
         "supplier_id": alias.supplier_id,
         "supplier_nama": alias.supplier.nama if alias.supplier else "Supplier tidak diketahui",
+        "bank_key": alias.bank_key or "",
+        "bank": _bank_label(alias.bank_key or ""),
+        "memory_kind": alias.memory_kind or "recipient",
+        "meaning": alias.meaning,
         "source": alias.source,
         "confirmation_count": alias.confirmation_count,
         "is_locked": alias.is_locked,
+        "is_active": alias.is_active,
+        "created_by": alias.created_by,
+        "created_by_name": (
+            alias.created_by_user.nama if alias.created_by_user else None
+        ),
+        "updated_by": alias.updated_by,
+        "updated_by_name": (
+            alias.updated_by_user.nama if alias.updated_by_user else None
+        ),
+        "created_at": alias.created_at.isoformat() if alias.created_at else None,
+        "updated_at": alias.updated_at.isoformat() if alias.updated_at else None,
         "is_confirmed": alias.is_locked or alias.confirmation_count >= 2,
     }
+
+
+def _memory_alias_normalized(alias_text: str, memory_kind: str) -> str:
+    normalized = _normalize_supplier_alias(alias_text)
+    if memory_kind == "recipient":
+        return normalized
+    return f"CTX:{memory_kind}:{normalized}"
+
+
+def _write_supplier_memory_audit(
+    db: Session,
+    alias: models.MutasiKasSupplierAlias,
+    actor_id: int,
+    action: str,
+    before: dict | None,
+    after: dict | None,
+) -> None:
+    db.add(models.MutasiKasAuditLog(
+        mutasi_kas_id=None,
+        mutasi_fingerprint=f"supplier-memory:{alias.id}",
+        action=action,
+        source="manual",
+        actor_id=actor_id,
+        details=json.dumps(
+            {"before": before, "after": after},
+            ensure_ascii=True,
+            default=str,
+        ),
+    ))
+
+
+def _memory_kinds() -> set[str]:
+    return {"recipient", "item", "location", "po_day"}
 
 
 @router.get("/supplier-aliases")
@@ -383,13 +629,20 @@ def create_supplier_alias(
     current_user: models.User = Depends(auth.require_finance),
 ):
     alias_text = str(payload.get("alias") or "").strip()
-    alias_normalized = _normalize_supplier_alias(alias_text)
+    memory_kind = str(payload.get("memory_kind") or "recipient").strip().lower()
+    if memory_kind not in _memory_kinds():
+        raise HTTPException(status_code=422, detail="Jenis memori supplier tidak valid.")
+    alias_normalized = _memory_alias_normalized(alias_text, memory_kind)
+    bank_key = _normalize_bank_key(payload.get("bank_key") or "")
+    meaning = str(payload.get("meaning") or "").strip() or None
     try:
         supplier_id = int(payload["supplier_id"])
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=422, detail="Pilih supplier yang valid.") from None
-    if not alias_normalized:
+    if not _normalize_supplier_alias(alias_text):
         raise HTTPException(status_code=422, detail="Nama alias penerima wajib diisi.")
+    if len(bank_key) > 80 or (meaning and len(meaning) > 120):
+        raise HTTPException(status_code=422, detail="Konteks memori terlalu panjang.")
     supplier = db.query(models.Supplier).filter(
         models.Supplier.id == supplier_id,
         models.Supplier.is_active.is_(True),
@@ -402,20 +655,37 @@ def create_supplier_alias(
         models.MutasiKasSupplierAlias.supplier_id == supplier_id,
     ).first()
     if alias:
+        before = _serialize_supplier_alias(alias)
         alias.alias = alias_text
         alias.source = "manual"
         alias.is_locked = True
+        alias.bank_key = bank_key
+        alias.memory_kind = memory_kind
+        alias.meaning = meaning
+        alias.is_active = True
+        alias.updated_by = current_user.id
     else:
         alias = models.MutasiKasSupplierAlias(
             alias=alias_text,
             alias_normalized=alias_normalized,
             supplier_id=supplier_id,
+            bank_key=bank_key,
+            memory_kind=memory_kind,
+            meaning=meaning,
             source="manual",
             confirmation_count=0,
             is_locked=True,
+            is_active=True,
             created_by=current_user.id,
+            updated_by=current_user.id,
         )
         db.add(alias)
+        before = None
+    db.flush()
+    _write_supplier_memory_audit(
+        db, alias, current_user.id, "supplier_memory_create", before,
+        _serialize_supplier_alias(alias),
+    )
     db.commit()
     db.refresh(alias)
     return _serialize_supplier_alias(alias)
@@ -426,15 +696,65 @@ def update_supplier_alias(
     alias_id: int,
     payload: dict,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_finance),
+    current_user: models.User = Depends(auth.require_finance),
 ):
     alias = db.query(models.MutasiKasSupplierAlias).filter(
         models.MutasiKasSupplierAlias.id == alias_id
     ).first()
     if not alias:
         raise HTTPException(status_code=404, detail="Alias penerima tidak ditemukan.")
+    before = _serialize_supplier_alias(alias)
+    if "alias" in payload:
+        alias_text = str(payload.get("alias") or "").strip()
+        if not _normalize_supplier_alias(alias_text):
+            raise HTTPException(status_code=422, detail="Nama alias penerima wajib diisi.")
+        alias.alias = alias_text
+    memory_kind = str(payload.get("memory_kind") or alias.memory_kind).strip().lower()
+    if memory_kind not in _memory_kinds():
+        raise HTTPException(status_code=422, detail="Jenis memori supplier tidak valid.")
+    alias.memory_kind = memory_kind
+    alias.alias_normalized = _memory_alias_normalized(alias.alias, memory_kind)
+    if "supplier_id" in payload:
+        try:
+            supplier_id = int(payload["supplier_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Pilih supplier yang valid.") from None
+        if not db.query(models.Supplier.id).filter(
+            models.Supplier.id == supplier_id,
+            models.Supplier.is_active.is_(True),
+        ).first():
+            raise HTTPException(status_code=404, detail="Supplier aktif tidak ditemukan.")
+        alias.supplier_id = supplier_id
+    if "bank_key" in payload:
+        bank_key = _normalize_bank_key(payload.get("bank_key") or "")
+        if len(bank_key) > 80:
+            raise HTTPException(status_code=422, detail="Kode bank terlalu panjang.")
+        alias.bank_key = bank_key
+    if "meaning" in payload:
+        meaning = str(payload.get("meaning") or "").strip() or None
+        if meaning and len(meaning) > 120:
+            raise HTTPException(status_code=422, detail="Arti memori terlalu panjang.")
+        alias.meaning = meaning
     if "is_locked" in payload:
         alias.is_locked = bool(payload["is_locked"])
+    if "is_active" in payload:
+        alias.is_active = bool(payload["is_active"])
+    alias.updated_by = current_user.id
+    duplicate = db.query(models.MutasiKasSupplierAlias.id).filter(
+        models.MutasiKasSupplierAlias.alias_normalized == alias.alias_normalized,
+        models.MutasiKasSupplierAlias.supplier_id == alias.supplier_id,
+        models.MutasiKasSupplierAlias.id != alias.id,
+    ).first()
+    if duplicate:
+        raise HTTPException(
+            status_code=409,
+            detail="Memori dengan kata, jenis, dan supplier tersebut sudah ada.",
+        )
+    db.flush()
+    after = _serialize_supplier_alias(alias)
+    _write_supplier_memory_audit(
+        db, alias, current_user.id, "supplier_memory_update", before, after
+    )
     db.commit()
     db.refresh(alias)
     return _serialize_supplier_alias(alias)
@@ -444,16 +764,611 @@ def update_supplier_alias(
 def delete_supplier_alias(
     alias_id: int,
     db: Session = Depends(get_db),
-    _: models.User = Depends(auth.require_finance),
+    current_user: models.User = Depends(auth.require_finance),
 ):
     alias = db.query(models.MutasiKasSupplierAlias).filter(
         models.MutasiKasSupplierAlias.id == alias_id
     ).first()
     if not alias:
         raise HTTPException(status_code=404, detail="Alias penerima tidak ditemukan.")
+    before = _serialize_supplier_alias(alias)
+    _write_supplier_memory_audit(
+        db, alias, current_user.id, "supplier_memory_delete", before, None
+    )
     db.delete(alias)
     db.commit()
     return {"message": "Alias penerima dihapus."}
+
+
+def _confirmed_supplier_evidence(db: Session) -> list[dict]:
+    suppliers = db.query(models.Supplier).all()
+    suppliers_by_name = {}
+    for supplier in suppliers:
+        suppliers_by_name.setdefault(
+            _po_supplier_key(supplier.nama), []
+        ).append(supplier)
+
+    evidence = []
+    seen = set()
+
+    def add(mutasi_id, description, transaction_date, amount, supplier_id, supplier_name):
+        if supplier_id is None and supplier_name:
+            matches = suppliers_by_name.get(_po_supplier_key(supplier_name), [])
+            if len(matches) == 1:
+                supplier_id = matches[0].id
+                supplier_name = matches[0].nama
+        if supplier_id is None:
+            return
+        key = (mutasi_id, supplier_id)
+        if key in seen:
+            return
+        seen.add(key)
+        evidence.append({
+            "mutasi_id": mutasi_id,
+            "deskripsi": description or "",
+            "tanggal": transaction_date.isoformat() if transaction_date else None,
+            "jumlah": float(amount or 0),
+            "supplier_id": supplier_id,
+            "supplier_nama": supplier_name or "Supplier tidak diketahui",
+        })
+
+    transaction_rows = db.query(
+        models.MutasiKas.id,
+        models.MutasiKas.deskripsi,
+        models.MutasiKas.tanggal,
+        models.MutasiKas.jumlah,
+        models.TransaksiBelanja.supplier_id,
+        models.TransaksiBelanja.supplier_nama,
+    ).join(
+        models.MutasiKasTransaksi,
+        models.MutasiKasTransaksi.mutasi_kas_id == models.MutasiKas.id,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id
+        == models.MutasiKasTransaksi.transaksi_belanja_id,
+    ).filter(
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.jenis == "debit",
+    ).all()
+    for row in transaction_rows:
+        add(*row)
+
+    legacy_rows = db.query(
+        models.MutasiKas.id,
+        models.MutasiKas.deskripsi,
+        models.MutasiKas.tanggal,
+        models.MutasiKas.jumlah,
+        models.TransaksiBelanja.supplier_id,
+        models.TransaksiBelanja.supplier_nama,
+    ).join(
+        models.TransaksiBelanja,
+        models.TransaksiBelanja.id == models.MutasiKas.transaksi_belanja_id,
+    ).filter(
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.jenis == "debit",
+    ).all()
+    for row in legacy_rows:
+        add(*row)
+
+    po_rows = db.query(
+        models.MutasiKas.id,
+        models.MutasiKas.deskripsi,
+        models.MutasiKas.tanggal,
+        models.MutasiKas.jumlah,
+        models.MutasiKasPO.supplier_id,
+        models.Supplier.nama,
+    ).join(
+        models.MutasiKasPO,
+        models.MutasiKasPO.mutasi_kas_id == models.MutasiKas.id,
+    ).join(
+        models.Supplier,
+        models.Supplier.id == models.MutasiKasPO.supplier_id,
+    ).filter(
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.jenis == "debit",
+    ).all()
+    for row in po_rows:
+        add(*row)
+    return evidence
+
+
+def _history_alias_proposals(db: Session) -> dict[str, dict]:
+    proposals = {}
+    for evidence in _confirmed_supplier_evidence(db):
+        alias_text = _extract_recipient_alias(evidence["deskripsi"])
+        alias_normalized = _normalize_supplier_alias(alias_text)
+        if not alias_normalized:
+            continue
+        bank_key = _extract_bank_key(evidence["deskripsi"])
+        key = f"{alias_normalized}|{bank_key}|{evidence['supplier_id']}"
+        proposal = proposals.setdefault(key, {
+            "key": key,
+            "alias": alias_text,
+            "alias_normalized": alias_normalized,
+            "bank_key": bank_key,
+            "bank": _bank_label(bank_key),
+            "supplier_id": evidence["supplier_id"],
+            "supplier_nama": evidence["supplier_nama"],
+            "mutasi_ids": set(),
+            "examples": [],
+        })
+        proposal["mutasi_ids"].add(evidence["mutasi_id"])
+        if len(proposal["examples"]) < 5:
+            proposal["examples"].append({
+                "mutasi_id": evidence["mutasi_id"],
+                "tanggal": evidence["tanggal"],
+                "jumlah": evidence["jumlah"],
+                "deskripsi": evidence["deskripsi"],
+            })
+    for proposal in proposals.values():
+        proposal["confirmation_count"] = len(proposal.pop("mutasi_ids"))
+    return proposals
+
+
+@router.get("/supplier-aliases/history-preview")
+def preview_supplier_alias_history(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    proposals = _history_alias_proposals(db)
+    existing = db.query(models.MutasiKasSupplierAlias).filter(
+        models.MutasiKasSupplierAlias.memory_kind == "recipient",
+    ).all()
+    existing_by_key = {
+        (
+            alias.alias_normalized,
+            alias.bank_key or "",
+            alias.supplier_id,
+        ): alias
+        for alias in existing
+    }
+    results = []
+    for proposal in proposals.values():
+        existing_alias = existing_by_key.get((
+            proposal["alias_normalized"],
+            proposal["bank_key"],
+            proposal["supplier_id"],
+        ))
+        proposal["already_exists"] = existing_alias is not None
+        proposal["already_active"] = bool(
+            existing_alias and existing_alias.is_active
+        )
+        results.append(proposal)
+    results.sort(key=lambda item: (
+        -item["confirmation_count"],
+        item["alias"].casefold(),
+        item["supplier_nama"].casefold(),
+    ))
+    return {"jumlah": len(results), "items": results}
+
+
+@router.post("/supplier-aliases/history-activate")
+def activate_supplier_alias_history(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise HTTPException(status_code=422, detail="Pilih memori riwayat yang akan diaktifkan.")
+    if len(keys) > 500:
+        raise HTTPException(status_code=422, detail="Tinjau maksimal 500 memori sekaligus.")
+    proposals = _history_alias_proposals(db)
+    selected = list(dict.fromkeys(str(key) for key in keys))
+    if any(key not in proposals for key in selected):
+        raise HTTPException(
+            status_code=409,
+            detail="Sebagian bukti historis berubah. Muat ulang pratinjau.",
+        )
+    combined_counts = {}
+    for key in selected:
+        proposal = proposals[key]
+        identity = (proposal["alias_normalized"], proposal["supplier_id"])
+        combined_counts[identity] = combined_counts.get(identity, 0) + proposal["confirmation_count"]
+    try:
+        for key in selected:
+            proposal = proposals[key]
+            alias = db.query(models.MutasiKasSupplierAlias).filter(
+                models.MutasiKasSupplierAlias.alias_normalized
+                == proposal["alias_normalized"],
+                models.MutasiKasSupplierAlias.supplier_id
+                == proposal["supplier_id"],
+                models.MutasiKasSupplierAlias.memory_kind == "recipient",
+            ).with_for_update().first()
+            before = _serialize_supplier_alias(alias) if alias else None
+            if alias is None:
+                alias = models.MutasiKasSupplierAlias(
+                    alias=proposal["alias"],
+                    alias_normalized=proposal["alias_normalized"],
+                    supplier_id=proposal["supplier_id"],
+                    bank_key=proposal["bank_key"],
+                    memory_kind="recipient",
+                    source="history",
+                    confirmation_count=proposal["confirmation_count"],
+                    is_locked=False,
+                    is_active=True,
+                    created_by=current_user.id,
+                    updated_by=current_user.id,
+                )
+                db.add(alias)
+                db.flush()
+            else:
+                alias.alias = proposal["alias"]
+                if alias.bank_key and proposal["bank_key"] and alias.bank_key != proposal["bank_key"]:
+                    alias.bank_key = ""
+                elif not alias.bank_key:
+                    alias.bank_key = proposal["bank_key"]
+                alias.confirmation_count = max(
+                    alias.confirmation_count,
+                    combined_counts[
+                        (proposal["alias_normalized"], proposal["supplier_id"])
+                    ],
+                )
+                alias.is_active = True
+                alias.updated_by = current_user.id
+                db.flush()
+            _write_supplier_memory_audit(
+                db,
+                alias,
+                current_user.id,
+                "supplier_memory_history_activate",
+                before,
+                _serialize_supplier_alias(alias),
+            )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Memori berubah saat disimpan. Muat ulang pratinjau.",
+        ) from error
+    return {"activated": len(selected), "message": f"{len(selected)} memori supplier diaktifkan."}
+
+
+def _context_history_proposals(db: Session) -> list[dict]:
+    evidence = _confirmed_supplier_evidence(db)
+    known_items = {
+        token
+        for item in db.query(models.MasterItem.nama_item).all()
+        for token in _match_tokens(item[0] or "")
+    }
+    known_locations = {
+        token
+        for location in db.query(models.Dapur.nama).all()
+        for token in _match_tokens(location[0] or "")
+    }
+    generic_tokens = {
+        "transfer", "tr", "to", "remitt", "octomobile", "mobile", "bank",
+        "payment", "purchase", "qrs", "qrd", "qr", "trx", "ops",
+    }
+    known_context_tokens = {
+        token for token in known_items | known_locations if len(token) >= 4
+    }
+    counts = {}
+    examples = {}
+    for row in evidence:
+        recipient_tokens = set(_match_tokens(_extract_recipient_alias(row["deskripsi"])))
+        tokens = set(_match_tokens(row["deskripsi"]))
+        bank_key = _extract_bank_key(row["deskripsi"])
+        if bank_key:
+            tokens -= set(_match_tokens(bank_key))
+        tokens -= recipient_tokens
+        for token in tokens:
+            if re.fullmatch(r"trf[a-z0-9]*\d{5,}", token):
+                continue
+            inferred_terms = {
+                known
+                for known in known_context_tokens
+                if known in token
+            }
+            trailing_day = re.search(r"(\d{1,2})$", token)
+            if trailing_day and 1 <= int(trailing_day.group(1)) <= 31:
+                inferred_terms.add(trailing_day.group(1))
+            terms = inferred_terms or {token}
+            for term in terms:
+                if term in generic_tokens or (len(term) < 3 and not term.isdigit()):
+                    continue
+                if term.isdigit() and not 1 <= int(term) <= 31:
+                    continue
+                key = (row["supplier_id"], term)
+                counts[key] = counts.get(key, 0) + 1
+                examples.setdefault(key, row)
+
+    proposals = []
+    for (supplier_id, token), count in counts.items():
+        if token in known_items:
+            suggested_kind, meaning = "item", "Nama barang"
+        elif token in known_locations:
+            suggested_kind, meaning = "location", "Nama lokasi"
+        elif token.isdigit():
+            suggested_kind, meaning = "po_day", "Kemungkinan tanggal PO"
+        else:
+            suggested_kind, meaning = "unclassified", "Belum diklasifikasikan"
+        row = examples[(supplier_id, token)]
+        proposals.append({
+            "key": f"{supplier_id}|{token}",
+            "alias": token.upper(),
+            "supplier_id": supplier_id,
+            "supplier_nama": row["supplier_nama"],
+            "frequency": count,
+            "suggested_kind": suggested_kind,
+            "suggested_meaning": meaning,
+            "example_mutasi_id": row["mutasi_id"],
+            "example": row["deskripsi"],
+        })
+    proposals.sort(key=lambda item: (
+        -item["frequency"],
+        item["supplier_nama"].casefold(),
+        item["alias"],
+    ))
+    return proposals[:500]
+
+
+@router.get("/supplier-aliases/context-preview")
+def preview_supplier_context_history(
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    proposals = _context_history_proposals(db)
+    return {"jumlah": len(proposals), "items": proposals}
+
+
+@router.post("/supplier-aliases/context-activate")
+def activate_supplier_context_history(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    selections = payload.get("memories")
+    if not isinstance(selections, list) or not selections:
+        raise HTTPException(status_code=422, detail="Pilih kata konteks yang akan diaktifkan.")
+    if len(selections) > 500:
+        raise HTTPException(status_code=422, detail="Tinjau maksimal 500 kata sekaligus.")
+    proposals = {
+        item["key"]: item
+        for item in _context_history_proposals(db)
+    }
+    if any(not isinstance(selection, dict) for selection in selections):
+        raise HTTPException(status_code=422, detail="Pilihan memori konteks tidak valid.")
+    normalized_selections = []
+    seen_keys = set()
+    for selection in selections:
+        key = str(selection.get("key") or "")
+        if key not in proposals:
+            raise HTTPException(
+                status_code=409,
+                detail="Sebagian kata konteks berubah. Muat ulang pratinjau.",
+            )
+        memory_kind = str(selection.get("memory_kind") or "").strip().lower()
+        if memory_kind not in {"item", "location", "po_day"}:
+            raise HTTPException(status_code=422, detail="Pilih arti kata sebagai barang, lokasi, atau tanggal PO.")
+        meaning = str(selection.get("meaning") or "").strip()
+        if len(meaning) > 120:
+            raise HTTPException(status_code=422, detail="Arti memori terlalu panjang.")
+        if key not in seen_keys:
+            seen_keys.add(key)
+            normalized_selections.append((key, memory_kind, meaning))
+    try:
+        for key, memory_kind, meaning in normalized_selections:
+            proposal = proposals[key]
+            alias_text = proposal["alias"]
+            alias_normalized = _memory_alias_normalized(alias_text, memory_kind)
+            alias = db.query(models.MutasiKasSupplierAlias).filter(
+                models.MutasiKasSupplierAlias.alias_normalized == alias_normalized,
+                models.MutasiKasSupplierAlias.supplier_id == proposal["supplier_id"],
+            ).with_for_update().first()
+            before = _serialize_supplier_alias(alias) if alias else None
+            if alias is None:
+                alias = models.MutasiKasSupplierAlias(
+                    alias=alias_text,
+                    alias_normalized=alias_normalized,
+                    supplier_id=proposal["supplier_id"],
+                    bank_key="",
+                    memory_kind=memory_kind,
+                    meaning=meaning or proposal["suggested_meaning"],
+                    source="history",
+                    confirmation_count=proposal["frequency"],
+                    is_locked=False,
+                    is_active=True,
+                    created_by=current_user.id,
+                    updated_by=current_user.id,
+                )
+                db.add(alias)
+                db.flush()
+            else:
+                alias.alias = alias_text
+                alias.memory_kind = memory_kind
+                alias.meaning = meaning or proposal["suggested_meaning"]
+                alias.confirmation_count = max(alias.confirmation_count, proposal["frequency"])
+                alias.is_active = True
+                alias.updated_by = current_user.id
+            _write_supplier_memory_audit(
+                db,
+                alias,
+                current_user.id,
+                "supplier_context_history_activate",
+                before,
+                _serialize_supplier_alias(alias),
+            )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Memori konteks berubah saat disimpan.") from error
+    return {
+        "activated": len(normalized_selections),
+        "message": f"{len(normalized_selections)} memori konteks diaktifkan.",
+    }
+
+
+@router.get("/supplier-aliases/recipient-preview")
+def preview_recipient_reparse(
+    tanggal_mulai: date | None = None,
+    tanggal_selesai: date | None = None,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    query = db.query(models.MutasiKas).filter(
+        models.MutasiKas.jenis == "debit",
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.non_pembelian_kategori.is_(None),
+        models.MutasiKas.transaksi_belanja_id.is_(None),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasTransaksi.mutasi_kas_id)),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasPO.mutasi_kas_id)),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasInvoiceItem.mutasi_kas_id)),
+    )
+    if tanggal_mulai:
+        query = query.filter(models.MutasiKas.tanggal >= tanggal_mulai)
+    if tanggal_selesai:
+        query = query.filter(models.MutasiKas.tanggal <= tanggal_selesai)
+    rows = query.order_by(models.MutasiKas.tanggal, models.MutasiKas.id).limit(2000).all()
+    return {
+        "jumlah": len(rows),
+        "items": [{
+            "mutasi_id": row.id,
+            "tanggal": row.tanggal.isoformat(),
+            "jumlah": float(row.jumlah),
+            "penerima_lama": _extract_legacy_recipient_alias(row.deskripsi or ""),
+            "penerima_baru": _extract_recipient_alias(row.deskripsi or ""),
+            "bank_key": _extract_bank_key(row.deskripsi or ""),
+            "berubah": (
+                _extract_legacy_recipient_alias(row.deskripsi or "")
+                != _extract_recipient_alias(row.deskripsi or "")
+            ),
+            "deskripsi": row.deskripsi,
+        } for row in rows],
+    }
+
+
+@router.post("/supplier-aliases/recipient-apply")
+def apply_recipient_reparse(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    raw_ids = payload.get("mutasi_ids")
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 2000:
+        raise HTTPException(status_code=422, detail="Pilih mutasi yang valid untuk diperbarui.")
+    try:
+        mutasi_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="ID mutasi tidak valid.") from None
+    rows = db.query(models.MutasiKas).filter(
+        models.MutasiKas.id.in_(mutasi_ids),
+        models.MutasiKas.jenis == "debit",
+        models.MutasiKas.duplicate_of_id.is_(None),
+        models.MutasiKas.non_pembelian_kategori.is_(None),
+        models.MutasiKas.transaksi_belanja_id.is_(None),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasTransaksi.mutasi_kas_id)),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasPO.mutasi_kas_id)),
+        ~models.MutasiKas.id.in_(db.query(models.MutasiKasInvoiceItem.mutasi_kas_id)),
+    ).with_for_update().all()
+    if len(rows) != len(mutasi_ids):
+        raise HTTPException(
+            status_code=409,
+            detail="Sebagian mutasi tidak lagi memenuhi syarat. Muat ulang pratinjau.",
+        )
+    audit_ids = []
+    for row in rows:
+        before = {
+            "penerima_bank": row.penerima_bank,
+            "bank_tujuan_key": row.bank_tujuan_key,
+        }
+        row.penerima_bank = _extract_recipient_alias(row.deskripsi or "")
+        row.bank_tujuan_key = _extract_bank_key(row.deskripsi or "")
+        entry = _write_audit(
+            db, row, "refresh_recipient_parse", "manual", current_user.id,
+            {
+                "before": before,
+                "after": {
+                    "penerima_bank": row.penerima_bank,
+                    "bank_tujuan_key": row.bank_tujuan_key,
+                },
+            },
+        )
+        db.flush()
+        audit_ids.append(entry.id)
+    db.commit()
+    return {"updated": len(rows), "audit_ids": audit_ids}
+
+
+@router.post("/supplier-aliases/recipient-undo")
+def undo_recipient_reparse(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_finance),
+):
+    raw_ids = payload.get("audit_ids")
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 2000:
+        raise HTTPException(status_code=422, detail="Pilih riwayat parse yang valid.")
+    try:
+        audit_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="ID audit tidak valid.") from None
+    entries = db.query(models.MutasiKasAuditLog).filter(
+        models.MutasiKasAuditLog.id.in_(audit_ids),
+        models.MutasiKasAuditLog.action == "refresh_recipient_parse",
+    ).with_for_update().all()
+    if len(entries) != len(audit_ids):
+        raise HTTPException(status_code=404, detail="Sebagian riwayat parse tidak ditemukan.")
+    restore_rows = []
+    for entry in entries:
+        details = json.loads(entry.details or "{}")
+        mutation = db.query(models.MutasiKas).filter(
+            models.MutasiKas.id == entry.mutasi_kas_id
+        ).with_for_update().first()
+        after = details.get("after") or {}
+        if (
+            mutation is None
+            or mutation.penerima_bank != after.get("penerima_bank")
+            or mutation.bank_tujuan_key != after.get("bank_tujuan_key")
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Data penerima berubah setelah pratinjau; pembatalan aman tidak dapat dilakukan.",
+            )
+        restore_rows.append((entry, mutation, details.get("before") or {}))
+    try:
+        for entry, mutation, before in restore_rows:
+            current = {
+                "penerima_bank": mutation.penerima_bank,
+                "bank_tujuan_key": mutation.bank_tujuan_key,
+            }
+            mutation.penerima_bank = before.get("penerima_bank")
+            mutation.bank_tujuan_key = before.get("bank_tujuan_key")
+            _write_audit(
+                db,
+                mutation,
+                "undo_recipient_parse",
+                "manual",
+                current_user.id,
+                {
+                    "original_audit_id": entry.id,
+                    "before": current,
+                    "after": before,
+                },
+            )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Parse mutasi berubah saat dibatalkan.") from error
+    return {"undone": len(restore_rows)}
+
+
+@router.get("/supplier-aliases/{alias_id}/audit")
+def list_supplier_alias_audit(
+    alias_id: int,
+    db: Session = Depends(get_db),
+    _: models.User = Depends(auth.require_finance),
+):
+    entries = db.query(models.MutasiKasAuditLog).filter(
+        models.MutasiKasAuditLog.mutasi_fingerprint == f"supplier-memory:{alias_id}",
+    ).options(
+        joinedload(models.MutasiKasAuditLog.actor),
+    ).order_by(
+        models.MutasiKasAuditLog.created_at.desc(),
+        models.MutasiKasAuditLog.id.desc(),
+    ).limit(100).all()
+    return [_serialize_audit_log(entry) for entry in entries]
 
 
 def _update_existing_mutasi_description(
@@ -503,6 +1418,8 @@ def _update_existing_mutasi_description(
             and len(incoming_description) > len(old_description)
         ):
             existing.deskripsi = mutasi.get("deskripsi", "")
+            existing.penerima_bank = _extract_recipient_alias(existing.deskripsi)
+            existing.bank_tujuan_key = _extract_bank_key(existing.deskripsi)
             existing.sumber_sheet = mutasi.get("sumber_sheet") or existing.sumber_sheet
         return True
     return False
@@ -709,22 +1626,44 @@ def _rank_po_candidates(
             )
             matching_aliases = [
                 alias for alias in (supplier_aliases or {}).get(recipient_alias, [])
-                if alias.supplier_id == supplier_id
+                if (
+                    alias.supplier_id == supplier_id
+                    and alias.memory_kind == "recipient"
+                    and _alias_matches_bank(alias, _extract_bank_key(mutasi.deskripsi))
+                )
             ]
+            context_memories = _matching_context_memories(
+                mutasi.deskripsi, supplier_id, supplier_aliases
+            )
             candidate["penerima_cocok"] = bool(matching_aliases)
             candidate["alias_terkonfirmasi"] = any(
                 alias.is_locked or alias.confirmation_count >= 2
                 for alias in matching_aliases
             )
             candidate["alias_penerima"] = recipient_alias if matching_aliases else None
+            candidate["memori_konteks"] = [
+                {
+                    "kata": memory.alias,
+                    "jenis": memory.memory_kind,
+                    "arti": memory.meaning,
+                    "frekuensi": memory.confirmation_count,
+                }
+                for memory in context_memories
+            ]
+            candidate["memori_konteks_cocok"] = bool(context_memories)
             candidate["kemiripan_supplier"] = max(
                 100 if matching_aliases else 0,
+                85 if context_memories else 0,
                 _text_similarity(
                     candidate["supplier_nama"], mutasi.deskripsi
                 ),
             )
             if require_supplier_match:
-                supplier_matches = bool(matching_aliases) or candidate["kemiripan_supplier"] >= 65
+                supplier_matches = (
+                    bool(matching_aliases)
+                    or bool(context_memories)
+                    or candidate["kemiripan_supplier"] >= 65
+                )
                 if not supplier_matches:
                     continue
             candidate["selisih_nominal"] = round(
@@ -782,11 +1721,14 @@ def _candidate_signals(
     supplier_name = transaksi.supplier.nama if transaksi.supplier else transaksi.supplier_nama or ""
     name_similarity = _text_similarity(supplier_name, description)
     recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
+    bank_key = _extract_bank_key(mutasi.deskripsi)
     recipient_similarity = _text_similarity(supplier_name, recipient_alias)
     alias_record = next(
         (
             alias for alias in (supplier_aliases or {}).get(recipient_alias, [])
-            if (
+            if alias.memory_kind == "recipient"
+            and _alias_matches_bank(alias, bank_key)
+            and ((
                 transaksi.supplier_id is not None
                 and alias.supplier_id == transaksi.supplier_id
             ) or (
@@ -794,9 +1736,14 @@ def _candidate_signals(
                 and getattr(alias, "supplier", None) is not None
                 and _po_supplier_key(alias.supplier.nama)
                 == _po_supplier_key(supplier_name)
-            )
+            ))
         ),
         None,
+    )
+    context_memories = _matching_context_memories(
+        mutasi.deskripsi,
+        transaksi.supplier_id or -1,
+        supplier_aliases,
     )
     transaction_balance = (balance_by_transaction or {}).get(transaksi.id) or {
         "jumlah_terbayar": 0.0,
@@ -928,6 +1875,16 @@ def _candidate_signals(
             and (alias_record.is_locked or alias_record.confirmation_count >= 2)
         ),
         "alias_penerima": alias_record.alias if alias_record else None,
+        "memori_konteks": [
+            {
+                "kata": memory.alias,
+                "jenis": memory.memory_kind,
+                "arti": memory.meaning,
+                "frekuensi": memory.confirmation_count,
+            }
+            for memory in context_memories
+        ],
+        "memori_konteks_cocok": bool(context_memories),
         "nomor_referensi_cocok": _reference_found(reference, description_tokens),
         "nomor_po_cocok": any(
             _reference_found(_match_tokens(po_number), description_tokens)
@@ -987,6 +1944,7 @@ def _rank_candidates(
         abs(pair[0]["selisih_tanggal_hari"]),
         not pair[0]["alias_terkonfirmasi"],
         not pair[0]["penerima_cocok"],
+        not pair[0].get("memori_konteks_cocok"),
         not (pair[0]["nomor_referensi_cocok"] or pair[0]["nomor_po_cocok"]),
         not pair[0]["nomor_referensi_cocok"],
         -pair[0]["kemiripan_nama"],
@@ -1007,6 +1965,7 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
         "kemiripan_nama",
         "kemiripan_item",
         "kemiripan_lokasi_po",
+        "memori_konteks_cocok",
         "nominal_sama",
     )
     for candidate in candidates:
@@ -1019,6 +1978,7 @@ def _has_relevant_transaction_candidate(candidates: list[dict]) -> bool:
             or candidate.get("kemiripan_nama", 0) >= 65
             or candidate.get("kemiripan_item", 0) >= 70
             or candidate.get("kemiripan_lokasi_po", 0) >= 85
+            or candidate.get("memori_konteks_cocok")
             or candidate.get("nominal_sama")
         ):
             return True
@@ -1051,6 +2011,7 @@ def _exact_amount_combinations(
                 or candidate.get("kemiripan_nama", 0) >= 65
                 or candidate.get("kemiripan_item", 0) >= 70
                 or candidate.get("kemiripan_lokasi_po", 0) >= 85
+                or candidate.get("memori_konteks_cocok")
                 or candidate.get("nominal_sama")
             )
         ):
@@ -1274,7 +2235,12 @@ def _serialize_mutasi(
         "tanggal": mutasi.tanggal.isoformat(),
         "waktu": mutasi.waktu.isoformat() if mutasi.waktu else None,
         "deskripsi": mutasi.deskripsi,
-        "penerima_bank": _extract_recipient_alias(mutasi.deskripsi or ""),
+        "penerima_bank": (
+            mutasi.penerima_bank or _extract_recipient_alias(mutasi.deskripsi or "")
+        ),
+        "bank_tujuan_key": (
+            mutasi.bank_tujuan_key or _extract_bank_key(mutasi.deskripsi or "")
+        ),
         "jenis": mutasi.jenis,
         "jumlah": float(mutasi.jumlah),
         "saldo": float(mutasi.saldo) if mutasi.saldo is not None else None,
@@ -1974,32 +2940,10 @@ def _auto_match_pairs(
     mutasis_by_key = {}
     for mutasi in unmatched:
         description_tokens = _match_tokens(mutasi.deskripsi)
-        recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
-        confirmed_aliases = [
-            alias
-            for alias in (supplier_aliases or {}).get(recipient_alias, [])
-            if alias.is_locked or alias.confirmation_count >= 2
-        ]
         matching_keys = [
             key for key in transactions_by_key
             if key[0] == Decimal(str(mutasi.jumlah))
-            and (
-                _reference_found(key[1].split(), description_tokens)
-                or any(
-                    any(
-                        (
-                            transaction.supplier_id == alias.supplier_id
-                            if transaction.supplier_id is not None
-                            else getattr(alias, "supplier", None) is not None
-                            and _po_supplier_key(
-                                transaction.supplier_nama or ""
-                            ) == _po_supplier_key(alias.supplier.nama)
-                        )
-                        for alias in confirmed_aliases
-                    )
-                    for transaction in transactions_by_key[key]
-                )
-            )
+            and _reference_found(key[1].split(), description_tokens)
         ]
         if len(matching_keys) == 1:
             mutasis_by_key.setdefault(matching_keys[0], []).append(mutasi)
@@ -2151,7 +3095,12 @@ async def import_mutasi(
     created_mutations = []
     imported_totals = {"debit": Decimal(0), "kredit": Decimal(0)}
     for mutasi, fingerprint in classified["new_rows"]:
-        saved_mutasi = models.MutasiKas(**mutasi, fingerprint=fingerprint)
+        saved_mutasi = models.MutasiKas(
+            **mutasi,
+            penerima_bank=_extract_recipient_alias(mutasi.get("deskripsi") or ""),
+            bank_tujuan_key=_extract_bank_key(mutasi.get("deskripsi") or ""),
+            fingerprint=fingerprint,
+        )
         db.add(saved_mutasi)
         created_mutations.append(saved_mutasi)
         imported_totals[mutasi.get("jenis", "debit")] += Decimal(str(mutasi["jumlah"]))
@@ -2968,6 +3917,9 @@ def list_mutasi(
             classification_rules,
             linked_invoice_items.get(mutasi.id, []),
         )
+        serialized["supplier_saran_memori"] = _supplier_memory_suggestions(
+            mutasi.deskripsi or "", supplier_aliases
+        )
         if status == "perlu_tindak_lanjut" and serialized["status_final"] != "perlu_tindak_lanjut":
             continue
         result.append(serialized)
@@ -3261,18 +4213,14 @@ def list_transfers_without_note(
     }
     results = []
     for mutasi in mutasis:
-        recipient_alias = _extract_recipient_alias(mutasi.deskripsi)
-        aliases = confirmed_aliases.get(recipient_alias, [])
+        memory_suggestions = _supplier_memory_suggestions(
+            mutasi.deskripsi or "", confirmed_aliases
+        )
         supplier_ids = {
-            alias.supplier_id
-            for alias in aliases
-            if alias.is_locked or alias.confirmation_count >= 2
+            item["supplier_id"] for item in memory_suggestions
         }
         supplier_names = {
-            alias.supplier.nama
-            for alias in aliases
-            if (alias.is_locked or alias.confirmation_count >= 2)
-            and alias.supplier is not None
+            item["supplier_nama"] for item in memory_suggestions
         }
         po_links = po_links_by_mutasi.get(mutasi.id, [])
         if not supplier_ids:
@@ -3303,10 +4251,18 @@ def list_transfers_without_note(
             "id": mutasi.id,
             "tanggal": mutasi.tanggal.isoformat(),
             "deskripsi": mutasi.deskripsi,
-            "penerima_bank": _extract_recipient_alias(mutasi.deskripsi or ""),
+            "penerima_bank": (
+                mutasi.penerima_bank
+                or _extract_recipient_alias(mutasi.deskripsi or "")
+            ),
+            "bank_tujuan_key": (
+                mutasi.bank_tujuan_key
+                or _extract_bank_key(mutasi.deskripsi or "")
+            ),
             "jumlah": float(mutasi.jumlah),
             "supplier_id": supplier_id,
             "supplier_nama": supplier_name,
+            "supplier_saran_memori": memory_suggestions,
             "po_links": po_links,
             "transaksi_estimasi": linked_estimates,
             "bulan_sudah_dilaporkan": reported_months[mutasi.tanggal.strftime("%Y-%m")],

@@ -198,6 +198,29 @@ export const rekonsiliasiKasApi = {
   createSupplierAlias: (data) => api.post("/rekonsiliasi-kas/supplier-aliases", data),
   updateSupplierAlias: (id, data) => api.put(`/rekonsiliasi-kas/supplier-aliases/${id}`, data),
   deleteSupplierAlias: (id) => api.delete(`/rekonsiliasi-kas/supplier-aliases/${id}`),
+  supplierAliasAudit: (id) => api.get(`/rekonsiliasi-kas/supplier-aliases/${id}/audit`),
+  supplierAliasHistoryPreview: () => api.get("/rekonsiliasi-kas/supplier-aliases/history-preview"),
+  activateSupplierAliasHistory: (keys) => api.post(
+    "/rekonsiliasi-kas/supplier-aliases/history-activate",
+    { keys },
+  ),
+  supplierContextHistoryPreview: () => api.get("/rekonsiliasi-kas/supplier-aliases/context-preview"),
+  activateSupplierContextHistory: (memories) => api.post(
+    "/rekonsiliasi-kas/supplier-aliases/context-activate",
+    { memories },
+  ),
+  recipientParsePreview: (params) => api.get(
+    "/rekonsiliasi-kas/supplier-aliases/recipient-preview",
+    { params },
+  ),
+  applyRecipientParse: (mutasiIds) => api.post(
+    "/rekonsiliasi-kas/supplier-aliases/recipient-apply",
+    { mutasi_ids: mutasiIds },
+  ),
+  undoRecipientParse: (auditIds) => api.post(
+    "/rekonsiliasi-kas/supplier-aliases/recipient-undo",
+    { audit_ids: auditIds },
+  ),
   classificationCategories: () => api.get("/rekonsiliasi-kas/classification-categories"),
   classificationRules: () => api.get("/rekonsiliasi-kas/classification-rules"),
   createClassificationRule: (data) => api.post("/rekonsiliasi-kas/classification-rules", data),

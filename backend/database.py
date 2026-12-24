@@ -218,6 +218,57 @@ def rollback_mutasi_kas_supplier_alias(connection):
         connection.execute(text("DROP TABLE mutasi_kas_supplier_alias"))
 
 
+def migrate_mutasi_kas_supplier_memory(connection):
+    """Extend recipient aliases with bank context and reviewable memory metadata."""
+    if "mutasi_kas" in inspect(connection).get_table_names():
+        mutation_columns = {
+            column["name"]
+            for column in inspect(connection).get_columns("mutasi_kas")
+        }
+        for column_name, definition in {
+            "penerima_bank": "VARCHAR(200) NULL",
+            "bank_tujuan_key": "VARCHAR(80) NULL",
+        }.items():
+            if column_name not in mutation_columns:
+                connection.execute(text(
+                    f"ALTER TABLE mutasi_kas ADD COLUMN {column_name} {definition}"
+                ))
+        mutation_indexes = {
+            index["name"] for index in inspect(connection).get_indexes("mutasi_kas")
+        }
+        if "ix_mutasi_kas_bank_tujuan_key" not in mutation_indexes:
+            connection.execute(text(
+                "CREATE INDEX ix_mutasi_kas_bank_tujuan_key "
+                "ON mutasi_kas (bank_tujuan_key)"
+            ))
+
+    table_name = "mutasi_kas_supplier_alias"
+    if table_name not in inspect(connection).get_table_names():
+        return
+    columns = {
+        column["name"] for column in inspect(connection).get_columns(table_name)
+    }
+    additions = {
+        "bank_key": "VARCHAR(80) NOT NULL DEFAULT ''",
+        "memory_kind": "VARCHAR(20) NOT NULL DEFAULT 'recipient'",
+        "meaning": "VARCHAR(120) NULL",
+        "is_active": "BOOLEAN NOT NULL DEFAULT 1",
+        "updated_by": "INTEGER NULL",
+    }
+    for column_name, definition in additions.items():
+        if column_name not in columns:
+            connection.execute(text(
+                f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
+            ))
+    indexes = {index["name"] for index in inspect(connection).get_indexes(table_name)}
+    for column_name in ("bank_key", "memory_kind"):
+        index_name = f"ix_mutasi_kas_supplier_alias_{column_name}"
+        if index_name not in indexes:
+            connection.execute(text(
+                f"CREATE INDEX {index_name} ON {table_name} ({column_name})"
+            ))
+
+
 def migrate_mutasi_kas_classification(connection):
     """Persist user-confirmed non-purchase classifications."""
     if "mutasi_kas" not in inspect(connection).get_table_names():
@@ -660,6 +711,7 @@ def init_db():
                 migrate_mutasi_kas_rekening_key(conn)
                 migrate_mutasi_kas_link_allocations(conn)
                 migrate_mutasi_kas_classification(conn)
+                migrate_mutasi_kas_supplier_memory(conn)
                 migrate_invoice_po_item_order(conn)
                 migrate_user_roles(conn)
                 migrate_po_supplier_purchase_columns(conn)

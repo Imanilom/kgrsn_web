@@ -884,6 +884,8 @@ class MutasiKas(Base):
     waktu                   = Column(DateTime, nullable=True)
     deskripsi               = Column(Text, nullable=False)
     jenis                   = Column(String(10), nullable=False, default="debit", server_default="debit")
+    penerima_bank           = Column(String(200), nullable=True)
+    bank_tujuan_key         = Column(String(80), nullable=True)
     jumlah                  = Column(Numeric(15, 2), nullable=False)
     saldo                   = Column(Numeric(15, 2), nullable=True)
     rekening_key            = Column(String(100), nullable=True, index=True)
@@ -960,14 +962,22 @@ class MutasiKasSupplierAlias(Base):
     alias = Column(String(200), nullable=False)
     alias_normalized = Column(String(200), nullable=False, index=True)
     supplier_id = Column(Integer, ForeignKey("supplier.id", ondelete="CASCADE"), nullable=False)
+    bank_key = Column(String(80), nullable=False, default="", server_default="", index=True)
+    memory_kind = Column(String(20), nullable=False, default="recipient", server_default="recipient", index=True)
+    meaning = Column(String(120), nullable=True)
     source = Column(String(20), nullable=False, default="learned", server_default="learned")
     confirmation_count = Column(Integer, nullable=False, default=0, server_default="0")
     is_locked = Column(Boolean, nullable=False, default=False, server_default="0")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_by = Column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     supplier = relationship("Supplier")
-    created_by_user = relationship("User")
+    created_by_user = relationship("User", foreign_keys=[created_by])
+    updated_by_user = relationship("User", foreign_keys=[updated_by])
 
 
 class MutasiKasClassificationRule(Base):

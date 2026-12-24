@@ -17,6 +17,7 @@ from database import (
     migrate_mutasi_kas_link_allocations,
     migrate_mutasi_kas_classification,
     migrate_mutasi_kas_rekening_key,
+    migrate_mutasi_kas_supplier_memory,
     rollback_mutasi_kas_duplicate_tracking,
     rollback_mutasi_kas_link_allocations,
     rollback_mutasi_kas_classification,
@@ -26,11 +27,18 @@ from routers.rekonsiliasi_kas import (
     _auto_match_pairs,
     _classify_import_rows,
     _exact_amount_combinations,
+    _extract_bank_key,
     _extract_recipient_alias,
     _fingerprint,
     _find_certain_matches,
     _import_preview_token,
     _normalize_supplier_alias,
+    activate_supplier_alias_history,
+    activate_supplier_context_history,
+    apply_recipient_reparse,
+    preview_recipient_reparse,
+    preview_supplier_alias_history,
+    preview_supplier_context_history,
     _transaction_balance_map,
     _update_existing_mutasi_description,
     apply_legacy_allocation_suggestions,
@@ -54,6 +62,7 @@ from routers.rekonsiliasi_kas import (
     list_unmatched_transactions,
     undo_legacy_allocation_backfill,
     undo_certain_matches,
+    undo_recipient_reparse,
 )
 from services.rekonsiliasi_engine import suggest_reconciliation
 from reconcile_mutasi_duplicates import find_duplicate_groups
@@ -287,6 +296,40 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             })
         engine.dispose()
 
+    def test_supplier_memory_migration_is_idempotent_for_existing_tables(self):
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE mutasi_kas (id INTEGER PRIMARY KEY)"
+            ))
+            connection.execute(text(
+                "CREATE TABLE mutasi_kas_supplier_alias ("
+                "id INTEGER PRIMARY KEY, alias VARCHAR(200) NOT NULL, "
+                "alias_normalized VARCHAR(200) NOT NULL, supplier_id INTEGER NOT NULL, "
+                "source VARCHAR(20) NOT NULL, confirmation_count INTEGER NOT NULL, "
+                "is_locked BOOLEAN NOT NULL, created_by INTEGER NULL, "
+                "created_at DATETIME NULL, updated_at DATETIME NULL, "
+                "CONSTRAINT uq_mutasi_kas_supplier_alias "
+                "UNIQUE(alias_normalized, supplier_id))"
+            ))
+            migrate_mutasi_kas_supplier_memory(connection)
+            migrate_mutasi_kas_supplier_memory(connection)
+            mutation_columns = {
+                column["name"] for column in inspect(connection).get_columns("mutasi_kas")
+            }
+            alias_columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("mutasi_kas_supplier_alias")
+            }
+            self.assertTrue({"penerima_bank", "bank_tujuan_key"}.issubset(mutation_columns))
+            self.assertTrue({
+                "bank_key", "memory_kind", "meaning", "is_active", "updated_by",
+            }.issubset(alias_columns))
+            self.assertIn("ix_mutasi_kas_bank_tujuan_key", {
+                index["name"] for index in inspect(connection).get_indexes("mutasi_kas")
+            })
+        engine.dispose()
+
     def test_audit_and_classification_rule_tables_can_be_rolled_back(self):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)
@@ -319,7 +362,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(groups[0]["keep"].id, matched.id)
         self.assertEqual([row.id for row in groups[0]["rows"]], [matched.id, duplicate.id])
 
-    def test_confirmed_recipient_alias_can_enable_only_unambiguous_exact_auto_match(self):
+    def test_confirmed_recipient_alias_is_only_a_suggestion_not_an_auto_match(self):
         supplier = models.Supplier(kode="S-ALIAS", nama="Sri Hastuti (Alsaki)")
         self.db.add(supplier)
         self.db.flush()
@@ -354,7 +397,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
                 [transaction],
                 {"SRI HASTUTI": [alias_confirmed]},
             ),
-            [(mutasi, transaction)],
+            [],
         )
 
     def test_fingerprint_uses_statement_identity_not_description(self):
@@ -1305,6 +1348,238 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertTrue(candidate["penerima_cocok"])
         self.assertTrue(candidate["alias_terkonfirmasi"])
         self.assertEqual(candidate["alias_penerima"], "TOKO AIR UTAMA")
+
+    def test_recipient_parser_removes_transfer_and_account_references(self):
+        self.assertEqual(
+            _extract_recipient_alias(
+                "TR TO REMITT OCTOmobile TO SRI YATUN TRF000068410 BNINIDJA"
+            ),
+            "SRI YATUN",
+        )
+        self.assertEqual(
+            _extract_recipient_alias(
+                "TR TO REMITT OCTOmobile TO SRI YATUN 001454821237"
+            ),
+            "SRI YATUN",
+        )
+        self.assertEqual(
+            _extract_recipient_alias("SRI YATUN TRF000068410"),
+            "SRI YATUN",
+        )
+        self.assertEqual(
+            _extract_bank_key(
+                "TR TO REMITT OCTOmobile TO SRI YATUN BNINIDJA"
+            ),
+            "BNINIDJA",
+        )
+
+    def test_memory_suggests_h_zaenal_for_sri_yatun_transfer_without_matching(self):
+        supplier = models.Supplier(kode="SUP-SRI-YATUN", nama="H.Zaenal")
+        self.db.add(supplier)
+        self.db.flush()
+        transaction = self._transaction(
+            "BLJ/2026/11/1229", supplier.nama, 1229000, date(2026, 11, 8)
+        )
+        transaction.supplier_id = supplier.id
+        mutation = self._mutasi(1229000)
+        mutation.deskripsi = (
+            "TR TO REMITT OCTOmobile TO SRI YATUN "
+            "TRF000068410 BNINIDJA BANGODUA"
+        )
+        self.db.add(models.MutasiKasSupplierAlias(
+            alias="SRI YATUN",
+            alias_normalized=_normalize_supplier_alias("SRI YATUN"),
+            supplier_id=supplier.id,
+            bank_key="BNINIDJA",
+            memory_kind="recipient",
+            source="history",
+            confirmation_count=12,
+            is_locked=False,
+            is_active=True,
+        ))
+        self.db.commit()
+
+        listed = list_mutasi(
+            date(2026, 11, 1),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        listed_mutation = next(item for item in listed if item["id"] == mutation.id)
+        self.assertEqual(listed_mutation["penerima_bank"], "SRI YATUN")
+        self.assertEqual(
+            listed_mutation["supplier_saran_memori"][0]["supplier_nama"],
+            "H.Zaenal",
+        )
+        self.assertEqual(
+            listed_mutation["supplier_saran_memori"][0]["confirmation_count"],
+            12,
+        )
+        self.assertTrue(
+            any(candidate["id"] == transaction.id for candidate in listed_mutation["kandidat"])
+        )
+        self.assertIsNone(listed_mutation["transaksi_belanja"])
+
+    def test_supplier_memory_alone_never_triggers_automatic_matching(self):
+        transaction = self._transaction(
+            "BLJ-MEMORY-ONLY", "H.Zaenal", 1229000, date(2026, 11, 8)
+        )
+        mutation = self._mutasi(1229000)
+        mutation.deskripsi = "TR TO REMITT TO SRI YATUN TRF000068410"
+        alias = models.MutasiKasSupplierAlias(
+            alias="SRI YATUN",
+            alias_normalized=_normalize_supplier_alias("SRI YATUN"),
+            supplier_id=1,
+            memory_kind="recipient",
+            confirmation_count=12,
+            is_locked=True,
+        )
+
+        self.assertEqual(
+            _auto_match_pairs(
+                [mutation],
+                [transaction],
+                supplier_aliases={"SRI YATUN": [alias]},
+            ),
+            [],
+        )
+
+    def test_history_memory_preview_requires_explicit_activation(self):
+        supplier = models.Supplier(kode="SUP-HISTORY-MEM", nama="H.Zaenal")
+        self.db.add(supplier)
+        self.db.flush()
+        transaction = self._transaction(
+            "BLJ-HISTORY-MEM", supplier.nama, 1229000, date(2026, 11, 8)
+        )
+        transaction.supplier_id = supplier.id
+        mutation = self._mutasi(1229000)
+        mutation.deskripsi = (
+            "TR TO REMITT TO SRI YATUN TRF000068410 BNINIDJA"
+        )
+        self.db.add(models.MutasiKasTransaksi(
+            mutasi_kas_id=mutation.id,
+            transaksi_belanja_id=transaction.id,
+            jumlah_dialokasikan=Decimal("1229000"),
+        ))
+        self.db.commit()
+
+        preview = preview_supplier_alias_history(
+            self.db, SimpleNamespace(id=1)
+        )
+        proposal = next(item for item in preview["items"] if item["alias"] == "SRI YATUN")
+        self.assertEqual(proposal["confirmation_count"], 1)
+        self.assertEqual(self.db.query(models.MutasiKasSupplierAlias).count(), 0)
+
+        activated = activate_supplier_alias_history(
+            {"keys": [proposal["key"]]},
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.assertEqual(activated["activated"], 1)
+        memory = self.db.query(models.MutasiKasSupplierAlias).one()
+        self.assertTrue(memory.is_active)
+        self.assertEqual(memory.bank_key, "BNINIDJA")
+        self.assertEqual(memory.created_by, 1)
+
+    def test_context_memory_terms_are_reviewed_then_used_as_supplier_suggestions(self):
+        supplier = models.Supplier(kode="SUP-CONTEXT-MEM", nama="H.Zaenal")
+        dapur = models.Dapur(kode="DAP-BANGODUA-MEM", nama="Dapur Bangodua")
+        item = models.MasterItem(
+            kode_item="ITEM-BUMBU-MEM", nama_item="Bumbu", satuan="kg"
+        )
+        self.db.add_all([supplier, dapur, item])
+        self.db.flush()
+        transaction = self._transaction(
+            "BLJ-CONTEXT-MEM", supplier.nama, 1229000, date(2026, 11, 8)
+        )
+        transaction.supplier_id = supplier.id
+        mutation = self._mutasi(1229000)
+        mutation.deskripsi = (
+            "TR TO REMITT TO SRI YATUN TRF000068410 "
+            "OPSGASTORCHBANGODUA29 BUMBU BNINIDJA"
+        )
+        self.db.add(models.MutasiKasTransaksi(
+            mutasi_kas_id=mutation.id,
+            transaksi_belanja_id=transaction.id,
+            jumlah_dialokasikan=Decimal("1229000"),
+        ))
+        self.db.commit()
+
+        preview = preview_supplier_context_history(
+            self.db, SimpleNamespace(id=1)
+        )
+        location = next(item for item in preview["items"] if item["alias"] == "BANGODUA")
+        self.assertEqual(location["suggested_kind"], "location")
+        item_memory = next(item for item in preview["items"] if item["alias"] == "BUMBU")
+        self.assertEqual(item_memory["suggested_kind"], "item")
+        po_day = next(item for item in preview["items"] if item["alias"] == "29")
+        self.assertEqual(po_day["suggested_kind"], "po_day")
+        activated = activate_supplier_context_history(
+            {
+                "memories": [{
+                    "key": location["key"],
+                    "memory_kind": "location",
+                    "meaning": "Lokasi Bangodua",
+                }],
+            },
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.assertEqual(activated["activated"], 1)
+        listed = list_mutasi(
+            date(2026, 11, 1),
+            date(2026, 11, 14),
+            None,
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        result = next(item for item in listed if item["id"] == mutation.id)
+        suggestion = next(
+            item for item in result["supplier_saran_memori"]
+            if item["supplier_id"] == supplier.id
+        )
+        self.assertEqual(suggestion["supplier_nama"], "H.Zaenal")
+        self.assertEqual(suggestion["konteks"][0]["arti"], "Lokasi Bangodua")
+
+    def test_old_recipient_reparse_preview_apply_and_undo_are_audited(self):
+        mutation = self._mutasi(1229000)
+        mutation.deskripsi = (
+            "TR TO REMITT OCTOmobile TO SRI YATUN "
+            "TRF000068410 BNINIDJA"
+        )
+        self.db.commit()
+        user = SimpleNamespace(id=1)
+
+        preview = preview_recipient_reparse(
+            date(2026, 11, 1), date(2026, 11, 14), self.db, user
+        )
+        preview_row = next(item for item in preview["items"] if item["mutasi_id"] == mutation.id)
+        self.assertEqual(preview_row["penerima_baru"], "SRI YATUN")
+        self.assertTrue(preview_row["berubah"])
+
+        result = apply_recipient_reparse(
+            {"mutasi_ids": [mutation.id]}, self.db, user
+        )
+        self.assertEqual(mutation.penerima_bank, "SRI YATUN")
+        self.assertEqual(mutation.bank_tujuan_key, "BNINIDJA")
+        self.assertEqual(
+            self.db.query(models.MutasiKasAuditLog).filter_by(
+                action="refresh_recipient_parse"
+            ).count(),
+            1,
+        )
+        undo_recipient_reparse(
+            {"audit_ids": result["audit_ids"]}, self.db, user
+        )
+        self.assertIsNone(mutation.penerima_bank)
+        self.assertIsNone(mutation.bank_tujuan_key)
+        self.assertEqual(
+            self.db.query(models.MutasiKasAuditLog).filter_by(
+                action="undo_recipient_parse"
+            ).count(),
+            1,
+        )
 
     def test_certain_match_respects_tolerance_and_can_be_undone(self):
         transaction = self._transaction(
