@@ -207,6 +207,15 @@ export const rekonsiliasiKasApi = {
   clearClassification: (mutasiId) => api.delete(`/rekonsiliasi-kas/${mutasiId}/classify`),
   classifyBulk: (data) => api.post("/rekonsiliasi-kas/classify-bulk", data),
   audit: (params) => api.get("/rekonsiliasi-kas/audit", { params }),
+  certainMatchesPreview: (params) => api.get("/rekonsiliasi-kas/certain-matches/preview", { params }),
+  certainMatchesConfirm: (data) => api.post("/rekonsiliasi-kas/certain-matches/confirm", data),
+  certainMatchesUndo: (data) => api.post("/rekonsiliasi-kas/certain-matches/undo", data),
+  importPreview: (formData) => api.post("/rekonsiliasi-kas/import/preview", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+  }),
+  allocationBackfillPreview: () => api.get("/rekonsiliasi-kas/allocation-backfill/preview"),
+  allocationBackfillApply: (data) => api.post("/rekonsiliasi-kas/allocation-backfill/apply", data),
+  allocationBackfillUndo: (auditId) => api.post(`/rekonsiliasi-kas/allocation-backfill/${auditId}/undo`),
   autoMatch: () => api.post("/rekonsiliasi-kas/auto-match"),
   candidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/candidates`, { params: { q } }),
   suggestion: (mutasiId) => api.get(`/rekonsiliasi-kas/${mutasiId}/suggestion`),
@@ -216,8 +225,14 @@ export const rekonsiliasiKasApi = {
   ),
   poCandidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/po-candidates`, { params: { q } }),
   invoiceCandidates: (mutasiId, q) => api.get(`/rekonsiliasi-kas/${mutasiId}/invoice-candidates`, { params: { q } }),
-  matchPO: (mutasiId, pos) => api.post(`/rekonsiliasi-kas/${mutasiId}/match-po`, { pos }),
-  matchInvoice: (mutasiId, invoices) => api.post(`/rekonsiliasi-kas/${mutasiId}/match-invoice`, { invoices }),
+  matchPO: (mutasiId, pos, simpanAliasPenerima = false) => api.post(
+    `/rekonsiliasi-kas/${mutasiId}/match-po`,
+    { pos, simpan_alias_penerima: simpanAliasPenerima },
+  ),
+  matchInvoice: (mutasiId, invoices, simpanAliasPenerima = false) => api.post(
+    `/rekonsiliasi-kas/${mutasiId}/match-invoice`,
+    { invoices, simpan_alias_penerima: simpanAliasPenerima },
+  ),
   import: (formData) => api.post("/rekonsiliasi-kas/import", formData, {
     headers: { "Content-Type": "multipart/form-data" },
   }),

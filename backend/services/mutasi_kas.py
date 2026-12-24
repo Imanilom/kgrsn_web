@@ -128,7 +128,10 @@ def _merge_split_rows(
     transactions: list[dict],
 ) -> tuple[list[dict], int, list[str]]:
     grouped = {}
-    for transaction in transactions:
+    for index, transaction in enumerate(transactions):
+        if transaction.get("saldo") is None:
+            grouped[("without_balance", index)] = [transaction]
+            continue
         key = (
             transaction["tanggal"],
             transaction.get("jenis", "debit"),
@@ -268,6 +271,7 @@ def _balance_warnings(transactions: list[dict]) -> list[str]:
 def _build_parse_report(
     transactions: list[dict],
     statement_totals: dict[str, Decimal] | None = None,
+    unreadable_rows: list[str] | None = None,
 ) -> dict:
     merged, merged_count, merge_warnings = _merge_split_rows(transactions)
     totals = {
@@ -294,6 +298,8 @@ def _build_parse_report(
         "total_debit": totals["debit"],
         "total_kredit": totals["kredit"],
         "peringatan_integritas": warnings,
+        "baris_gagal": len(unreadable_rows or []),
+        "baris_gagal_detail": unreadable_rows or [],
     }
 
 
@@ -312,6 +318,7 @@ def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
     workbook = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True)
     transactions = []
     statement_totals = {}
+    unreadable_rows = []
 
     try:
         for worksheet in workbook.worksheets:
@@ -320,7 +327,7 @@ def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
             header = {}
             last_transaction = None
 
-            for row in worksheet.iter_rows(values_only=True):
+            for row_number, row in enumerate(worksheet.iter_rows(values_only=True), start=1):
                 if not any(value is not None for value in row):
                     continue
 
@@ -356,6 +363,12 @@ def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
                 row_date = next(
                     (parsed for value in row if (parsed := _parse_date(value)) is not None),
                     None,
+                )
+                invalid_date_value = any(
+                    isinstance(value, str)
+                    and DATE_PATTERN.search(value)
+                    and _parse_date(value) is None
+                    for value in row
                 )
                 row_time = next(
                     (parsed for value in row if (parsed := _parse_time(value)) is not None),
@@ -407,7 +420,15 @@ def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
                 row_description = " ".join(description_parts)
 
                 if amount is not None and jenis:
+                    if invalid_date_value:
+                        unreadable_rows.append(
+                            f"{worksheet.title} baris {row_number}: tanggal transaksi tidak valid."
+                        )
+                        continue
                     if current_date is None:
+                        unreadable_rows.append(
+                            f"{worksheet.title} baris {row_number}: transaksi tanpa tanggal."
+                        )
                         continue
 
                     balance = None
@@ -456,7 +477,7 @@ def parse_mutasi_xlsx(content: bytes, *, include_report: bool = False):
 
     if not transactions:
         raise ValueError("Tidak ditemukan transaksi debit pada file Excel.")
-    report = _build_parse_report(transactions, statement_totals)
+    report = _build_parse_report(transactions, statement_totals, unreadable_rows)
     return report if include_report else report["mutasi"]
 
 
@@ -481,6 +502,7 @@ def parse_mutasi_pdf(content: bytes, *, include_report: bool = False):
     current_date = None
     last_transaction = None
     pending_transaction = None
+    unreadable_rows = []
 
     try:
         with pdfplumber.open(BytesIO(content)) as document:
@@ -523,6 +545,13 @@ def parse_mutasi_pdf(content: bytes, *, include_report: bool = False):
                     )
                     if date_match:
                         current_date = _parse_date(date_match.group(1))
+                        if current_date is None:
+                            unreadable_rows.append(
+                                f"PDF halaman {page_number}: tanggal transaksi tidak valid."
+                            )
+                            pending_transaction = None
+                            last_transaction = None
+                            continue
                         money_matches = list(MONEY_PATTERN.finditer(line))
                         if not money_matches:
                             pending_transaction = {
@@ -659,7 +688,11 @@ def parse_mutasi_pdf(content: bytes, *, include_report: bool = False):
             "PDF tidak memiliki teks yang bisa dibaca. PDF hasil scan/gambar belum didukung; "
             "gunakan PDF hasil unduh bank atau unggah file XLSX."
         )
+    if pending_transaction:
+        unreadable_rows.append(
+            f"PDF halaman {pending_transaction['page_number']}: baris transaksi tidak lengkap."
+        )
     if not transactions:
         raise ValueError("Tidak ditemukan transaksi debit pada file PDF.")
-    report = _build_parse_report(transactions, statement_totals)
+    report = _build_parse_report(transactions, statement_totals, unreadable_rows)
     return report if include_report else report["mutasi"]

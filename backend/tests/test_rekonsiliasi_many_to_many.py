@@ -16,6 +16,7 @@ from database import (
     migrate_mutasi_kas_links,
     migrate_mutasi_kas_link_allocations,
     migrate_mutasi_kas_classification,
+    migrate_mutasi_kas_rekening_key,
     rollback_mutasi_kas_duplicate_tracking,
     rollback_mutasi_kas_link_allocations,
     rollback_mutasi_kas_classification,
@@ -23,26 +24,36 @@ from database import (
 )
 from routers.rekonsiliasi_kas import (
     _auto_match_pairs,
+    _classify_import_rows,
     _exact_amount_combinations,
     _extract_recipient_alias,
     _fingerprint,
+    _find_certain_matches,
+    _import_preview_token,
     _normalize_supplier_alias,
     _transaction_balance_map,
     _update_existing_mutasi_description,
+    apply_legacy_allocation_suggestions,
     cari_kandidat_invoice,
     cari_kandidat_po,
     cari_kandidat_transaksi,
     classify_non_purchase,
+    confirm_certain_matches,
     cocokkan_mutasi,
     cocokkan_mutasi_po,
     create_classification_rule,
     import_mutasi,
+    preview_import_mutasi,
+    preview_legacy_allocations,
     get_reconciliation_suggestion,
     match_mutation_invoice_items,
     lepas_cocokkan_mutasi,
+    list_transfers_without_note,
     list_reconciliation_audit,
     list_mutasi,
     list_unmatched_transactions,
+    undo_legacy_allocation_backfill,
+    undo_certain_matches,
 )
 from services.rekonsiliasi_engine import suggest_reconciliation
 from reconcile_mutasi_duplicates import find_duplicate_groups
@@ -357,16 +368,37 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         }
         expanded = {**first, "deskripsi": "TR TO REMITT OCTOmobile TO RISKA LIYA"}
         different_time = {**first, "waktu": datetime(2026, 11, 1, 10, 0, 1)}
+        different_account = {**first, "rekening_key": "BANK-OTHER"}
 
         self.assertEqual(_fingerprint(first), _fingerprint(expanded))
-        self.assertNotEqual(_fingerprint(first), _fingerprint(different_time))
+        self.assertEqual(_fingerprint(first), _fingerprint(different_time))
+        self.assertNotEqual(_fingerprint(first), _fingerprint(different_account))
 
     def test_import_report_and_reimport_deduplicate_by_identity(self):
+        content = _workbook_bytes()
+
+        async def preview_statement():
+            return await preview_import_mutasi(
+                UploadFile(filename="statement.xlsx", file=BytesIO(content)),
+                "BANK-TEST",
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+        preview = asyncio.run(preview_statement())
+        self.assertEqual(preview["baru"], 4)
+        self.assertEqual(preview["duplikat"], 0)
+        self.assertEqual(preview["gagal_dibaca"], 0)
+        self.assertTrue(preview["dapat_diimpor"])
+        self.assertEqual(self.db.query(models.MutasiKas).count(), 0)
+
         async def import_statement():
             return await import_mutasi(
-                UploadFile(filename="statement.xlsx", file=BytesIO(_workbook_bytes())),
+                UploadFile(filename="statement.xlsx", file=BytesIO(content)),
+                "BANK-TEST",
+                preview["token"],
                 self.db,
-                object(),
+                SimpleNamespace(id=1),
             )
 
         first = asyncio.run(import_statement())
@@ -379,6 +411,184 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(second["diimpor"], 0)
         self.assertEqual(second["duplikat_dilewati"], 4)
         self.assertEqual(self.db.query(models.MutasiKas).count(), 4)
+        self.assertEqual(self.db.query(models.MutasiKasAuditLog).count(), 4)
+        self.assertEqual(_import_preview_token(content, "BANK-TEST"), preview["token"])
+
+    def test_import_preview_token_rejects_changed_file_or_account(self):
+        content = _workbook_bytes()
+        token = _import_preview_token(content, "BANK-TEST")
+
+        with self.assertRaises(HTTPException):
+            from routers.rekonsiliasi_kas import _verify_import_preview_token
+            _verify_import_preview_token(token, content + b"changed", "BANK-TEST")
+        with self.assertRaises(HTTPException):
+            _verify_import_preview_token(token, content, "BANK-OTHER")
+
+    def test_import_preview_withholds_rows_without_ending_balance_identity(self):
+        classified = _classify_import_rows(
+            self.db,
+            [{
+                "tanggal": date(2026, 11, 1),
+                "jenis": "debit",
+                "jumlah": Decimal("100"),
+                "saldo": None,
+                "deskripsi": "Transfer tanpa saldo akhir",
+            }],
+            "BANK-TEST",
+        )
+
+        self.assertEqual(classified["baru"], 0)
+        self.assertEqual(classified["identitas_tidak_lengkap"], 1)
+        self.assertEqual(classified["baris"][0]["status"], "identitas_tidak_lengkap")
+
+    def test_rekening_key_migration_adds_indexed_nullable_column(self):
+        engine = create_engine("sqlite:///:memory:")
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "CREATE TABLE mutasi_kas (id INTEGER PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL)"
+                ))
+                migrate_mutasi_kas_rekening_key(connection)
+                columns = {
+                    column["name"]: column
+                    for column in inspect(connection).get_columns("mutasi_kas")
+                }
+                indexes = {
+                    index["name"] for index in inspect(connection).get_indexes("mutasi_kas")
+                }
+                self.assertIn("rekening_key", columns)
+                self.assertTrue(columns["rekening_key"]["nullable"])
+                self.assertIn("ix_mutasi_kas_rekening_key", indexes)
+        finally:
+            engine.dispose()
+
+    def test_legacy_allocation_backfill_requires_preview_and_can_be_undone(self):
+        first = self._transaction("BLJ/2026/12/5001", "Supplier A", 400)
+        second = self._transaction("BLJ/2026/12/5002", "Supplier A", 600)
+        first.status = models.BelanjaStatus.lunas
+        second.status = models.BelanjaStatus.lunas
+        mutasi = self._mutasi(1000)
+        self.db.add_all([
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=mutasi.id,
+                transaksi_belanja_id=first.id,
+                jumlah_dialokasikan=None,
+            ),
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=mutasi.id,
+                transaksi_belanja_id=second.id,
+                jumlah_dialokasikan=None,
+            ),
+        ])
+        self.db.commit()
+
+        preview = preview_legacy_allocations(self.db, SimpleNamespace(id=1))
+        self.assertEqual(preview["suggested_count"], 2)
+        self.assertEqual(
+            {item["jumlah_dialokasikan"] for item in preview["items"]},
+            {400.0, 600.0},
+        )
+        self.assertIsNone(
+            self.db.query(models.MutasiKasTransaksi)
+            .filter_by(mutasi_kas_id=mutasi.id)
+            .first().jumlah_dialokasikan
+        )
+
+        result = apply_legacy_allocation_suggestions(
+            {
+                "items": [
+                    {
+                        "mutasi_kas_id": item["mutasi_kas_id"],
+                        "transaksi_belanja_id": item["transaksi_belanja_id"],
+                        "jumlah_dialokasikan": item["jumlah_dialokasikan"],
+                    }
+                    for item in preview["items"]
+                ]
+            },
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.assertEqual(result["updated"], 2)
+        audit_id = result["audit_ids"][0]
+        self.assertEqual(
+            self.db.query(models.MutasiKasTransaksi)
+            .filter_by(mutasi_kas_id=mutasi.id)
+            .count(),
+            2,
+        )
+        undo_legacy_allocation_backfill(audit_id, self.db, SimpleNamespace(id=1))
+        self.assertIsNone(
+            self.db.query(models.MutasiKasTransaksi)
+            .filter_by(mutasi_kas_id=mutasi.id, transaksi_belanja_id=first.id)
+            .one().jumlah_dialokasikan
+        )
+        self.assertEqual(
+            self.db.query(models.MutasiKasAuditLog)
+            .filter_by(action="undo_allocation_backfill")
+            .count(),
+            1,
+        )
+
+    def test_legacy_allocation_preview_does_not_guess_repeated_transaction_links(self):
+        transaction = self._transaction("BLJ/2026/12/5003", "Supplier A", 100)
+        transaction.status = models.BelanjaStatus.lunas
+        first_mutasi = self._mutasi(100)
+        second_mutasi = self._mutasi(100)
+        self.db.add_all([
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=first_mutasi.id,
+                transaksi_belanja_id=transaction.id,
+                jumlah_dialokasikan=None,
+            ),
+            models.MutasiKasTransaksi(
+                mutasi_kas_id=second_mutasi.id,
+                transaksi_belanja_id=transaction.id,
+                jumlah_dialokasikan=None,
+            ),
+        ])
+        self.db.commit()
+
+        preview = preview_legacy_allocations(self.db, SimpleNamespace(id=1))
+        self.assertEqual(preview["suggested_count"], 0)
+        self.assertEqual(
+            {item["status"] for item in preview["items"]},
+            {"perlu_tinjauan"},
+        )
+
+    def test_pending_note_transfers_accept_the_reconciliation_date_range(self):
+        response = list_transfers_without_note(
+            None,
+            date(2026, 11, 1),
+            date(2026, 11, 7),
+            self.db,
+            SimpleNamespace(id=1),
+        )
+
+        self.assertEqual(response["periode"], "2026-11-01..2026-11-07")
+        self.assertEqual(response["items"], [])
+        with self.assertRaises(HTTPException):
+            list_transfers_without_note(
+                None,
+                date(2026, 11, 7),
+                date(2026, 11, 1),
+                self.db,
+                SimpleNamespace(id=1),
+            )
+
+    def test_manual_match_rejects_allocation_above_blj_total(self):
+        transaction = self._transaction("BLJ/2026/12/5004", "Supplier A", 100)
+        mutasi = self._mutasi(120)
+
+        with self.assertRaises(HTTPException) as error:
+            self._match(mutasi, [transaction.id], {transaction.id: 101})
+
+        self.assertIn("melebihi sisa belum dibayar", error.exception.detail)
+        self.assertEqual(
+            self.db.query(models.MutasiKasTransaksi)
+            .filter_by(transaksi_belanja_id=transaction.id)
+            .count(),
+            0,
+        )
 
     def _match(self, mutasi, transaction_ids, allocations=None, note=""):
         payload = {"transaksi_belanja_ids": transaction_ids}
@@ -1096,6 +1306,109 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertTrue(candidate["alias_terkonfirmasi"])
         self.assertEqual(candidate["alias_penerima"], "TOKO AIR UTAMA")
 
+    def test_certain_match_respects_tolerance_and_can_be_undone(self):
+        transaction = self._transaction(
+            "BLJ-CERTAIN", "SRI YATUN", 2284000, date(2026, 11, 8)
+        )
+        mutasi = self._mutasi(2284009)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO SRI YATUN TRF123456"
+        self.db.commit()
+
+        self.assertEqual(
+            _find_certain_matches(
+                self.db, date(2026, 11, 1), date(2026, 11, 14), Decimal(8)
+            ),
+            [],
+        )
+        preview = _find_certain_matches(
+            self.db, date(2026, 11, 1), date(2026, 11, 14), Decimal(10)
+        )
+        self.assertEqual(len(preview), 1)
+        self.assertEqual(preview[0]["transaksi_id"], transaction.id)
+        self.assertEqual(preview[0]["selisih"], 9)
+
+        result = confirm_certain_matches(
+            {
+                "tanggal_mulai": "2026-11-01",
+                "tanggal_selesai": "2026-11-14",
+                "toleransi_rupiah": 10,
+                "mutasi_ids": [mutasi.id],
+            },
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        link = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction.id,
+        ).one()
+        self.assertEqual(Decimal(str(link.jumlah_dialokasikan)), Decimal("2284000.00"))
+
+        undo_certain_matches(
+            {"audit_ids": result["audit_ids"]},
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        self.assertIsNone(self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction.id,
+        ).first())
+        self.assertEqual(
+            self.db.query(models.MutasiKasAuditLog).filter_by(
+                action="undo_confirm_certain"
+            ).count(),
+            1,
+        )
+
+    def test_certain_match_skips_multiple_candidates_for_same_recipient(self):
+        self._transaction("BLJ-CERTAIN-A", "SRI YATUN", 1000)
+        self._transaction("BLJ-CERTAIN-B", "SRI YATUN", 1000)
+        mutasi = self._mutasi(1000)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO SRI YATUN TRF123456"
+        self.db.commit()
+
+        self.assertEqual(
+            _find_certain_matches(
+                self.db, date(2026, 11, 1), date(2026, 11, 14), Decimal(0)
+            ),
+            [],
+        )
+
+    def test_certain_match_undo_rejects_changed_allocation(self):
+        transaction = self._transaction(
+            "BLJ-CERTAIN-UNDO", "SRI YATUN", 1000, date(2026, 11, 8)
+        )
+        mutasi = self._mutasi(1000)
+        mutasi.deskripsi = "TR TO REMITT OCTOmobile TO SRI YATUN TRF123456"
+        self.db.commit()
+        confirmed = confirm_certain_matches(
+            {
+                "tanggal_mulai": "2026-11-01",
+                "tanggal_selesai": "2026-11-14",
+                "toleransi_rupiah": 0,
+                "mutasi_ids": [mutasi.id],
+            },
+            self.db,
+            SimpleNamespace(id=1),
+        )
+        link = self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction.id,
+        ).one()
+        link.jumlah_dialokasikan = Decimal("999.00")
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as error:
+            undo_certain_matches(
+                {"audit_ids": confirmed["audit_ids"]},
+                self.db,
+                SimpleNamespace(id=1),
+            )
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertIsNotNone(self.db.query(models.MutasiKasTransaksi).filter_by(
+            mutasi_kas_id=mutasi.id,
+            transaksi_belanja_id=transaction.id,
+        ).first())
+
     def test_unmatched_transactions_reports_only_open_balances(self):
         open_transaction = self._transaction(
             "TRX-OPEN",
@@ -1151,7 +1464,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             [[11, 12]],
         )
 
-    def test_paid_transactions_can_be_suggested_and_matched_to_unlinked_mutation(self):
+    def test_fully_paid_transactions_are_not_suggested_or_matched(self):
         supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
         self.db.add(supplier)
         self.db.flush()
@@ -1208,31 +1521,20 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         )
         suggestion = next(item for item in listed if item["id"] == mutasi.id)
 
-        self.assertEqual(
-            suggestion["kombinasi_nominal_pas"],
-            [[first.id, second.id]],
-        )
         candidates = {item["id"]: item for item in suggestion["kandidat"]}
-        self.assertTrue(candidates[first.id]["sudah_lunas"])
-        self.assertEqual(candidates[first.id]["nominal_rekonsiliasi"], 8220000)
-        self.assertTrue(candidates[second.id]["sudah_lunas"])
-        self.assertEqual(candidates[second.id]["nominal_rekonsiliasi"], 1452000)
+        self.assertNotIn(first.id, candidates)
+        self.assertNotIn(second.id, candidates)
+        self.assertEqual(suggestion["kombinasi_nominal_pas"], [])
+        with self.assertRaises(HTTPException) as error:
+            self._match(
+                mutasi,
+                [first.id, second.id],
+                {first.id: 8220000, second.id: 1452000},
+            )
+        self.assertIn("melebihi sisa belum dibayar", error.exception.detail)
+        self.assertEqual(self.db.query(models.MutasiKasTransaksi).count(), 0)
 
-        self._match(
-            mutasi,
-            [first.id, second.id],
-            {first.id: 8220000, second.id: 1452000},
-        )
-        links = self.db.query(models.MutasiKasTransaksi).filter_by(
-            mutasi_kas_id=mutasi.id
-        ).all()
-        self.assertEqual(len(links), 2)
-        self.assertEqual(
-            sum(link.jumlah_dialokasikan for link in links),
-            Decimal("9672000"),
-        )
-
-    def test_audit_suggestion_finds_paid_supplier_transaction_combination(self):
+    def test_audit_suggestion_excludes_paid_supplier_transaction_combination(self):
         supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
         self.db.add(supplier)
         self.db.flush()
@@ -1262,13 +1564,10 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
 
         suggestion = suggest_reconciliation(self.db, mutasi)
 
-        self.assertEqual(suggestion["status"], "COCOK_BLJ_GABUNGAN")
-        self.assertEqual(
-            suggestion["kandidat"][0]["transaksi_ids"],
-            [first.id, second.id],
-        )
+        self.assertNotEqual(suggestion["status"], "COCOK_BLJ_GABUNGAN")
+        self.assertEqual(suggestion["kandidat"], [])
 
-    def test_supplier_search_returns_paid_transactions_for_manual_selection(self):
+    def test_supplier_search_hides_paid_transactions_from_manual_selection(self):
         supplier = models.Supplier(kode="FANDI", nama="Fandi Sumantri")
         self.db.add(supplier)
         self.db.flush()
@@ -1300,16 +1599,7 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
             SimpleNamespace(id=1),
         )
 
-        self.assertEqual(
-            {item["id"] for item in candidates},
-            {first.id, second.id},
-        )
-        for candidate in candidates:
-            self.assertTrue(candidate["sudah_lunas"])
-            self.assertEqual(
-                candidate["nominal_rekonsiliasi"],
-                candidate["total"],
-            )
+        self.assertEqual(candidates, [])
 
     def test_exact_amount_combinations_prune_states_without_losing_them(self):
         candidates = [

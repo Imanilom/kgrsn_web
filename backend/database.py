@@ -115,6 +115,22 @@ def migrate_mutasi_kas_duplicate_tracking(connection):
             ))
 
 
+def migrate_mutasi_kas_rekening_key(connection):
+    """Store a non-sensitive account key for account-scoped import identities."""
+    if "mutasi_kas" not in inspect(connection).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("mutasi_kas")}
+    if "rekening_key" not in columns:
+        connection.execute(text(
+            "ALTER TABLE mutasi_kas ADD COLUMN rekening_key VARCHAR(100) NULL"
+        ))
+    indexes = {index["name"] for index in inspect(connection).get_indexes("mutasi_kas")}
+    if "ix_mutasi_kas_rekening_key" not in indexes:
+        connection.execute(text(
+            "CREATE INDEX ix_mutasi_kas_rekening_key ON mutasi_kas (rekening_key)"
+        ))
+
+
 def rollback_mutasi_kas_duplicate_tracking(connection):
     """Remove duplicate tracking columns and constraints added by the migration."""
     tables = inspect(connection).get_table_names()
@@ -641,6 +657,7 @@ def init_db():
                 migrate_mutasi_kas_kind(conn)
                 migrate_mutasi_kas_links(conn)
                 migrate_mutasi_kas_duplicate_tracking(conn)
+                migrate_mutasi_kas_rekening_key(conn)
                 migrate_mutasi_kas_link_allocations(conn)
                 migrate_mutasi_kas_classification(conn)
                 migrate_invoice_po_item_order(conn)

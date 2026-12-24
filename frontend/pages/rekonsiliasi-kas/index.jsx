@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { rekonsiliasiKasApi, supplierApi } from "@/lib/api";
 import { formatRupiah } from "@/components/Layout";
-import WeekRangePicker from "@/components/WeekRangePicker";
-import { getLocalDateString, getSundaySaturdayRange } from "@/lib/weekRange";
+import { getLocalDateString, getSundaySaturdayRange, shiftDateByWeeks } from "@/lib/weekRange";
 
 function formatDate(value) {
   if (!value) return "—";
@@ -29,6 +28,9 @@ function formatDateTime(value) {
 }
 
 const auditActionLabels = {
+  import_mutasi: "Impor rekening koran",
+  backfill_allocation: "Melengkapi alokasi lama",
+  undo_allocation_backfill: "Membatalkan pelengkapan alokasi",
   match_blj: "Pencocokan BLJ",
   match_po: "Pencocokan PO",
   match_invoice: "Pencocokan invoice",
@@ -64,16 +66,22 @@ export default function RekonsiliasiKasPage() {
   const [dailySummary, setDailySummary] = useState([]);
   const [unmatchedTransactions, setUnmatchedTransactions] = useState([]);
   const [unmatchedLoading, setUnmatchedLoading] = useState(true);
-  const [transferMonth, setTransferMonth] = useState(() => getLocalDateString().slice(0, 7));
   const [pendingTransfers, setPendingTransfers] = useState([]);
-  const [pendingTransferTotal, setPendingTransferTotal] = useState(0);
-  const [pendingTransferCount, setPendingTransferCount] = useState(0);
   const [pendingTransferLoading, setPendingTransferLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState("perlu_tindakan");
+  const [selectedMutasiId, setSelectedMutasiId] = useState(null);
+  const [groupBySupplier, setGroupBySupplier] = useState(false);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [importWarnings, setImportWarnings] = useState([]);
+  const [rekeningKey, setRekeningKey] = useState("");
+  const [pendingImport, setPendingImport] = useState(null);
+  const [legacyAllocationReview, setLegacyAllocationReview] = useState(null);
+  const [legacyAllocationSelection, setLegacyAllocationSelection] = useState({});
+  const [legacyAllocationLoading, setLegacyAllocationLoading] = useState(false);
+  const [legacyAllocationAuditIds, setLegacyAllocationAuditIds] = useState([]);
   const [showAliasManager, setShowAliasManager] = useState(false);
   const [supplierAliases, setSupplierAliases] = useState([]);
   const [activeSuppliers, setActiveSuppliers] = useState([]);
@@ -88,12 +96,12 @@ export default function RekonsiliasiKasPage() {
   const [auditEntries, setAuditEntries] = useState({});
   const [auditLoading, setAuditLoading] = useState({});
   const [visibleAudit, setVisibleAudit] = useState({});
-  const [filter, setFilter] = useState({ status: "" });
   const [searchText, setSearchText] = useState("");
   const [flowFilter, setFlowFilter] = useState("");
   const [amountFilter, setAmountFilter] = useState({ min: "", max: "" });
-  const [customPeriod, setCustomPeriod] = useState({ start: "", end: "" });
-  const [weekDate, setWeekDate] = useState("");
+  const [period, setPeriod] = useState(
+    () => getSundaySaturdayRange(getLocalDateString()) || { start: "", end: "" },
+  );
   const [selected, setSelected] = useState({});
   const [selectedAllocations, setSelectedAllocations] = useState({});
   const [selectedPOs, setSelectedPOs] = useState({});
@@ -103,26 +111,55 @@ export default function RekonsiliasiKasPage() {
   const [suggestions, setSuggestions] = useState({});
   const [suggestionLoading, setSuggestionLoading] = useState({});
   const [selectedInvoiceSuggestion, setSelectedInvoiceSuggestion] = useState({});
-  const period = useMemo(() => {
-    const weekPeriod = getSundaySaturdayRange(weekDate);
-    if (!weekPeriod) return null;
-    return {
-      start: customPeriod.start || weekPeriod.start,
-      end: customPeriod.end || weekPeriod.end,
-    };
-  }, [weekDate, customPeriod]);
-  const invalidDateRange = Boolean(period && period.start > period.end);
+  const [roundingTolerance, setRoundingTolerance] = useState("10");
+  const [certainMatchesPreview, setCertainMatchesPreview] = useState(null);
+  const [certainMatchAuditIds, setCertainMatchAuditIds] = useState([]);
+  const invalidDateRange = Boolean(
+    !period.start || !period.end || period.start > period.end,
+  );
   const invalidAmountRange = Boolean(
     amountFilter.min !== ""
     && amountFilter.max !== ""
     && Number(amountFilter.min) > Number(amountFilter.max)
   );
+  const toleranceValue = Math.max(0, Number(roundingTolerance) || 0);
   const visibleMutasis = useMemo(() => {
     const terms = searchText.trim().toLocaleLowerCase("id").split(/\s+/).filter(Boolean);
     const minAmount = amountFilter.min === "" ? null : Number(amountFilter.min);
     const maxAmount = amountFilter.max === "" ? null : Number(amountFilter.max);
     if (invalidDateRange || invalidAmountRange) return [];
-    return mutasis.filter(mutasi => {
+    const tabbedMutasis = mutasis.filter(mutasi => {
+      const hasSuggestions = (mutasi.kandidat || []).some(candidate => (
+        candidate.sisa_belum_dibayar > 0
+        && !candidate.alokasi_perlu_diperiksa
+        && Math.abs(Number(candidate.selisih_nominal ?? (candidate.nominal_sama ? 0 : Infinity))) <= toleranceValue
+        && (
+          candidate.penerima_cocok
+          || candidate.nomor_referensi_cocok
+          || candidate.nomor_po_cocok
+          || candidate.kemiripan_nama >= 65
+          || candidate.kemiripan_item >= 70
+          || candidate.kemiripan_lokasi_po >= 85
+          || candidate.nominal_sama
+        )
+      )) || (mutasi.po_kandidat || []).some(candidate => (
+        Math.abs(Number(candidate.selisih_nominal ?? Infinity)) <= toleranceValue
+        && (candidate.penerima_cocok || candidate.kemiripan_supplier >= 65)
+      ));
+      if (activeTab === "kas_keluar") return mutasi.jenis === "debit";
+      if (activeTab === "semua_tindak_lanjut") return mutasi.status_final === "perlu_tindak_lanjut";
+      if (activeTab === "perlu_tindakan") {
+        return mutasi.status_final === "perlu_tindak_lanjut" && !hasSuggestions;
+      }
+      if (activeTab === "saran") {
+        return mutasi.status_final === "perlu_tindak_lanjut" && hasSuggestions;
+      }
+      if (activeTab === "cocok") {
+        return ["cocok_blj", "cocok_po", "cocok_invoice", "non_pembelian"].includes(mutasi.status_final);
+      }
+      return mutasi.status_final === "arus_masuk";
+    });
+    const filtered = tabbedMutasis.filter(mutasi => {
       const amount = Number(mutasi.jumlah);
       if (flowFilter && mutasi.jenis !== flowFilter) return false;
       if (minAmount != null && amount < minAmount) return false;
@@ -164,13 +201,30 @@ export default function RekonsiliasiKasPage() {
         .toLocaleLowerCase("id");
       return terms.every(term => searchableText.includes(term));
     });
+    if (!groupBySupplier) {
+      return filtered.sort((left, right) => (
+        right.tanggal.localeCompare(left.tanggal)
+        || left.id - right.id
+      ));
+    }
+    return filtered.sort((left, right) => (
+      (left.penerima_bank || left.deskripsi).localeCompare(
+        right.penerima_bank || right.deskripsi,
+        "id",
+      )
+      || right.tanggal.localeCompare(left.tanggal)
+      || left.id - right.id
+    ));
   }, [
+    activeTab,
     amountFilter,
     flowFilter,
+    groupBySupplier,
     invalidAmountRange,
     invalidDateRange,
     mutasis,
     searchText,
+    toleranceValue,
   ]);
   const weeklyTotals = useMemo(() => dailySummary.reduce((totals, day) => ({
     debit: totals.debit + Number(day.debit || 0),
@@ -195,53 +249,52 @@ export default function RekonsiliasiKasPage() {
     - weeklyTotals.jumlahNonPembelian,
     0,
   );
+  const persenCocok = weeklyTotals.jumlahDebit
+    ? Math.round((jumlahCocok / weeklyTotals.jumlahDebit) * 100)
+    : 0;
   const jumlahSisaBLJ = unmatchedTransactions.length;
   const nominalSisaBLJ = unmatchedTransactions.reduce(
     (total, transaction) => total + Number(transaction.sisa_belum_dibayar || 0),
     0,
   );
-  const handleWeekChange = (value) => {
-    setLoading(true);
-    setCustomPeriod({ start: "", end: "" });
-    setWeekDate(value);
-  };
-
-  const handleCustomPeriodChange = (key, value) => {
-    const nextPeriod = { ...customPeriod, [key]: value };
-    const weekPeriod = getSundaySaturdayRange(weekDate);
-    const start = nextPeriod.start || weekPeriod?.start;
-    const end = nextPeriod.end || weekPeriod?.end;
-    const isValid = !start || !end || start <= end;
+  const handlePeriodChange = (key, value) => {
+    const nextPeriod = { ...period, [key]: value };
+    const isValid = Boolean(
+      nextPeriod.start && nextPeriod.end && nextPeriod.start <= nextPeriod.end,
+    );
     setLoading(isValid);
     setUnmatchedLoading(isValid);
-    setCustomPeriod(nextPeriod);
+    setPeriod(nextPeriod);
   };
 
-  const handleStatusFilterChange = (status) => {
+  const handleWeekShortcut = (weeksFromCurrent) => {
+    const currentWeek = getSundaySaturdayRange(getLocalDateString());
+    if (!currentWeek) return;
+    const selectedWeek = getSundaySaturdayRange(period.start) || currentWeek;
+    const anchor = weeksFromCurrent === 0 ? currentWeek.start : selectedWeek.start;
+    const start = shiftDateByWeeks(anchor, weeksFromCurrent);
+    const nextPeriod = getSundaySaturdayRange(start);
+    if (!nextPeriod) return;
     setLoading(true);
     setUnmatchedLoading(true);
-    setFilter({ status });
+    setPeriod(nextPeriod);
   };
 
   const handleResetFilters = () => {
-    if (filter.status || customPeriod.start || customPeriod.end) {
-      setLoading(true);
-      setUnmatchedLoading(true);
-    }
-    setFilter({ status: "" });
+    setLoading(true);
+    setUnmatchedLoading(true);
+    setActiveTab("perlu_tindakan");
     setSearchText("");
     setFlowFilter("");
     setAmountFilter({ min: "", max: "" });
-    setCustomPeriod({ start: "", end: "" });
+    setPeriod(getSundaySaturdayRange(getLocalDateString()) || { start: "", end: "" });
   };
 
   const load = useCallback(async () => {
-    if (!period) return;
-    if (period.start > period.end) return;
+    if (invalidDateRange) return;
     setLoading(true);
     try {
       const params = {};
-      if (filter.status) params.status = filter.status;
       params.tanggal_mulai = period.start;
       params.tanggal_selesai = period.end;
       const [response, summaryResponse] = await Promise.all([
@@ -288,18 +341,12 @@ export default function RekonsiliasiKasPage() {
     } finally {
       setLoading(false);
     }
-  }, [filter, period]);
+  }, [invalidDateRange, period]);
 
   useEffect(() => {
-    Promise.resolve().then(() => setWeekDate(getLocalDateString()));
-  }, []);
-
-  useEffect(() => {
-    if (!period) return undefined;
-    if (period.start > period.end) return undefined;
+    if (invalidDateRange) return undefined;
     let active = true;
     const params = {};
-    if (filter.status) params.status = filter.status;
     params.tanggal_mulai = period.start;
     params.tanggal_selesai = period.end;
 
@@ -354,16 +401,23 @@ export default function RekonsiliasiKasPage() {
       });
 
     return () => { active = false; };
-  }, [filter, period]);
+  }, [invalidDateRange, period]);
 
   useEffect(() => {
     let active = true;
-    rekonsiliasiKasApi.transfersWithoutNote({ bulan: transferMonth })
+    if (invalidDateRange) {
+      return undefined;
+    }
+    Promise.resolve().then(() => {
+      if (active) setPendingTransferLoading(true);
+    });
+    rekonsiliasiKasApi.transfersWithoutNote({
+      tanggal_mulai: period.start,
+      tanggal_selesai: period.end,
+    })
       .then(response => {
         if (!active) return;
         setPendingTransfers(response.data.items || []);
-        setPendingTransferTotal(Number(response.data.total) || 0);
-        setPendingTransferCount(Number(response.data.jumlah) || 0);
       })
       .catch(requestError => {
         if (active) setError(requestError.response?.data?.detail || "Gagal memuat transfer yang belum menjadi nota.");
@@ -372,7 +426,7 @@ export default function RekonsiliasiKasPage() {
         if (active) setPendingTransferLoading(false);
       });
     return () => { active = false; };
-  }, [transferMonth]);
+  }, [invalidDateRange, period]);
 
   useEffect(() => {
     if (!showAliasManager) return undefined;
@@ -490,44 +544,192 @@ export default function RekonsiliasiKasPage() {
   const handleImport = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (!rekeningKey.trim()) {
+      setError("Isi kode rekening yang konsisten sebelum membuat pratinjau.");
+      event.target.value = "";
+      return;
+    }
     setUploading(true);
     setError("");
     setMessage("");
     setImportWarnings([]);
+    setPendingImport(null);
     try {
       const formData = new FormData();
       formData.append("file", file);
-      const response = await rekonsiliasiKasApi.import(formData);
-      const report = response.data;
-      setMessage(
-        `${report.total_mutasi} baris terbaca; ${report.baris_digabung} baris pecahan digabung; `
-        + `${report.diimpor} mutasi baru; ${report.sudah_pernah_diimpor} mutasi sebelumnya dilewati; `
-        + `debit ${formatRupiah(report.total_debit)} dan kredit ${formatRupiah(report.total_kredit)}; `
-        + `${report.cocok_otomatis} transaksi dicocokkan otomatis.`
-      );
-      setImportWarnings(report.peringatan_integritas || []);
-      await load();
+      formData.append("rekening_key", rekeningKey.trim());
+      const response = await rekonsiliasiKasApi.importPreview(formData);
+      setPendingImport({ file, ...response.data });
+      setImportWarnings([
+        ...(response.data.peringatan_integritas || []),
+        ...(response.data.kesalahan || []),
+      ]);
+      if (response.data.gagal_dibaca > 0) {
+        setMessage(`${response.data.gagal_dibaca} baris tidak terbaca; impor dibatalkan demi keamanan.`);
+      } else {
+        setMessage(
+          `Pratinjau: ${response.data.baru} baru, ${response.data.duplikat} duplikat, `
+          + `${response.data.duplikat_lama_perlu_tinjauan} kemungkinan cocok dengan data lama yang perlu ditinjau.`
+        );
+      }
     } catch (e) {
-      setError(e.response?.data?.detail || "Gagal mengimpor file mutasi.");
+      setError(e.response?.data?.detail || "Gagal membaca pratinjau file mutasi.");
     } finally {
       setUploading(false);
       event.target.value = "";
     }
   };
 
-  const handleAutoMatch = async () => {
+  const handleConfirmImport = async () => {
+    if (!pendingImport?.dapat_diimpor || !pendingImport.token) return;
+    setUploading(true);
+    setError("");
+    try {
+      const formData = new FormData();
+      formData.append("file", pendingImport.file);
+      formData.append("rekening_key", rekeningKey.trim());
+      formData.append("preview_token", pendingImport.token);
+      const response = await rekonsiliasiKasApi.import(formData);
+      const report = response.data;
+      setMessage(
+        `${report.total_mutasi} baris terbaca; ${report.baris_digabung} baris pecahan digabung; `
+        + `${report.diimpor} mutasi baru; ${report.duplikat_dilewati} duplikat dilewati; `
+        + `${report.duplikat_lama_perlu_tinjauan} baris lama perlu tinjauan; `
+        + `${report.identitas_tidak_lengkap} baris tanpa saldo akhir dilewati; `
+        + `debit ${formatRupiah(report.total_debit)} dan kredit ${formatRupiah(report.total_kredit)}; `
+        + `${report.cocok_otomatis} transaksi dicocokkan otomatis.`
+      );
+      setImportWarnings(report.peringatan_integritas || []);
+      setPendingImport(null);
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal mengimpor file mutasi.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const loadLegacyAllocationReview = async () => {
+    setLegacyAllocationLoading(true);
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.allocationBackfillPreview();
+      setLegacyAllocationReview(response.data);
+      setLegacyAllocationSelection({});
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal memuat tinjauan alokasi lama.");
+    } finally {
+      setLegacyAllocationLoading(false);
+    }
+  };
+
+  const handleApplyLegacyAllocations = async () => {
+    const items = Object.entries(legacyAllocationSelection)
+      .filter(([, selected]) => selected)
+      .map(([key]) => {
+        const [mutasi_kas_id, transaksi_belanja_id] = key.split(":").map(Number);
+        const candidate = legacyAllocationReview?.items?.find(
+          row => row.mutasi_kas_id === mutasi_kas_id
+            && row.transaksi_belanja_id === transaksi_belanja_id
+        );
+        return candidate ? {
+          mutasi_kas_id,
+          transaksi_belanja_id,
+          jumlah_dialokasikan: candidate.jumlah_dialokasikan,
+        } : null;
+      })
+      .filter(Boolean);
+    if (!items.length) return;
     if (!confirm(
-      "Jalankan pencocokan otomatis untuk semua mutasi yang belum cocok? " +
-      "Pasangan yang memenuhi aturan sistem akan langsung dicatat dan masuk ke riwayat audit."
+      `${items.length} alokasi akan diisi berdasarkan bukti yang ditampilkan dan dicatat di audit. `
+      + "Perubahan dapat dibatalkan dari daftar audit. Lanjutkan?"
     )) return;
+    setLegacyAllocationLoading(true);
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.allocationBackfillApply({ items });
+      setMessage(response.data.message);
+      setLegacyAllocationAuditIds(response.data.audit_ids || []);
+      setAuditEntries({});
+      setVisibleAudit({});
+      await loadLegacyAllocationReview();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menyimpan koreksi alokasi.");
+      setLegacyAllocationLoading(false);
+    }
+  };
+
+  const handleUndoLegacyAllocation = async (auditId) => {
+    if (!confirm("Batalkan koreksi alokasi ini? Nilai akan kembali menjadi tidak diketahui.")) return;
+    setLegacyAllocationLoading(true);
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.allocationBackfillUndo(auditId);
+      setMessage(response.data.message);
+      setLegacyAllocationAuditIds(previous => previous.filter(id => id !== auditId));
+      setAuditEntries({});
+      setVisibleAudit({});
+      await loadLegacyAllocationReview();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal membatalkan koreksi alokasi.");
+      setLegacyAllocationLoading(false);
+    }
+  };
+
+  const handleAutoMatch = async () => {
     setError("");
     setMessage("");
     try {
-      const response = await rekonsiliasiKasApi.autoMatch();
-      setMessage(`${response.data.cocok_otomatis} transaksi berhasil dicocokkan otomatis.`);
+      const response = await rekonsiliasiKasApi.certainMatchesPreview({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+        toleransi_rupiah: Number(roundingTolerance) || 0,
+      });
+      setCertainMatchesPreview(response.data);
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal menghitung saran Pasti.");
+    }
+  };
+
+  const handleConfirmAllCertain = async () => {
+    const mutationIds = certainMatchesPreview?.items?.map(item => item.mutasi_id) || [];
+    if (!mutationIds.length) return;
+    if (!confirm(
+      `Konfirmasi ${mutationIds.length} saran Pasti? Setiap mutasi hanya memiliki satu kandidat penerima yang cocok dan perubahan akan tercatat di audit.`
+    )) return;
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.certainMatchesConfirm({
+        tanggal_mulai: period.start,
+        tanggal_selesai: period.end,
+        toleransi_rupiah: Number(roundingTolerance) || 0,
+        mutasi_ids: mutationIds,
+      });
+      setCertainMatchAuditIds(response.data.audit_ids || []);
+      focusNextMutasi(mutationIds[mutationIds.length - 1]);
+      setCertainMatchesPreview(null);
+      setMessage(response.data.message);
       await load();
     } catch (e) {
-      setError(e.response?.data?.detail || "Gagal mencocokkan transaksi otomatis.");
+      setError(e.response?.data?.detail || "Gagal mengonfirmasi saran Pasti.");
+    }
+  };
+
+  const handleUndoCertainMatches = async () => {
+    if (!certainMatchAuditIds.length) return;
+    if (!confirm(
+      `Batalkan ${certainMatchAuditIds.length} pencocokan Pasti terbaru? Riwayat audit tetap disimpan.`
+    )) return;
+    setError("");
+    try {
+      const response = await rekonsiliasiKasApi.certainMatchesUndo({
+        audit_ids: certainMatchAuditIds,
+      });
+      setCertainMatchAuditIds([]);
+      setMessage(response.data.message);
+      await load();
+    } catch (e) {
+      setError(e.response?.data?.detail || "Gagal membatalkan pencocokan Pasti.");
     }
   };
 
@@ -745,7 +947,13 @@ export default function RekonsiliasiKasPage() {
     }));
   };
 
-  const handleMatch = async (mutasiId) => {
+  const focusNextMutasi = useCallback((mutasiId) => {
+    const currentIndex = visibleMutasis.findIndex(item => item.id === mutasiId);
+    const next = visibleMutasis[currentIndex + 1];
+    setSelectedMutasiId(next?.id || null);
+  }, [visibleMutasis]);
+
+  const handleMatch = useCallback(async (mutasiId) => {
     const transaksiIds = selected[mutasiId] || [];
     if (!transaksiIds.length) {
       setError("Pilih setidaknya satu transaksi belanja.");
@@ -777,8 +985,12 @@ export default function RekonsiliasiKasPage() {
     const amountDifferenceCents = Math.abs(transferAmountCents - allocatedTotalCents);
     let note = "";
     if (amountDifferenceCents > 0) {
+      const difference = amountDifferenceCents / 100;
+      const tolerance = Number(roundingTolerance) || 0;
       note = window.prompt(
-        `Alokasi ${formatRupiah(allocatedTotalCents / 100)} berbeda ${formatRupiah(amountDifferenceCents / 100)} dari mutasi. Catatan alasan wajib diisi:`,
+        `Alokasi ${formatRupiah(allocatedTotalCents / 100)} berbeda ${formatRupiah(difference)} dari mutasi. `
+        + `${difference <= tolerance ? "Selisih dalam toleransi pembulatan Anda. " : ""}`
+        + "Catatan selisih tetap dicatat; isi alasan:",
         "",
       )?.trim() || "";
       if (!note) {
@@ -786,6 +998,14 @@ export default function RekonsiliasiKasPage() {
         return;
       }
     }
+    const aliasSupplierIds = [...new Set(selectedCandidates.map(item => item.supplier_id).filter(Boolean))];
+    const simpanAlias = Boolean(
+      mutasi.penerima_bank
+      && aliasSupplierIds.length === 1
+      && window.confirm(
+        `Simpan “${mutasi.penerima_bank}” sebagai alias penerima untuk supplier terpilih?`
+      )
+    );
     setError("");
     setMessage("");
     try {
@@ -795,13 +1015,15 @@ export default function RekonsiliasiKasPage() {
           jumlah_dialokasikan: Number(selectedAllocations[mutasiId]?.[id] || 0),
         })),
         catatan_selisih: note,
+        simpan_alias_penerima: simpanAlias,
       });
       setMessage("Mutasi kas berhasil dicocokkan dengan transaksi belanja.");
+      focusNextMutasi(mutasiId);
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mencocokkan transaksi.");
     }
-  };
+  }, [focusNextMutasi, load, mutasis, roundingTolerance, searchedCandidates, selected, selectedAllocations]);
 
   const handleSuggestion = async (mutasiId) => {
     setSuggestionLoading(previous => ({ ...previous, [mutasiId]: true }));
@@ -834,6 +1056,7 @@ export default function RekonsiliasiKasPage() {
         candidate.items.map(item => item.invoice_detail_id),
       );
       setMessage(response.data.message);
+      focusNextMutasi(mutasiId);
       setSelectedInvoiceSuggestion(previous => {
         const next = { ...previous };
         delete next[mutasiId];
@@ -880,13 +1103,18 @@ export default function RekonsiliasiKasPage() {
     if (!confirm(
       "Persetujuan ini akan mengubah transaksi estimasi PO menjadi transaksi aktual menggunakan qty dan harga PO, lalu mencatat pembayaran sebesar mutasi. Jika nominal transfer kurang, sisa hutang tetap terbuka."
     )) return;
+    const simpanAlias = Boolean(
+      mutasi?.penerima_bank
+      && window.confirm(`Simpan “${mutasi.penerima_bank}” sebagai alias penerima supplier terpilih?`)
+    );
     setError("");
     setMessage("");
     try {
-      const response = await rekonsiliasiKasApi.matchPO(mutasiId, pos);
+      const response = await rekonsiliasiKasApi.matchPO(mutasiId, pos, simpanAlias);
       setMessage(
         `${response.data.transaksi_dikonfirmasi.length} transaksi PO dikonfirmasi; pembayaran ${formatRupiah(response.data.jumlah_dibayar)} dicatat.`
       );
+      focusNextMutasi(mutasiId);
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mencocokkan mutasi dengan PO.");
@@ -894,6 +1122,7 @@ export default function RekonsiliasiKasPage() {
   };
 
   const handleMatchInvoice = async (mutasiId) => {
+    const mutasi = mutasis.find(item => item.id === mutasiId);
     const invoices = (searchedCandidates[mutasiId]?.allInvoiceItems || []);
     const selectedIds = selectedInvoices[mutasiId] || [];
     const selections = invoices
@@ -910,11 +1139,16 @@ export default function RekonsiliasiKasPage() {
     if (!confirm(
       "Cocokkan mutasi ini dengan invoice terpilih? Pembayaran akan dicatat ke hutang supplier terkait."
     )) return;
+    const simpanAlias = Boolean(
+      mutasi?.penerima_bank
+      && window.confirm(`Simpan “${mutasi.penerima_bank}” sebagai alias penerima supplier terpilih?`)
+    );
     setError("");
     setMessage("");
     try {
-      const response = await rekonsiliasiKasApi.matchInvoice(mutasiId, selections);
+      const response = await rekonsiliasiKasApi.matchInvoice(mutasiId, selections, simpanAlias);
       setMessage(`Invoice dicocokkan; pembayaran ${formatRupiah(response.data.jumlah_dibayar)} dicatat.`);
+      focusNextMutasi(mutasiId);
       await load();
     } catch (e) {
       setError(e.response?.data?.detail || "Gagal mencocokkan mutasi dengan invoice.");
@@ -940,6 +1174,35 @@ export default function RekonsiliasiKasPage() {
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = event => {
+      const target = event.target;
+      const isHTMLElement = target instanceof HTMLElement;
+      const isEditing = isHTMLElement
+        && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+      const isInteractive = isHTMLElement && Boolean(target.closest("button, a, input, textarea, select"));
+      if (event.key === "/" && !isEditing) {
+        event.preventDefault();
+        document.getElementById("reconciliation-search")?.focus();
+        return;
+      }
+      if (isInteractive) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const currentIndex = visibleMutasis.findIndex(item => item.id === selectedMutasiId);
+        const nextIndex = selectedMutasiId == null
+          ? 0
+          : Math.max(0, Math.min(visibleMutasis.length - 1, currentIndex + (event.key === "ArrowDown" ? 1 : -1)));
+        setSelectedMutasiId(visibleMutasis[nextIndex]?.id || null);
+      } else if (event.key === "Enter" && selectedMutasiId != null) {
+        event.preventDefault();
+        handleMatch(selectedMutasiId);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleMatch, selectedMutasiId, visibleMutasis]);
+
   return (
     <div>
       <div className="page-header">
@@ -960,34 +1223,82 @@ export default function RekonsiliasiKasPage() {
       </details>
 
       <div className="card" style={{ marginBottom: 16, padding: 16 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "end", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+        <div style={{ marginBottom: 14 }}>
           <div>
             <h2 style={{ fontSize: 16, margin: "0 0 4px" }}>Ringkasan periode rekonsiliasi</h2>
             <div style={{ fontSize: 12, color: "var(--color-muted)" }}>
-              Pilih minggu sebagai rentang awal, lalu sesuaikan tanggal mulai dan akhir di filter. Ringkasan ini mencakup seluruh transaksi dalam periode.
+              Ringkasan kas dan daftar mutasi mengikuti satu periode tanggal yang dipilih di filter.
             </div>
           </div>
-          <WeekRangePicker value={weekDate} onChange={handleWeekChange} />
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
           {[
-            { label: "Total kas keluar", value: formatRupiah(weeklyTotals.debit), color: "#dc2626" },
-            { label: "Kas masuk", value: formatRupiah(weeklyTotals.kredit), color: "#047857" },
-            { label: "BLJ/PO dicocokkan", value: `${jumlahCocok} dari ${weeklyTotals.jumlahDebit} debit`, color: "#047857" },
-            { label: "Non-pembelian", value: `${weeklyTotals.jumlahNonPembelian} mutasi • ${formatRupiah(weeklyTotals.nominalNonPembelian)}`, color: "#475569" },
-            { label: "Perlu tindak lanjut", value: `${weeklyTotals.jumlahBelumCocok} mutasi • ${formatRupiah(weeklyTotals.nominalBelumCocok)}`, color: weeklyTotals.jumlahBelumCocok ? "#b91c1c" : "#047857" },
-            { label: "Sisa BLJ belum dibayar", value: `${jumlahSisaBLJ} transaksi • ${formatRupiah(nominalSisaBLJ)}`, color: jumlahSisaBLJ ? "#b45309" : "#047857" },
+            { label: "Kas keluar", value: formatRupiah(weeklyTotals.debit), color: "#dc2626", tab: "kas_keluar" },
+            { label: "Kas masuk", value: formatRupiah(weeklyTotals.kredit), color: "#047857", tab: "arus_masuk" },
+            { label: "Cocok", value: `${persenCocok}% • ${jumlahCocok} dari ${weeklyTotals.jumlahDebit}`, color: "#047857", tab: "cocok" },
+            { label: "Sisa tindak lanjut", value: `${weeklyTotals.jumlahBelumCocok} mutasi • ${formatRupiah(weeklyTotals.nominalBelumCocok)}`, color: weeklyTotals.jumlahBelumCocok ? "#b91c1c" : "#047857", tab: "semua_tindak_lanjut" },
           ].map(item => (
-            <div key={item.label} style={{ border: "1px solid var(--color-border)", borderRadius: 10, padding: 12 }}>
-              <div style={{ fontSize: 11, color: "var(--color-muted)" }}>{item.label}</div>
+            <button
+              type="button"
+              key={item.label}
+              onClick={() => setActiveTab(item.tab)}
+              style={{ textAlign: "left", border: "1px solid var(--color-border)", borderRadius: 10, padding: 12, background: "var(--color-background)", cursor: "pointer", minWidth: 0 }}
+            >
+              <span style={{ display: "block", fontSize: 11, color: "var(--color-muted)" }}>{item.label}</span>
               <strong style={{ display: "block", marginTop: 5, color: item.color, fontSize: 15 }}>{item.value}</strong>
-            </div>
+            </button>
           ))}
         </div>
       </div>
 
       {error && <div className="alert alert-error" style={{ marginBottom: 12 }} onClick={() => setError("")}>{error} ✕</div>}
       {message && <div className="alert alert-success" style={{ marginBottom: 12 }} onClick={() => setMessage("")}>✓ {message} ✕</div>}
+      {certainMatchAuditIds.length > 0 && (
+        <div className="alert alert-success" style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <span>Pencocokan Pasti tersimpan di audit. Pembatalan tersedia sampai data terkait berubah.</span>
+          <button type="button" className="btn btn-ghost" onClick={handleUndoCertainMatches}>Batalkan konfirmasi</button>
+        </div>
+      )}
+      {certainMatchesPreview && (
+        <div role="dialog" aria-modal="true" aria-labelledby="certain-match-title" className="card" style={{ marginBottom: 14, padding: 16, border: "2px solid #047857" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start", flexWrap: "wrap" }}>
+            <div>
+              <h2 id="certain-match-title" style={{ margin: "0 0 6px", fontSize: 17 }}>Pratinjau saran Pasti</h2>
+              <div style={{ color: "var(--color-muted)", fontSize: 13 }}>
+                {certainMatchesPreview.jumlah} mutasi memenuhi aturan penerima tunggal dan nominal sesuai toleransi. Belum ada perubahan yang disimpan.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" onClick={handleConfirmAllCertain} disabled={!certainMatchesPreview.items?.length}>
+                Konfirmasi semua yang Pasti
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => setCertainMatchesPreview(null)}>Tutup</button>
+            </div>
+          </div>
+          {!!certainMatchesPreview.items?.length && (
+            <div style={{ maxHeight: 300, overflow: "auto", marginTop: 12 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <thead><tr>
+                  <th style={{ textAlign: "left", padding: 7 }}>Tanggal / penerima</th>
+                  <th style={{ textAlign: "left", padding: 7 }}>BLJ / supplier</th>
+                  <th style={{ textAlign: "right", padding: 7 }}>Mutasi</th>
+                  <th style={{ textAlign: "right", padding: 7 }}>Alokasi</th>
+                  <th style={{ textAlign: "left", padding: 7 }}>Alasan</th>
+                </tr></thead>
+                <tbody>{certainMatchesPreview.items.map(item => (
+                  <tr key={item.mutasi_id} style={{ borderTop: "1px solid var(--color-border)" }}>
+                    <td style={{ padding: 7 }}>{formatDate(item.tanggal)} · {item.penerima}</td>
+                    <td style={{ padding: 7 }}>{item.nomor_transaksi} · {item.supplier_nama}</td>
+                    <td style={{ padding: 7, textAlign: "right" }}>{formatRupiah(item.nominal_mutasi)}</td>
+                    <td style={{ padding: 7, textAlign: "right" }}>{formatRupiah(item.nominal_alokasi)}{item.selisih ? ` · selisih ${formatRupiah(item.selisih)}` : ""}</td>
+                    <td style={{ padding: 7 }}>{item.alasan}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
       {importWarnings.length > 0 && (
         <div role="alert" style={{ marginBottom: 12, padding: 14, borderRadius: 8, color: "#92400e", background: "#fffbeb", border: "1px solid #fcd34d" }}>
           <strong>Perlu pemeriksaan integritas rekening koran:</strong>
@@ -1000,14 +1311,179 @@ export default function RekonsiliasiKasPage() {
       <div className="card" style={{ marginBottom: 16, padding: 18 }}>
         <label className="form-label" htmlFor="mutasi-file">Impor rekening koran (.xlsx atau .pdf)</label>
         <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <label htmlFor="rekening-key" style={{ fontSize: 13 }}>Kode rekening</label>
+          <input
+            id="rekening-key"
+            type="text"
+            value={rekeningKey}
+            onChange={event => setRekeningKey(event.target.value)}
+            placeholder="Contoh: BCA-1234 (jangan nomor lengkap)"
+            maxLength={100}
+            disabled={uploading || !!pendingImport}
+            style={{ minWidth: 220 }}
+          />
           <input id="mutasi-file" type="file" accept=".xlsx,.pdf,application/pdf" onChange={handleImport} disabled={uploading} />
-          <button className="btn btn-ghost" onClick={handleAutoMatch} disabled={uploading}>Cocokkan otomatis</button>
-          {uploading && <span style={{ fontSize: 13, color: "var(--color-muted)" }}>Mengimpor dan membaca seluruh sheet...</span>}
+          <label htmlFor="rounding-tolerance" style={{ fontSize: 13 }}>Toleransi pembulatan (Rp)</label>
+          <input
+            id="rounding-tolerance"
+            type="number"
+            min="0"
+            max="100000"
+            value={roundingTolerance}
+            onChange={event => setRoundingTolerance(event.target.value)}
+            style={{ width: 110 }}
+          />
+          <button className="btn btn-ghost" onClick={handleAutoMatch} disabled={uploading || invalidDateRange}>Pratinjau saran Pasti</button>
+          {uploading && <span style={{ fontSize: 13, color: "var(--color-muted)" }}>Membaca dan memeriksa file...</span>}
         </div>
         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 8 }}>
-          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat BLJ dicari sejak 9 hari sebelum pembayaran sampai tanggal pembayaran; pencarian manual dapat menemukan transaksi di tanggal lain. Pencocokan otomatis memakai tanggal, nama supplier/alias, serta nominal yang sama. Pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
+          Pratinjau menghitung transaksi baru, duplikat, dan baris yang gagal dibaca sebelum impor. Gunakan kode rekening yang sama untuk rekening yang sama; identitas transaksi memakai kode rekening, tanggal, arah, nominal, dan saldo akhir. Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks. PDF hasil scan belum didukung.
         </div>
+        {pendingImport && (
+          <div style={{ marginTop: 14, padding: 14, borderRadius: 8, background: "var(--color-bg-secondary, #f8fafc)", border: "1px solid var(--color-border, #e2e8f0)" }}>
+            <strong>Pratinjau impor</strong>
+            <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginTop: 8, fontSize: 13 }}>
+              <span>Baru: <strong>{pendingImport.baru}</strong></span>
+              <span>Duplikat: <strong>{pendingImport.duplikat}</strong></span>
+              <span>Perlu tinjauan (rekening lama): <strong>{pendingImport.duplikat_lama_perlu_tinjauan}</strong></span>
+              <span>Identitas tanpa saldo akhir: <strong>{pendingImport.identitas_tidak_lengkap}</strong></span>
+              <span>Gagal dibaca: <strong>{pendingImport.gagal_dibaca}</strong></span>
+            </div>
+            {pendingImport.baris?.length > 0 && (
+              <ul style={{ margin: "8px 0", paddingLeft: 20, fontSize: 12 }}>
+                {pendingImport.baris.slice(0, 5).map((row, index) => (
+                  <li key={`${row.tanggal}-${index}`}>
+                    {row.tanggal} · {row.status} · {row.keterangan || "Tanpa keterangan"} · {formatRupiah(row.jumlah)}
+                  </li>
+                ))}
+                {pendingImport.baris.length > 5 && <li>dan {pendingImport.baris.length - 5} baris lainnya</li>}
+              </ul>
+            )}
+            {pendingImport.duplikat_lama_perlu_tinjauan > 0 && (
+              <p style={{ margin: "8px 0", fontSize: 12, color: "#92400e" }}>
+                Baris yang mungkin cocok dengan data lama tanpa kode rekening dilewati sementara; periksa laporan sebelum mengimpor ulang.
+              </p>
+            )}
+            {pendingImport.identitas_tidak_lengkap > 0 && (
+              <p style={{ margin: "8px 0", fontSize: 12, color: "#92400e" }}>
+                Baris tanpa saldo akhir tidak disimpan karena identitas unik rekening koran tidak dapat dipastikan.
+              </p>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+              <button
+                className="btn btn-primary"
+                onClick={handleConfirmImport}
+                disabled={uploading || !pendingImport.dapat_diimpor || !pendingImport.token || pendingImport.baru === 0}
+              >
+                Konfirmasi impor {pendingImport.baru} mutasi baru
+              </button>
+              <button className="btn btn-ghost" onClick={() => setPendingImport(null)} disabled={uploading}>
+                Batal
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      <details className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <summary style={{ cursor: "pointer", fontWeight: 700 }}>Tinjau alokasi lama yang belum diketahui</summary>
+        <p style={{ fontSize: 12, color: "var(--color-muted)" }}>
+          Pratinjau ini tidak mengubah data. Hanya saran dengan bukti kuat yang dapat dipilih; setiap koreksi dicatat dan dapat dibatalkan.
+        </p>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={loadLegacyAllocationReview}
+          disabled={legacyAllocationLoading}
+        >
+          {legacyAllocationLoading ? "Memuat..." : "Muat pratinjau alokasi"}
+        </button>
+        {legacyAllocationReview && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 13, marginBottom: 8 }}>
+              Alokasi tidak diketahui: <strong>{legacyAllocationReview.unknown_count}</strong>
+              {" · "}Saran berbukti: <strong>{legacyAllocationReview.suggested_count}</strong>
+              {" · "}Perlu tinjauan: <strong>{legacyAllocationReview.unknown_count - legacyAllocationReview.suggested_count}</strong>
+            </div>
+            {legacyAllocationReview.explicit_overallocations?.transaksi_belanja?.length > 0 && (
+              <div role="alert" style={{ margin: "8px 0", color: "#991b1b", fontSize: 12 }}>
+                BLJ dengan alokasi tercatat melebihi total: {legacyAllocationReview.explicit_overallocations.transaksi_belanja.length}
+                <ul style={{ margin: "4px 0", paddingLeft: 20 }}>
+                  {legacyAllocationReview.explicit_overallocations.transaksi_belanja.slice(0, 10).map(item => (
+                    <li key={item.transaksi_belanja_id}>
+                      {item.nomor_transaksi}: {formatRupiah(item.alokasi_tercatat)} dialokasikan dari {formatRupiah(item.total_blj)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {legacyAllocationReview.explicit_overallocations?.mutasi_kas?.length > 0 && (
+              <div role="alert" style={{ margin: "8px 0", color: "#991b1b", fontSize: 12 }}>
+                Mutasi dengan alokasi tercatat melebihi nominal transfer: {legacyAllocationReview.explicit_overallocations.mutasi_kas.length}
+                <ul style={{ margin: "4px 0", paddingLeft: 20 }}>
+                  {legacyAllocationReview.explicit_overallocations.mutasi_kas.slice(0, 10).map(item => (
+                    <li key={item.mutasi_kas_id}>
+                      Mutasi #{item.mutasi_kas_id}: {formatRupiah(item.alokasi_tercatat)} dialokasikan dari {formatRupiah(item.nominal_mutasi)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div style={{ maxHeight: 360, overflow: "auto", border: "1px solid var(--color-border)", borderRadius: 8 }}>
+              {legacyAllocationReview.items.map(item => {
+                const key = `${item.mutasi_kas_id}:${item.transaksi_belanja_id}`;
+                return (
+                  <label key={key} style={{ display: "flex", gap: 8, padding: 9, borderBottom: "1px solid var(--color-border)", fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={!!legacyAllocationSelection[key]}
+                      disabled={item.status !== "saran" || legacyAllocationLoading}
+                      onChange={event => setLegacyAllocationSelection(previous => ({
+                        ...previous,
+                        [key]: event.target.checked,
+                      }))}
+                    />
+                    <span>
+                      Mutasi #{item.mutasi_kas_id} · {item.nomor_transaksi} ·{" "}
+                      {item.status === "saran" ? formatRupiah(item.jumlah_dialokasikan) : "Perlu tinjauan"}{" "}
+                      — {item.dasar}
+                    </span>
+                  </label>
+                );
+              })}
+              {legacyAllocationReview.items.length === 0 && (
+                <div style={{ padding: 9, fontSize: 12 }}>Tidak ada tautan dengan alokasi yang belum diketahui.</div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ marginTop: 10 }}
+              onClick={handleApplyLegacyAllocations}
+              disabled={legacyAllocationLoading || !Object.values(legacyAllocationSelection).some(Boolean)}
+            >
+              Simpan saran terpilih dengan audit
+            </button>
+          </div>
+        )}
+        {legacyAllocationAuditIds.length > 0 && (
+          <div style={{ marginTop: 12, fontSize: 12 }}>
+            <strong>Koreksi terbaru (dapat dibatalkan):</strong>
+            {legacyAllocationAuditIds.map(auditId => (
+              <button
+                type="button"
+                key={auditId}
+                className="btn btn-ghost"
+                style={{ marginLeft: 8 }}
+                onClick={() => handleUndoLegacyAllocation(auditId)}
+                disabled={legacyAllocationLoading}
+              >
+                Batalkan audit #{auditId}
+              </button>
+            ))}
+          </div>
+        )}
+      </details>
 
       <div className="card" style={{ marginBottom: 16, padding: 14 }}>
         <button
@@ -1175,38 +1651,56 @@ export default function RekonsiliasiKasPage() {
       </div>
 
       <div className="card" style={{ marginBottom: 16, padding: 14 }}>
+        <div role="tablist" aria-label="Status rekonsiliasi" style={{ display: "flex", gap: 6, overflowX: "auto", marginBottom: 14 }}>
+          {[
+            ["perlu_tindakan", "Perlu Tindakan"],
+            ["saran", "Saran Siap Konfirmasi"],
+            ["cocok", "Sudah Cocok"],
+            ["arus_masuk", "Kas Masuk"],
+          ].map(([value, label]) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === value}
+              key={value}
+              onClick={() => setActiveTab(value)}
+              className={activeTab === value ? "btn btn-primary" : "btn btn-ghost"}
+              style={{ whiteSpace: "nowrap" }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10, alignItems: "end" }}>
-          <div>
-            <label className="form-label" htmlFor="reconciliation-start-date">Tanggal mulai</label>
-            <input
-              id="reconciliation-start-date"
-              type="date"
-              className="form-control"
-              value={period?.start || ""}
-              onChange={event => handleCustomPeriodChange("start", event.target.value)}
-            />
-          </div>
-          <div>
-            <label className="form-label" htmlFor="reconciliation-end-date">Tanggal akhir</label>
-            <input
-              id="reconciliation-end-date"
-              type="date"
-              className="form-control"
-              value={period?.end || ""}
-              onChange={event => handleCustomPeriodChange("end", event.target.value)}
-            />
-          </div>
-          <div>
-            <label className="form-label" htmlFor="reconciliation-status-filter">Status pencocokan</label>
-            <select id="reconciliation-status-filter" className="form-control" value={filter.status} onChange={event => handleStatusFilterChange(event.target.value)}>
-              <option value="">Semua mutasi</option>
-              <option value="arus_masuk">Arus kas masuk</option>
-              <option value="perlu_tindak_lanjut">Perlu tindak lanjut</option>
-              <option value="non_pembelian">Non-pembelian</option>
-              <option value="belum_cocok">Belum dicocokkan (ada kandidat)</option>
-              <option value="tidak_cocok">Tidak ada kandidat relevan</option>
-              <option value="cocok">Sudah dicocokkan</option>
-            </select>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <label className="form-label">Periode rekonsiliasi</label>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8, alignItems: "center" }}>
+              <input
+                type="date"
+                aria-label="Tanggal mulai periode"
+                className="form-control"
+                value={period.start}
+                onChange={event => handlePeriodChange("start", event.target.value)}
+              />
+              <input
+                type="date"
+                aria-label="Tanggal akhir periode"
+                className="form-control"
+                value={period.end}
+                onChange={event => handlePeriodChange("end", event.target.value)}
+              />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleWeekShortcut(-1)}>
+                  ‹ Minggu sebelumnya
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleWeekShortcut(0)}>
+                  Minggu ini
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleWeekShortcut(1)}>
+                  Minggu berikutnya ›
+                </button>
+              </div>
+            </div>
           </div>
           <div>
             <label className="form-label" htmlFor="reconciliation-flow-filter">Jenis mutasi</label>
@@ -1270,7 +1764,9 @@ export default function RekonsiliasiKasPage() {
           Menampilkan {visibleMutasis.length} dari {mutasis.length} mutasi pada hasil periode ini.
           {invalidDateRange && (
             <span style={{ display: "block", color: "#b91c1c", marginTop: 4 }}>
-              Tanggal mulai harus sama dengan atau sebelum tanggal akhir.
+              {!period.start || !period.end
+                ? "Pilih tanggal mulai dan tanggal akhir untuk menampilkan periode."
+                : "Tanggal mulai harus sama dengan atau sebelum tanggal akhir."}
             </span>
           )}
           {invalidAmountRange && (
@@ -1315,96 +1811,6 @@ export default function RekonsiliasiKasPage() {
           </div>
         </div>
       )}
-
-      <section className="card" style={{ marginBottom: 16, padding: 14 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <strong>Transfer belum jadi nota</strong>
-            <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 3 }}>
-              Debit supplier yang belum tertaut ke BLJ aktual: {pendingTransferCount} baris · {formatRupiah(pendingTransferTotal)}
-            </div>
-          </div>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-            Bulan
-            <input
-              type="month"
-              className="form-control"
-              value={transferMonth}
-              onChange={event => setTransferMonth(event.target.value)}
-            />
-          </label>
-        </div>
-        {pendingTransferLoading ? (
-          <div style={{ marginTop: 12, fontSize: 12, color: "var(--color-muted)" }}>Memuat transfer...</div>
-        ) : pendingTransfers.length === 0 ? (
-          <div style={{ marginTop: 12, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada transfer pembelian yang menunggu nota untuk bulan ini.</div>
-        ) : (
-          <div style={{ overflowX: "auto", marginTop: 12 }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-              <thead>
-                <tr>
-                  <th style={{ textAlign: "left", padding: 8 }}>Tanggal / Mutasi</th>
-                  <th style={{ textAlign: "left", padding: 8 }}>Supplier / Deskripsi</th>
-                  <th style={{ textAlign: "right", padding: 8 }}>Nominal transfer</th>
-                  <th style={{ textAlign: "left", padding: 8 }}>Tindak lanjut</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pendingTransfers.map(transfer => {
-                  const poLinks = [
-                    ...transfer.po_links,
-                    ...transfer.transaksi_estimasi.map(estimate => ({
-                      po_id: estimate.po_id,
-                      nomor_po: `PO terkait ${estimate.nomor_transaksi}`,
-                    })),
-                  ].filter((po, index, rows) => rows.findIndex(item => item.po_id === po.po_id) === index);
-                  const hasPO = poLinks.length > 0;
-                  const createNoteHref = `/belanja/create?${new URLSearchParams({
-                    mutasi_id: String(transfer.id),
-                    tanggal_belanja: transfer.tanggal,
-                    supplier_id: transfer.supplier_id ? String(transfer.supplier_id) : "",
-                    jumlah_transfer: String(transfer.jumlah),
-                    bulan_sudah_dilaporkan: String(transfer.bulan_sudah_dilaporkan),
-                  }).toString()}`;
-                  return (
-                    <tr key={transfer.id} style={{ borderTop: "1px solid var(--color-border)" }}>
-                      <td style={{ padding: 8 }}>{formatDate(transfer.tanggal)}<br /><strong>Mutasi #{transfer.id}</strong></td>
-                      <td style={{ padding: 8 }}>
-                        {transfer.supplier_nama || "Supplier belum teridentifikasi"}
-                        <div style={{ color: "var(--color-muted)", marginTop: 3 }}>{transfer.deskripsi}</div>
-                      </td>
-                      <td style={{ padding: 8, textAlign: "right", fontWeight: 700 }}>{formatRupiah(transfer.jumlah)}</td>
-                      <td style={{ padding: 8 }}>
-                        {transfer.bulan_sudah_dilaporkan && (
-                          <div style={{ color: "#b91c1c", marginBottom: 6 }}>
-                            Peringatan: bulan ini sudah ditandai pernah dilaporkan/ditutup.
-                          </div>
-                        )}
-                        {hasPO ? (
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {poLinks.map(po => (
-                              <Link key={po.po_id} href={`/po/${po.po_id}#supplier-receipts`} className="btn btn-primary btn-sm">
-                                Catat nota · {po.nomor_po}
-                              </Link>
-                            ))}
-                          </div>
-                        ) : (
-                          <div>
-                            <Link href={createNoteHref} className="btn btn-primary btn-sm">Buat nota dari transfer</Link>
-                            <div style={{ color: "var(--color-muted)", marginTop: 5 }}>
-                              Nota wajib dialokasikan penuh ke qty PO. Jika PO belum ada, buat PO terlebih dahulu.
-                            </div>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
 
       <details className="card" style={{ marginBottom: 16, padding: 14 }}>
         <summary style={{ cursor: "pointer", fontWeight: 700 }}>
@@ -1463,13 +1869,154 @@ export default function RekonsiliasiKasPage() {
         <div className="card" style={{ textAlign: "center", padding: 40, color: "var(--color-muted)" }}>
           Belum ada mutasi pada filter ini. Unggah rekening koran XLSX atau PDF untuk mulai mencocokkan transaksi.
         </div>
-      ) : visibleMutasis.length === 0 ? (
-        <div className="card" style={{ textAlign: "center", padding: 40, color: "var(--color-muted)" }}>
-          Tidak ada mutasi yang cocok dengan pencarian. Coba kata kunci lain atau hapus pencarian.
-        </div>
       ) : (
-        <div style={{ display: "grid", gap: 10 }}>
-          {visibleMutasis.map(mutasi => {
+        <>
+          <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: 12, flexWrap: "wrap" }}>
+              <strong>{visibleMutasis.length} transaksi</strong>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={groupBySupplier}
+                  onChange={event => setGroupBySupplier(event.target.checked)}
+                />
+                Kelompokkan per penerima
+              </label>
+            </div>
+            {visibleMutasis.length === 0 ? (
+              <div style={{ textAlign: "center", padding: 36, color: "var(--color-muted)" }}>
+                Tidak ada mutasi pada tab atau filter ini.
+              </div>
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table className="reconciliation-table" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, minWidth: 720 }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", borderBottom: "1px solid var(--color-border)" }}>
+                      <th style={{ padding: 10 }}>Tanggal</th>
+                      <th style={{ padding: 10 }}>Penerima</th>
+                      <th style={{ padding: 10 }}>Keterangan</th>
+                      <th style={{ padding: 10, textAlign: "right" }}>Nominal</th>
+                      <th style={{ padding: 10 }}>Status</th>
+                      <th style={{ padding: 10 }}>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleMutasis.map((mutasi, index) => {
+                      const recipient = mutasi.penerima_bank || mutasi.deskripsi || "Penerima tidak terbaca";
+                      const hasSuggestion = (mutasi.kandidat || []).some(candidate => (
+                        candidate.sisa_belum_dibayar > 0
+                        && !candidate.alokasi_perlu_diperiksa
+                        && Math.abs(Number(candidate.selisih_nominal ?? (candidate.nominal_sama ? 0 : Infinity))) <= toleranceValue
+                        && (
+                          candidate.penerima_cocok
+                          || candidate.nomor_referensi_cocok
+                          || candidate.nomor_po_cocok
+                          || candidate.kemiripan_nama >= 65
+                          || candidate.kemiripan_item >= 70
+                          || candidate.kemiripan_lokasi_po >= 85
+                          || candidate.nominal_sama
+                        )
+                      )) || (mutasi.po_kandidat || []).some(candidate => (
+                        Math.abs(Number(candidate.selisih_nominal ?? Infinity)) <= toleranceValue
+                        && (candidate.penerima_cocok || candidate.kemiripan_supplier >= 65)
+                      ));
+                      const label = mutasi.status_final === "arus_masuk"
+                        ? "Kas masuk"
+                        : mutasi.status_final === "non_pembelian"
+                          ? mutasi.non_pembelian_label || "Non-pembelian"
+                          : ["cocok_blj", "cocok_po", "cocok_invoice"].includes(mutasi.status_final)
+                            ? mutasi.status_final_label
+                            : hasSuggestion ? "Saran tersedia" : "Perlu tindakan";
+                      const color = mutasi.status_final === "arus_masuk"
+                        ? "#047857"
+                        : ["cocok_blj", "cocok_po", "cocok_invoice", "non_pembelian"].includes(mutasi.status_final)
+                          ? "#047857"
+                          : hasSuggestion ? "#92400e" : "#b91c1c";
+                      const previousRecipient = index > 0
+                        ? visibleMutasis[index - 1].penerima_bank || visibleMutasis[index - 1].deskripsi
+                        : null;
+                      return (
+                        <Fragment key={mutasi.id}>
+                          {groupBySupplier && recipient !== previousRecipient && (
+                            <tr style={{ background: "var(--color-background)" }}>
+                              <th colSpan={6} style={{ textAlign: "left", padding: "8px 10px", color: "var(--color-muted)", fontSize: 12 }}>
+                                {recipient}
+                              </th>
+                            </tr>
+                          )}
+                          <tr style={{ borderTop: "1px solid var(--color-border)" }}>
+                            <td style={{ padding: 10, whiteSpace: "nowrap" }}>{formatDate(mutasi.tanggal)}</td>
+                            <td style={{ padding: 10, fontWeight: 600, maxWidth: 220 }}>{recipient}</td>
+                            <td style={{ padding: 10, maxWidth: 320, color: "var(--color-muted)" }}>
+                              <span style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                                {mutasi.deskripsi || "—"}
+                              </span>
+                            </td>
+                            <td style={{ padding: 10, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700, color: mutasi.jenis === "kredit" ? "#047857" : "#334155" }}>
+                              {mutasi.jenis === "kredit" ? "+" : "−"}{formatRupiah(mutasi.jumlah)}
+                            </td>
+                            <td style={{ padding: 10, whiteSpace: "nowrap" }}>
+                              <span style={{ display: "inline-flex", alignItems: "center", borderRadius: 999, padding: "3px 8px", color, background: `${color}18`, fontSize: 11, fontWeight: 700 }}>
+                                {label}
+                              </span>
+                            </td>
+                            <td style={{ padding: 10 }}>
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedMutasiId(mutasi.id)}>
+                                Detail
+                              </button>
+                            </td>
+                          </tr>
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <style jsx>{`
+                  @media (max-width: 640px) {
+                    .reconciliation-table {
+                      min-width: 0 !important;
+                      table-layout: fixed;
+                      font-size: 11px !important;
+                    }
+                    .reconciliation-table th,
+                    .reconciliation-table td {
+                      padding: 6px 4px !important;
+                    }
+                    .reconciliation-table th:nth-child(3),
+                    .reconciliation-table td:nth-child(3) {
+                      display: none;
+                    }
+                    .reconciliation-table th:nth-child(1),
+                    .reconciliation-table td:nth-child(1) {
+                      width: 19%;
+                      white-space: normal !important;
+                    }
+                    .reconciliation-table th:nth-child(2),
+                    .reconciliation-table td:nth-child(2) {
+                      width: 25%;
+                      overflow-wrap: anywhere;
+                      white-space: normal;
+                    }
+                    .reconciliation-table th:nth-child(4),
+                    .reconciliation-table td:nth-child(4) {
+                      width: 25%;
+                      white-space: normal !important;
+                    }
+                    .reconciliation-table th:nth-child(5),
+                    .reconciliation-table td:nth-child(5) {
+                      width: 18%;
+                      white-space: normal !important;
+                    }
+                    .reconciliation-table th:nth-child(6),
+                    .reconciliation-table td:nth-child(6) {
+                      width: 13%;
+                    }
+                  }
+                `}</style>
+              </div>
+            )}
+          </div>
+          {visibleMutasis.filter(item => item.id === selectedMutasiId).map(mutasi => {
             const matchedTransactions = mutasi.transaksi_belanja_list || (mutasi.transaksi_belanja ? [mutasi.transaksi_belanja] : []);
             const matchedPOs = mutasi.po_list || [];
             const matchedInvoiceItems = mutasi.invoice_item_matches || [];
@@ -1541,7 +2088,14 @@ export default function RekonsiliasiKasPage() {
             const resolvedStatus = matched || isCredit || isNonPurchase;
             const statusColor = resolvedStatus ? "#047857" : hasCandidates ? "#b45309" : "#b91c1c";
             return (
-              <div key={mutasi.id} className="card" style={{ padding: 16, borderLeft: `4px solid ${resolvedStatus ? "#10b981" : hasCandidates ? "#f59e0b" : "#ef4444"}` }}>
+              <div key={mutasi.id} role="presentation" onMouseDown={event => {
+                if (event.target === event.currentTarget) setSelectedMutasiId(null);
+              }} style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(15,23,42,0.42)" }}>
+                <div role="dialog" aria-modal="true" aria-label="Detail rekonsiliasi mutasi" className="card" style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: "min(760px, 96vw)", overflowY: "auto", borderRadius: 0, padding: 16, borderLeft: `4px solid ${resolvedStatus ? "#10b981" : hasCandidates ? "#f59e0b" : "#ef4444"}` }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                    <strong>Detail transaksi</strong>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedMutasiId(null)}>Tutup</button>
+                  </div>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
                   <div style={{ flex: "1 1 360px", minWidth: 0 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
@@ -1557,7 +2111,10 @@ export default function RekonsiliasiKasPage() {
                           ))}
                         />
                       )}
-                      <strong>{formatDate(mutasi.tanggal)}{mutasi.waktu ? ` • ${mutasi.waktu.slice(11, 19)}` : ""}</strong>
+                      <strong>{mutasi.penerima_bank || "Penerima tidak terbaca"}</strong>
+                      <span style={{ color: "var(--color-muted)", fontSize: 12 }}>
+                        {formatDate(mutasi.tanggal)}{mutasi.waktu ? ` • ${mutasi.waktu.slice(11, 16)}` : ""}
+                      </span>
                       <span style={{
                         borderRadius: 99, padding: "2px 9px", fontSize: 11, fontWeight: 700,
                         color: statusColor,
@@ -1566,10 +2123,15 @@ export default function RekonsiliasiKasPage() {
                         {mutasi.status_final_label}
                       </span>
                     </div>
-                    <div style={{ fontSize: 13, whiteSpace: "pre-line", color: "var(--color-text)" }}>{mutasi.deskripsi || "—"}</div>
-                    <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 5 }}>
-                      {mutasi.sumber_sheet || "Rekening koran"}{mutasi.saldo != null ? ` • Saldo ${formatRupiah(mutasi.saldo)}` : ""}
-                    </div>
+                    <details style={{ marginTop: 6, fontSize: 12 }}>
+                      <summary style={{ cursor: "pointer", color: "var(--color-muted)" }}>Lihat keterangan rekening koran</summary>
+                      <div style={{ marginTop: 5, whiteSpace: "pre-line" }}>{mutasi.deskripsi || "—"}</div>
+                    </details>
+                    {mutasi.saldo != null && (
+                      <div style={{ fontSize: 11, color: "var(--color-muted)", marginTop: 5 }}>
+                        Saldo akhir {formatRupiah(mutasi.saldo)}
+                      </div>
+                    )}
                   </div>
                   <div style={{ textAlign: "right", flexShrink: 0 }}>
                     <div style={{ fontWeight: 900, fontSize: 18, color: isCredit ? "#047857" : "#dc2626" }}>
@@ -1812,7 +2374,39 @@ export default function RekonsiliasiKasPage() {
                         style={{ marginBottom: 8 }}
                       />
                       <div style={{ maxHeight: 230, overflowY: "auto", border: "1px solid var(--color-border)", borderRadius: 8, padding: "4px 10px" }}>
-                        {visibleCandidates.map(kandidat => (
+                        {visibleCandidates.map(kandidat => {
+                          const difference = Math.abs(Number(
+                            kandidat.selisih_nominal ?? (kandidat.nominal_sama ? 0 : Infinity),
+                          ));
+                          const hasMatchSignal = (
+                            kandidat.penerima_cocok
+                            || kandidat.nomor_referensi_cocok
+                            || kandidat.nomor_po_cocok
+                            || kandidat.kemiripan_nama >= 65
+                            || kandidat.kemiripan_item >= 70
+                            || kandidat.kemiripan_lokasi_po >= 85
+                          );
+                          const maybeMatch = difference <= toleranceValue
+                            && !kandidat.alokasi_perlu_diperiksa
+                            && hasMatchSignal;
+                          const suggestionReasons = [
+                            kandidat.penerima_cocok
+                              ? "Penerima/alias cocok"
+                              : kandidat.nomor_referensi_cocok
+                                ? "Referensi mutasi cocok"
+                                : kandidat.kemiripan_nama >= 65
+                                  ? "Nama supplier mirip"
+                                  : null,
+                            Number.isFinite(difference)
+                              ? difference === 0
+                                ? "Nominal sama"
+                                : `Selisih nominal ${formatRupiah(difference)}`
+                              : null,
+                            kandidat.selisih_tanggal_hari != null
+                              ? `Tanggal ${Math.abs(kandidat.selisih_tanggal_hari)} hari`
+                              : null,
+                          ].filter(Boolean);
+                          return (
                           <label key={kandidat.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "8px 0", borderBottom: "1px solid var(--color-border)", cursor: "pointer", fontSize: 12 }}>
                             <input
                               type="checkbox"
@@ -1821,6 +2415,22 @@ export default function RekonsiliasiKasPage() {
                             />
                             <span>
                               <strong>{kandidat.nomor_transaksi}</strong> • {formatDate(kandidat.tanggal_belanja)} • {kandidat.supplier_nama || "Tanpa supplier"} • Total {formatRupiah(kandidat.total)}
+                              <span style={{
+                                display: "inline-block",
+                                marginLeft: 6,
+                                padding: "2px 6px",
+                                borderRadius: 999,
+                                color: maybeMatch ? "#92400e" : "#64748b",
+                                background: maybeMatch ? "#fef3c7" : "#f1f5f9",
+                                fontWeight: 700,
+                              }}>
+                                {maybeMatch ? "Mungkin · cocokkan manual" : "Tidak ada saran otomatis"}
+                              </span>
+                              {maybeMatch && (
+                                <span style={{ display: "block", color: "var(--color-muted)", marginTop: 3 }}>
+                                  Alasan: {suggestionReasons.join(" · ")}
+                                </span>
+                              )}
                               {kandidat.nominal_sama && <> • <strong style={{ color: "#047857" }}>Nominal sama</strong></>}
                               {kandidat.selisih_tanggal_hari === 0 && <> • <strong style={{ color: "#047857" }}>Tanggal sama</strong></>}
                               {kandidat.selisih_tanggal_hari !== 0 && kandidat.selisih_tanggal_hari != null && <> • Selisih tanggal {Math.abs(kandidat.selisih_tanggal_hari)} hari</>}
@@ -1839,7 +2449,8 @@ export default function RekonsiliasiKasPage() {
                               )}
                             </span>
                           </label>
-                        ))}
+                          );
+                        })}
                         {!visibleCandidates.length && (
                           <div style={{ padding: 10, fontSize: 12, color: "var(--color-muted)" }}>
                             {search
@@ -2125,6 +2736,21 @@ export default function RekonsiliasiKasPage() {
                           {entry.details?.catatan_selisih && <div>Catatan selisih: {entry.details.catatan_selisih}</div>}
                           {entry.details?.kategori && <div>Kategori: {entry.details.kategori} • {entry.details.catatan}</div>}
                           {entry.details?.transaksi_ids?.length > 0 && <div>BLJ: {entry.details.transaksi_ids.join(", ")}</div>}
+                          {entry.action === "backfill_allocation"
+                            && entry.details?.before === null
+                            && !auditEntries[mutasi.id].some(
+                              audit => audit.action === "undo_allocation_backfill"
+                                && audit.details?.original_audit_id === entry.id
+                            ) && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ marginTop: 6 }}
+                              onClick={() => handleUndoLegacyAllocation(entry.id)}
+                            >
+                              Batalkan koreksi ini
+                            </button>
+                          )}
                           {Object.keys(entry.details || {}).length > 0 && (
                             <details style={{ marginTop: 5 }}>
                               <summary style={{ cursor: "pointer" }}>Rincian lengkap tindakan</summary>
@@ -2138,10 +2764,68 @@ export default function RekonsiliasiKasPage() {
                     </div>
                   )}
                 </div>
+                </div>
               </div>
             );
           })}
-        </div>
+          <details className="card" style={{ marginTop: 16, padding: 14 }}>
+            <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+              Transfer belum jadi nota pada periode • {pendingTransfers.length} mutasi • {formatRupiah(pendingTransfers.reduce((total, transfer) => total + Number(transfer.jumlah || 0), 0))}
+            </summary>
+            {pendingTransferLoading ? (
+              <div style={{ marginTop: 10, fontSize: 12, color: "var(--color-muted)" }}>Memuat transfer...</div>
+            ) : pendingTransfers.length === 0 ? (
+              <div style={{ marginTop: 10, fontSize: 12, color: "var(--color-muted)" }}>Tidak ada transfer yang menunggu nota pada periode ini.</div>
+            ) : (
+              <div style={{ overflowX: "auto", marginTop: 10 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                  <thead><tr>
+                    <th style={{ textAlign: "left", padding: 8 }}>Tanggal</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>Penerima / keterangan bank</th>
+                    <th style={{ textAlign: "right", padding: 8 }}>Nominal</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>Tindak lanjut</th>
+                  </tr></thead>
+                  <tbody>
+                    {pendingTransfers.map(transfer => {
+                      const poLinks = [
+                        ...transfer.po_links,
+                        ...transfer.transaksi_estimasi.map(estimate => ({
+                          po_id: estimate.po_id,
+                          nomor_po: `PO terkait ${estimate.nomor_transaksi}`,
+                        })),
+                      ].filter((po, index, rows) => rows.findIndex(item => item.po_id === po.po_id) === index);
+                      const createNoteHref = `/belanja/create?${new URLSearchParams({
+                        mutasi_id: String(transfer.id),
+                        tanggal_belanja: transfer.tanggal,
+                        supplier_id: transfer.supplier_id ? String(transfer.supplier_id) : "",
+                        jumlah_transfer: String(transfer.jumlah),
+                        bulan_sudah_dilaporkan: String(transfer.bulan_sudah_dilaporkan),
+                      }).toString()}`;
+                      return (
+                        <tr key={transfer.id} style={{ borderTop: "1px solid var(--color-border)" }}>
+                          <td style={{ padding: 8 }}>{formatDate(transfer.tanggal)}</td>
+                          <td style={{ padding: 8 }}>
+                            {transfer.supplier_nama || transfer.penerima_bank || transfer.deskripsi || "Penerima tidak terbaca"}
+                            <div style={{ color: "var(--color-muted)", marginTop: 3 }}>{transfer.deskripsi}</div>
+                          </td>
+                          <td style={{ padding: 8, textAlign: "right", fontWeight: 700 }}>{formatRupiah(transfer.jumlah)}</td>
+                          <td style={{ padding: 8 }}>
+                            {transfer.bulan_sudah_dilaporkan && <div style={{ color: "#b91c1c", marginBottom: 6 }}>Peringatan: bulan transaksi ini sudah ditandai dilaporkan/ditutup.</div>}
+                            {poLinks.length ? poLinks.map(po => (
+                              <Link key={po.po_id} href={`/po/${po.po_id}#supplier-receipts`} className="btn btn-primary btn-sm">Catat nota · {po.nomor_po}</Link>
+                            )) : (
+                              <Link href={createNoteHref} className="btn btn-primary btn-sm">Buat nota dari transfer</Link>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </details>
+        </>
       )}
     </div>
   );

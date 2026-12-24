@@ -752,6 +752,24 @@ def suggest_reconciliation(
         models.TransaksiBelanja.tanggal_belanja >= window_start,
         models.TransaksiBelanja.tanggal_belanja <= window_end,
     ).order_by(models.TransaksiBelanja.tanggal_belanja, models.TransaksiBelanja.id).all()
+    debt_ids = {
+        transaction.hutang_id for transaction in blj_rows
+        if transaction.hutang_id is not None
+    }
+    debt_remaining = {}
+    if debt_ids:
+        debt_remaining = dict(db.query(
+            models.HutangSupplier.id,
+            models.HutangSupplier.sisa,
+        ).filter(models.HutangSupplier.id.in_(debt_ids)).all())
+    candidate_blj_rows = [
+        transaction for transaction in blj_rows
+        if transaction.status != models.BelanjaStatus.lunas
+        and not (
+            transaction.hutang_id in debt_remaining
+            and Decimal(str(debt_remaining[transaction.hutang_id] or 0)) <= 0
+        )
+    ]
     invoice_items = _invoice_item_pool(db, mutasi)
     clues = parse_mutation_clues(
         mutasi.deskripsi or "",
@@ -766,7 +784,7 @@ def suggest_reconciliation(
     recipient = clues.get("penerima") or ""
 
     tier1 = []
-    for transaction in blj_rows:
+    for transaction in candidate_blj_rows:
         if transaction.id in used_ids:
             continue
         supplier_name = _supplier_name(transaction)
@@ -832,11 +850,11 @@ def suggest_reconciliation(
     if not recognized_supplier_keys:
         recognized_supplier_keys = {
             _supplier_key(_supplier_name(transaction))
-            for transaction in blj_rows
+            for transaction in candidate_blj_rows
             if recipient and fuzz.ratio(recipient, _supplier_key(_supplier_name(transaction))) >= 55
         }
     tier2_candidates = [
-        transaction for transaction in blj_rows
+        transaction for transaction in candidate_blj_rows
         if transaction.id not in used_ids
         and _supplier_key(_supplier_name(transaction)) in recognized_supplier_keys
     ][:70]

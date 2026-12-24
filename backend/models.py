@@ -886,6 +886,7 @@ class MutasiKas(Base):
     jenis                   = Column(String(10), nullable=False, default="debit", server_default="debit")
     jumlah                  = Column(Numeric(15, 2), nullable=False)
     saldo                   = Column(Numeric(15, 2), nullable=True)
+    rekening_key            = Column(String(100), nullable=True, index=True)
     sumber_sheet            = Column(String(100), nullable=True)
     fingerprint             = Column(String(64), nullable=False)
     duplicate_of_id         = Column(
