@@ -593,10 +593,10 @@ def _transaction_in_payment_window(
     mutasi: models.MutasiKas,
     transaksi: models.TransaksiBelanja,
 ) -> bool:
-    period_start, period_end = _week_range(mutasi.tanggal)
     return (
-        period_start <= transaksi.tanggal_belanja <= mutasi.tanggal
-        and transaksi.tanggal_belanja <= period_end
+        mutasi.tanggal - timedelta(days=9)
+        <= transaksi.tanggal_belanja
+        <= mutasi.tanggal
     )
 
 
@@ -1843,9 +1843,10 @@ def list_mutasi(
     ]
     candidate_transaction_ids = set()
     if candidate_mutasis:
-        candidate_periods = [_week_range(mutasi.tanggal) for mutasi in candidate_mutasis]
-        candidate_start = min(start for start, _ in candidate_periods)
-        candidate_end = max(end for _, end in candidate_periods)
+        candidate_start = min(
+            mutasi.tanggal - timedelta(days=9) for mutasi in candidate_mutasis
+        )
+        candidate_end = max(mutasi.tanggal for mutasi in candidate_mutasis)
         candidate_transaction_ids = {
             transaction_id
             for (transaction_id,) in db.query(models.TransaksiBelanja.id).filter(
@@ -1960,11 +1961,11 @@ def list_mutasi(
             and not linked_transactions.get(mutasi.id)
         ):
             window_transactions = []
-            period_start, period_end = _week_range(mutasi.tanggal)
+            period_start = mutasi.tanggal - timedelta(days=9)
             for transaction_date in sorted(
                 date
                 for date in transactions_by_date
-                if period_start <= date <= min(mutasi.tanggal, period_end)
+                if period_start <= date <= mutasi.tanggal
             ):
                 window_transactions.extend(transactions_by_date[transaction_date])
             candidates = _rank_candidates(

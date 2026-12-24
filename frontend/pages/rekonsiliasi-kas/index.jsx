@@ -45,10 +45,18 @@ const auditSourceLabels = {
   import: "Impor",
 };
 
+function toCents(value) {
+  return Math.round(Number(value) * 100);
+}
+
+function sumCents(values) {
+  return values.reduce((total, value) => total + toCents(value), 0);
+}
+
 function formatSelisihTransfer(jumlahTransfer, totalTransaksi) {
-  const difference = Math.round((Number(jumlahTransfer) - Number(totalTransaksi)) * 100) / 100;
-  if (!difference) return "Nominal pas";
-  return `${difference > 0 ? "Kelebihan transfer" : "Kekurangan transfer"} ${formatRupiah(Math.abs(difference))}`;
+  const differenceCents = toCents(jumlahTransfer) - toCents(totalTransaksi);
+  if (!differenceCents) return "Nominal pas";
+  return `${differenceCents > 0 ? "Kelebihan transfer" : "Kekurangan transfer"} ${formatRupiah(Math.abs(differenceCents) / 100)}`;
 }
 
 export default function RekonsiliasiKasPage() {
@@ -693,18 +701,21 @@ export default function RekonsiliasiKasPage() {
         delete current[transactionId];
         return { ...previous, [mutasi.id]: current };
       }
-      const alreadyAllocated = Object.values(current).reduce(
-        (total, amount) => total + Number(amount || 0),
+      const alreadyAllocatedCents = sumCents(Object.values(current));
+      const transferRemainingCents = Math.max(
+        toCents(mutasi.jumlah) - alreadyAllocatedCents,
         0,
       );
-      const transferRemaining = Math.max(Number(mutasi.jumlah) - alreadyAllocated, 0);
-      const candidateRemaining = Number(
+      const candidateRemainingCents = toCents(
         candidate.nominal_rekonsiliasi
           ?? candidate.sisa_belum_dibayar
           ?? candidate.total
           ?? 0,
       );
-      current[transactionId] = Math.min(candidateRemaining, transferRemaining);
+      current[transactionId] = Math.min(
+        candidateRemainingCents,
+        transferRemainingCents,
+      ) / 100;
       return { ...previous, [mutasi.id]: current };
     });
   };
@@ -751,19 +762,23 @@ export default function RekonsiliasiKasPage() {
     ];
     const selectedCandidates = [...new Map(candidatePool.map(item => [item.id, item])).values()]
       .filter(item => transaksiIds.includes(String(item.id)));
-    const allocatedTotal = transaksiIds.reduce(
-      (total, id) => total + Number(selectedAllocations[mutasiId]?.[id] || 0),
-      0,
+    const allocatedTotalCents = sumCents(
+      transaksiIds.map(id => selectedAllocations[mutasiId]?.[id] || 0),
     );
-    if (allocatedTotal > Number(mutasi.jumlah)) {
+    const transferAmountCents = toCents(mutasi.jumlah);
+    if (!Number.isFinite(allocatedTotalCents) || !Number.isFinite(transferAmountCents)) {
+      setError("Nominal mutasi atau alokasi tidak valid.");
+      return;
+    }
+    if (allocatedTotalCents > transferAmountCents) {
       setError("Total alokasi BLJ tidak boleh melebihi nominal mutasi.");
       return;
     }
-    const amountDifference = Math.abs(Number(mutasi.jumlah) - allocatedTotal);
+    const amountDifferenceCents = Math.abs(transferAmountCents - allocatedTotalCents);
     let note = "";
-    if (amountDifference > 0) {
+    if (amountDifferenceCents > 0) {
       note = window.prompt(
-        `Alokasi ${formatRupiah(allocatedTotal)} berbeda ${formatRupiah(amountDifference)} dari mutasi. Catatan alasan wajib diisi:`,
+        `Alokasi ${formatRupiah(allocatedTotalCents / 100)} berbeda ${formatRupiah(amountDifferenceCents / 100)} dari mutasi. Catatan alasan wajib diisi:`,
         "",
       )?.trim() || "";
       if (!note) {
@@ -990,7 +1005,7 @@ export default function RekonsiliasiKasPage() {
           {uploading && <span style={{ fontSize: 13, color: "var(--color-muted)" }}>Mengimpor dan membaca seluruh sheet...</span>}
         </div>
         <div style={{ fontSize: 12, color: "var(--color-muted)", marginTop: 8 }}>
-          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat dicari pada periode Minggu–Sabtu yang sama dan harus bertanggal tidak setelah pembayaran. Pencocokan otomatis memakai tanggal, nama supplier/alias, serta nominal yang sama. Pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
+          Debit dan kredit dibaca dari semua sheet Excel atau halaman PDF berbasis teks; deskripsi atau baris transaksi yang tersambung ke halaman berikutnya ikut dibaca. Kandidat BLJ dicari sejak 9 hari sebelum pembayaran sampai tanggal pembayaran; pencarian manual dapat menemukan transaksi di tanggal lain. Pencocokan otomatis memakai tanggal, nama supplier/alias, serta nominal yang sama. Pencocokan manual dapat menggabungkan beberapa transaksi untuk satu transfer atau menghubungkan satu transaksi ke beberapa transfer. PDF hasil scan belum didukung.
         </div>
       </div>
 
@@ -1512,19 +1527,15 @@ export default function RekonsiliasiKasPage() {
             const selectedCandidates = [...new Map(candidatePool.map(item => [item.id, item])).values()]
               .filter(item => selectedIds.includes(String(item.id)));
             const selectedCandidate = selectedCandidates[0];
-            const selectedTotal = selectedCandidates.reduce(
-              (total, item) => total + Number(
-                item.nominal_rekonsiliasi
-                  ?? item.sisa_belum_dibayar
-                  ?? item.total
-                  ?? 0,
-              ),
-              0,
-            );
-            const matchedAllocationTotal = matchedTransactions.reduce(
-              (total, item) => total + Number(item.jumlah_dialokasikan || 0),
-              0,
-            );
+            const selectedTotal = sumCents(selectedCandidates.map(item =>
+              item.nominal_rekonsiliasi
+                ?? item.sisa_belum_dibayar
+                ?? item.total
+                ?? 0,
+            )) / 100;
+            const matchedAllocationTotal = sumCents(
+              matchedTransactions.map(item => item.jumlah_dialokasikan || 0),
+            ) / 100;
             const matchedAllocationsKnown = matchedTransactions.length > 0
               && matchedTransactions.every(item => item.jumlah_dialokasikan != null);
             const resolvedStatus = matched || isCredit || isNonPurchase;
@@ -1871,7 +1882,7 @@ export default function RekonsiliasiKasPage() {
                             </label>
                           ))}
                           <div style={{ fontSize: 12, marginTop: 8 }}>
-                            Total alokasi {formatRupiah(Object.values(selectedAllocations[mutasi.id] || {}).reduce((total, amount) => total + Number(amount || 0), 0))}
+                            Total alokasi {formatRupiah(sumCents(Object.values(selectedAllocations[mutasi.id] || {})) / 100)}
                           </div>
                         </div>
                       )}

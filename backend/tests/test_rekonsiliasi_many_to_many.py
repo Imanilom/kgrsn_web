@@ -176,9 +176,12 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(transaction_queries, [])
 
-    def test_candidate_ranking_only_receives_transactions_in_sunday_saturday_period(self):
+    def test_candidate_ranking_includes_nine_days_before_payment_and_payment_day(self):
         earliest = self._transaction(
             "TRX-EARLIEST", "Supplier A", 1000, date(2026, 11, 8)
+        )
+        nine_days_before = self._transaction(
+            "TRX-NINE_DAYS", "Supplier A", 1000, date(2026, 10, 31)
         )
         self._transaction("TRX-TOO_OLD", "Supplier A", 1000, date(2026, 10, 30))
         latest = self._transaction(
@@ -199,7 +202,10 @@ class RekonsiliasiManyToManyTests(unittest.TestCase):
         )
 
         candidate_ids = {item["id"] for item in result[0]["kandidat"]}
-        self.assertEqual(candidate_ids, {earliest.id, latest.id, same_day.id})
+        self.assertEqual(
+            candidate_ids,
+            {earliest.id, nine_days_before.id, latest.id, same_day.id},
+        )
 
     def test_duplicate_tracking_migration_can_be_rolled_back(self):
         engine = create_engine("sqlite:///:memory:")

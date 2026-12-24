@@ -211,7 +211,7 @@ class RekonsiliasiStatusTests(unittest.TestCase):
         self.assertEqual(result[0]["selisih_tanggal_hari"], 0)
         self.assertTrue(_has_relevant_transaction_candidate(result))
 
-    def test_candidate_must_be_bought_within_nine_days_before_payment(self):
+    def test_candidate_must_be_bought_within_nine_days_before_or_on_payment_day(self):
         mutasi = _mutasi()
         mutasi.tanggal = date(2026, 11, 11)
         inside = SimpleNamespace(
@@ -276,18 +276,27 @@ class RekonsiliasiStatusTests(unittest.TestCase):
                 )
             ],
         )
+        boundary = SimpleNamespace(
+            id=23,
+            nomor_transaksi="TRX-BOUNDARY",
+            tanggal_belanja=date(2026, 11, 2),
+            supplier_nama="",
+            supplier=None,
+            total=Decimal("10000"),
+        )
 
         self.assertTrue(_transaction_in_payment_window(mutasi, inside))
         self.assertFalse(_transaction_in_payment_window(mutasi, outside))
-        result = _rank_candidates(mutasi, [outside, inside])
-        self.assertEqual([item["id"] for item in result], [inside.id])
+        self.assertTrue(_transaction_in_payment_window(mutasi, boundary))
+        result = _rank_candidates(mutasi, [outside, boundary, inside])
+        self.assertEqual([item["id"] for item in result], [inside.id, boundary.id])
         self.assertEqual(result[0]["nominal_per_po"][0]["subtotal"], 10000)
 
-    def test_payment_window_excludes_same_day_and_future_purchases(self):
+    def test_payment_window_includes_recent_and_same_day_but_excludes_old_and_future(self):
         mutasi = _mutasi()
         mutasi.tanggal = date(2026, 11, 7)
         boundary = SimpleNamespace(tanggal_belanja=date(2026, 11, 1))
-        older = SimpleNamespace(tanggal_belanja=date(2026, 10, 31))
+        older = SimpleNamespace(tanggal_belanja=date(2026, 10, 28))
         same_day = SimpleNamespace(tanggal_belanja=date(2026, 11, 7))
         future = SimpleNamespace(tanggal_belanja=date(2026, 11, 8))
 
